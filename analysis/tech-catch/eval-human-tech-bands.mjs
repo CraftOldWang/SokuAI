@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readReplay, walk, loadMatchData, ids } from '../pressure/pressure-engine.mjs';
+import { eligibleSides } from '../pressure/eval-human-elo-bands.mjs';
+import { output, readJson, readSplit, sha256 } from '../combo/split.mjs';
+import { pct } from '../combo/openings.mjs';
+import { techObserver, summarize, behaviors } from './windows.mjs';
+
+export const humanPath = resolve(output,'human-elo-tech-bands');
+const root = fileURLToPath(new URL('../../output/external-replays/soku-elo-tiers/',import.meta.url));
+export function humanTable(report) {
+  return ['## Human air-tech reference','',report.protocol,'',
+    '| Elo | Replays | Techs | Catch | CH | Forced guard | Got hit (any) | Stuffed by air attack | Mean hit damage |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ...report.bands.map(s=>'| '+[s.elo,s.replays,s.n,...['hit','counter','guard','gotHit','stuffed'].map(k=>pct(s[k])),s.damage?.toFixed(1)].join(' | ')+' |'),
+    '','| Elo | Air A | Air B/C or skill | Air guard | Air dash/flight | Passive landing | Interrupted | Unresolved |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ...report.bands.map(s=>'| '+[s.elo,...behaviors.map(k=>pct(s.n?s.behaviors[k]/s.n:null))].join(' | ')+' |'),''].join('\n');
+}
+export async function run() {
+  const [manifest,split,data] = await Promise.all([readJson(resolve(root,'manifest.json')),readSplit(),loadMatchData(ids)]);
+  const report = {protocol:'In-band Youmu perspectives. One observation per airborne hitstun → 180/181 transition below 100 limit. First observed response and independent outcomes over the next 45 game frames, truncated at round end. Air A includes directional air melee. Passive landing requires an observed landing. Stuffed requires damage from a post-tech air melee, shot or skill. Damage is summed hit damage, averaged over all techs including misses.',bands:[],events:[]};
+  const seen = new Set();
+  for (const elo of [1800,2000,2300,2500]) {
+    const tier = 'elo_'+elo, rows = [];
+    const entries = manifest.replays.filter(r=>r.verified?.ok && r.tier===tier);
+    assert.equal(entries.length,40);
+    let excluded=0;
+    for (const r of entries) {
+      assert.ok(!seen.has(r.id)); seen.add(r.id);
+      const path=resolve(root,r.file);
+      if (split.overlaps({...r,sha256:sha256(await readFile(path))})) { excluded++; continue; }
+      const sides=eligibleSides(r,manifest.tierStats[tier]);
+      assert.ok(sides.length);
+      const obs=techObserver(sides);
+      try { walk(await readReplay(path,r),data,obs); } finally { globalThis.pressureTap=null; }
+      rows.push(...obs.rows.map(event=>({...event,behavior:event.behavior??'unresolved',replay:r.id,elo})));
+    }
+    report.bands.push({elo,replays:entries.length-excluded,excluded,...summarize(rows)});
+    report.events.push(...rows);
+    console.log(elo,rows.length,'techs');
+  }
+  await writeFile(humanPath+'.json',JSON.stringify(report)+'\n');
+  await writeFile(humanPath+'.md',humanTable(report));
+  return report;
+}
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) await run();

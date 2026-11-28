@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { resolve, basename } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { advance, fighting, loadMatchData } from '../pressure/pressure-engine.mjs';
+import { forkObserver } from '../pressure/pressure-branches.mjs';
+import { top10 } from '../pressure/training-snapshot-pool.mjs';
+import { collect, collectPinned, unpack } from './extract-combo-snapshots.mjs';
+import { humanPath, humanTable, run as measureHumans } from './eval-human-combo-bands.mjs';
+import { source, observeTrades, hitstun, spell, pct, mean } from './openings.mjs';
+import { readSplit, output, readJson, sha256 } from './split.mjs';
+const { auditStep, newAudit } = await import('../combat-audit.mjs');
+
+const { createAgent, loadModel, makeRng } = await import('../../ml/policy-runtime.mjs');
+export const horizon=200;
+export const models=['youmu_bc_top10_high_v3','youmu_bc_top10_high550_v3','youmu_ppo_macro_v1_final',
+  'youmu_ppo_macro_v3_trial1_final','youmu_ppo_macro_v3_press1_final'];
+
+export function dummyWord(state,side,t) {
+  const q=state.players[side], p=state.players[1-side];
+  const back=q.positionX===p.positionX ? (q.direction===1?4:8) : (q.positionX<p.positionX?4:8);
+  if (!hitstun(q.actionId)) return back;
+  const forward=back===4?8:4;
+  return t%2===0 ? back|16 : forward|32;
+}
+
+export function trial(sample, policy, data, {audit=false}={}) {
+  const {key,meta}=sample, {side}=key;
+  let {state}=unpack(sample.record);
+  const obs=observeTrades(forkObserver(sample.history,data,state)), history=obs.sides[side];
+  const agent=createAgent(policy,{side,data,temp:0,delayTemp:0,btnTemp:1,sampleBtns:false,rng:makeRng(7)});
+  const r={frames:0,zone:meta.zone,damage:meta.damage,hits:meta.hits,limit:meta.limit,
+    finisher:meta.finisher,attacks:[],outcome:'timeout',escapeAction:null};
+  if (audit) r.audit=newAudit();
+  let reset=false;
+  const stats={event(e) {
+    obs.stats.event(e);
+    if (e.side!==side) return;
+    if (e.kind==='comboReset') reset=true;
+    if (e.kind==='comboHit' && !reset) {
+      r.hits+=e.hits;
+      r.damage+=e.amount;
+      if (e.amount>0) r.finisher=source(e,history,state.frame+1);
+    }
+  }};
+  try {
+    for (let t=0;t<horizon;t++) {
+      globalThis.pressureTap=null;
+      const word=agent.word(state,t), defend=dummyWord(state,1-side,t);
+      obs.setState(state);
+      globalThis.pressureTap=obs.tap;
+      const before=history.actions.length;
+      // Macro execution caches by frame identity, so each live step needs a new state.
+      const player=state.players[side];
+      state=advance(state,side?defend:word,side?word:defend,data,{stats});
+      if (audit) auditStep(r.audit,player,state.players[side]);
+      r.frames++;
+      if (r.limit<100) {
+        for (const a of history.actions.slice(before)) if (a.id>=300 && a.id<690) r.attacks.push(a.id);
+      }
+      const q=state.players[1-side];
+      if (!reset) r.limit=Math.max(r.limit,q.realLimit);
+      if (reset || !hitstun(q.actionId)) r.escapeAction=q.actionId;
+      if ((!reset && q.hp<=0) || r.escapeAction!==null ||
+          state.currentRound!==key.round || state.matchState!==fighting) {
+        if (!reset && q.hp<=0) r.outcome='ko';
+        else if (r.escapeAction!==null) r.outcome='drop';
+        else r.outcome='roundEnd';
+        break;
+      }
+    }
+  } finally { globalThis.pressureTap=null; }
+  if (r.limit>=100) r.outcome='limit';
+  if (audit) {
+    r.cycleChoices=agent.macroCounts?.[52]??0;
+    r.activateChoices=agent.macroCounts?.[51]??0;
+  }
+  return r;
+}
+
+export function summarize(runs) {
+  const count={};
+  for (const r of runs) for (const id of r.attacks) count[id]=(count[id]??0)+1;
+  const ranked=Object.entries(count).sort((a,b)=>b[1]-a[1] || a[0]-b[0]);
+  const attempts=ranked.reduce((n,[,v])=>n+v,0);
+  const limited=r=>r.outcome==='limit', rate=k=>mean(runs,r=>r.outcome===k);
+  const cells=Object.fromEntries(['mid','corner'].map(z=>{
+    const cell=runs.filter(r=>r.zone===z);
+    return [z,{n:cell.length,limitRate:mean(cell,limited)}];
+  }));
+  return {n:runs.length,...cells,limitRate:mean(runs,limited),koRate:rate('ko'),
+    successRate:mean(runs,r=>limited(r)||r.outcome==='ko'),dropRate:rate('drop'),
+    timeouts:runs.filter(r=>r.outcome==='timeout').length,roundEnds:runs.filter(r=>r.outcome==='roundEnd').length,
+    damage:mean(runs,r=>r.damage),hits:mean(runs,r=>r.hits),spellFinisher:mean(runs,r=>spell(r.finisher)),
+    distinctAttacks:ranked.length,attacks:attempts,attackCounts:count,top5:ranked.slice(0,5).map(([k])=>Number(k)),
+    top5Share:attempts?ranked.slice(0,5).reduce((sum,[,v])=>sum+v,0)/attempts:null};
+}
+
+export function markdown(report) {
+  return ['# Youmu combo benchmark','',report.protocol,'',
+    '| Model | Trials | 出圈 | Corner | Mid | Mean damage | Mean max hits | Early drop | KO before limit | 出圈或击杀 | Spell finish | Attack IDs | Top-5 share | Timeout / round end |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ...report.models.map(({model,summary:s})=>'| '+[model,s.n,pct(s.limitRate),pct(s.corner.limitRate),pct(s.mid.limitRate),
+      s.damage.toFixed(1),s.hits.toFixed(2),pct(s.dropRate),pct(s.koRate),pct(s.successRate),
+      pct(s.spellFinisher),s.distinctAttacks,pct(s.top5Share),s.timeouts+' / '+s.roundEnds].join(' | ')+' |'),
+    '',humanTable(report.humanBands),''].join('\n');
+}
+
+export async function run(paths=[],{save=true,pinned,audit=Boolean(pinned)}={}) {
+  const [split,data]=await Promise.all([readSplit(),loadMatchData(top10)]);
+  const pins=pinned??(await readJson(resolve(output,'combo-benchmark-baseline.json')).catch(error=>{
+    if (error.code==='ENOENT') return null;
+    throw error;
+  }))?.snapshots;
+  const samples=pins ? await collectPinned(split,data,pins) : await collect(split,data,true);
+  assert.equal(samples.length,60);
+  const humanBands=await readJson(humanPath+'.json').catch(e=>{
+    if (e.code==='ENOENT') return measureHumans();
+    throw e;
+  });
+  const report={version:1,horizon,seed:7,
+    protocol:'60 held-out hit confirms, three corner and three midscreen per matchup. Same snapshots for every model. Cold greedy policy, seed 7, up to 200 frames after the starter. The defender alternates direction and A/B during hitstun, then holds back. Damage and max hits include the starter and follow the original combo through KO, escape, round end or timeout. KO counts kills before limit. Drop requires a reset or observed exit from hitstun below limit. Timeout and round-end counts are unresolved trials. Attack diversity counts policy attack starts after the anchor through first reaching limit or the end of the trial, including misses. Human bands use natural positions and human defense.',
+    heldSets:[...split.sets].sort(),heldReplays:split.benchmark.map(({id,set,sha256})=>({id,set,sha256})),
+    snapshots:samples.map(({key,meta})=>({...key,...meta})),models:[],humanBands};
+  if (audit) report.sourceDrift=samples.flatMap(({key,sourceDrift})=>sourceDrift?[{...key,...sourceDrift}]:[]);
+  const custom=paths.length>0;
+  if (!custom) paths=models.map(m=>resolve(output,'../ml-models',m+'.json'));
+  for (const path of paths) {
+    const policy=await loadModel(path);
+    const runs=samples.map(s=>trial(s,policy,data,{audit}));
+    report.models.push({model:basename(path,'.json'),sha256:sha256(await readFile(path)),summary:summarize(runs),runs});
+    console.log(basename(path),runs.length,'trials');
+  }
+  const out=resolve(output,'combo-benchmark'+(custom?'':'-baseline'));
+  if (save) {
+    await writeFile(out+'.json',JSON.stringify(report,null,2)+'\n');
+    await writeFile(out+'.md',markdown(report));
+  }
+  return report;
+}
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) await run(process.argv.slice(2));

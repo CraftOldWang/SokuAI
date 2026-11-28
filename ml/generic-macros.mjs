@@ -1,0 +1,571 @@
+import { tapeFor, inverse } from './macro-replay-labeler.mjs';
+import { advance, copy, startMatch } from '../battle/engine.mjs';
+import { forecastTimeline, cloneForecastFrame, genericAdvanceOptions } from './generic-macro-timeline.mjs';
+import { replayStepper } from '../battle/advance-frame.mjs';
+import {
+  Ca as grounded,
+  Eb as context,
+  Ha as fighting,
+  sa as setAction,
+  W as stop,
+  ba as weather,
+  kb as skillSlots,
+} from '../battle/game-rules.mjs';
+import {
+  MACRO_NAMES,
+  DELAY_BUCKETS,
+  MACRO_COUNT,
+  MACRO_EXTRA_DIM,
+  DEFAULT_HOLD_CADENCE,
+} from './macro-vocabulary.mjs';
+
+export { MACRO_NAMES, DELAY_BUCKETS, MACRO_COUNT, MACRO_EXTRA_DIM, DEFAULT_HOLD_CADENCE };
+const normalWords = [16, 20, 18, 26, 24, 17, 32, 34, 40, 64, 66, 72];
+const motion = [
+  [2, 10, 8],
+  [8, 2, 10],
+  [2, 6, 4],
+  [2, 0, 2],
+];
+const fly = [6, 2, 10, 4, 8, 5, 1, 9];
+const jump = [1, 9, 5];
+const border = [2, 6, 8, 4];
+const guard = (id) => id >= 150 && id <= 166;
+const downed = (id) => id === 97 || id === 98;
+const world = (w, face) => (face > 0 ? w : (w & ~12) | ((w & 4) << 1) | ((w & 8) >> 1));
+const short = (p, k) => ((p.mem[k] | (p.mem[k + 1] << 8)) << 16) >> 16;
+const entered = (old, p) =>
+  old.actionId !== p.actionId ||
+  (p.currentFrame === 0 && p.poseFrame === 0 && (old.currentFrame > 0 || old.sequenceId !== p.sequenceId));
+const inRange = (x, low, high) => x >= low && x <= high;
+const cache = new WeakMap();
+const HOLD = Object.freeze({ hold: true });
+const IMMEDIATE = [0];
+function character(p, charId) {
+  if (charId !== undefined && p.characterId !== charId) throw Error('Generic macro character mismatch');
+  return p.characterId;
+}
+function charge(p) {
+  if (!p.mem[2036] || !inRange(p.actionId, 300, 599)) return 0;
+  const held = p.prevWord & (p.actionId < 400 ? 16 : p.actionId < 410 ? 32 : p.actionId < 500 ? 64 : 96);
+  return held && !(held & (held - 1)) ? held : 0;
+}
+function variant(p, slot, stride) {
+  for (const v of [2, 1]) if (inRange(p.mem[1700 + stride * v + slot], 1, 127)) return v;
+  return 0;
+}
+
+export function extractGenericMacroExtraFeatures(state, side, { data, charId } = {}) {
+  const p = state.players[side],
+    id = character(p, charId);
+  const out = new Float32Array(MACRO_EXTRA_DIM);
+  const stride = skillSlots(id);
+  for (let slot = 0; slot < 4; slot++) {
+    const v = variant(p, slot, stride);
+    out[slot] = v / 2;
+    out[slot + 4] = Math.min(4, p.mem[1700 + stride * v + slot]) / 4;
+  }
+  out[8] = Math.max(0, (short(p, weather) === 10 ? 3 : 2) - p.airDashCount) / 3;
+  out[9] = p.actionId === 214 ? Math.min(7, p.sequenceId + 1) / 7 : 0;
+  out[10] = Number(Boolean(charge(p)));
+  if (p.actionId >= 300) {
+    const seq = data.actionSequences(id, p.actionId).sequences;
+    const poses = seq?.[p.sequenceId % seq.length]?.poses;
+    for (const [i, key] of ['cancellable', 'highJumpCancellable'].entries()) {
+      if (!poses?.[p.poseId]?.[key]) continue;
+      let age = p.poseFrame + 1;
+      for (let j = p.poseId - 1; j >= 0 && poses[j][key]; j--) age += poses[j].duration;
+      out[11 + i] = Math.min(age, 60) / 60;
+    }
+  }
+  const freeze = Math.max(0, short(state.players[1 - side], stop));
+  out[13] = Math.min(1, (freeze + p.hitstop - Number(Boolean(freeze && p.hitstop))) / 60);
+  out[14] = Math.min(1, p.inputData.bufferTimer / 10);
+  out[15] = downed(p.actionId) ? short(p, 2000) / 2 : 0;
+  return out;
+}
+export { extractGenericMacroExtraFeatures as extractMacroExtraFeatures };
+
+function attackWords(m, p, dashTicks = 1) {
+  if (m < 40) return [normalWords[m - 28]];
+  if (m < 43) {
+    const word = 8 | (16 << (m - 40));
+    return p.actionId === 200 ? [word] : [136, ...Array(dashTicks - 1).fill(8), word];
+  }
+  const [x, y, z] = motion[(m - 43) >> 1];
+  return [x, y, z | ((m - 43) % 2 ? 64 : 32)];
+}
+function wordVariants(base) {
+  const variants = [];
+  for (const facing of [-1, 1]) {
+    const words = base.map(w => world(w, facing));
+    variants.push(words, words.length === 1 ? [0, ...words] : words);
+  }
+  return variants;
+}
+function step(state, side, word, data) {
+  return advance(state, side ? 0 : word, side ? word : 0, data, {});
+}
+
+// Record the dispatched action, including aliases, with clean input history. Skill
+// levels are copied from the live fighter so alternate cards get their own map.
+function profile(data, p) {
+  let chars = cache.get(data);
+  if (!chars) cache.set(data, (chars = new Map()));
+  const id = p.characterId;
+  let char = chars.get(id);
+  if (!char) {
+    char = { seed: startMatch(data, id, 7, 14, id), profiles: new Map() };
+    chars.set(id, char);
+  }
+  // Steady-state calls reuse the last skill vector without constructing a key.
+  if (char.last) {
+    let same = true;
+    for (let i = 0; i < 16 && same; i++)
+      same = p.mem[1700 + i] === char.last.levels[i] && p.mem[1732 + i] === char.last.learned[i];
+    if (same) return char.last.result;
+  }
+  const levels = p.mem.subarray(1700, 1716),
+    learned = p.mem.subarray(1732, 1748);
+  const key = levels.join(',') + '/' + learned.join(',');
+  if (char.profiles.has(key)) {
+    char.last = char.profiles.get(key);
+    return char.last.result;
+  }
+  const result = { ground: new Map(), air: new Map(), moves: new Map() };
+  for (const [stance, distance] of [
+    ['ground', 50],
+    ['ground', 340],
+    ['air', 180],
+  ]) {
+    const seed = copy(char.seed),
+      player = seed.players[0];
+    player.mem.set(levels, 1700);
+    player.mem.set(learned, 1732);
+    player.positionX = 300;
+    seed.players[1].positionX = 300 + distance;
+    if (stance === 'air') {
+      player.positionY = 190;
+      setAction(context(seed, data, {}), player, 9);
+    }
+    const seen = new Set();
+    for (let m = 28; m <= 50; m++) {
+      if ((stance === 'ground' && m === 33) || inRange(m, 40, 42)) continue;
+      let branch = seed;
+      for (const word of attackWords(m, player)) branch = step(branch, 0, word, data);
+      const receipt = branch.players[0].actionId;
+      if (
+        !inRange(receipt, m < 40 ? 300 : 500, m < 40 ? 499 : 599) ||
+        seen.has(receipt) ||
+        data.actionSequences(id, receipt).kind !== 'ok'
+      )
+        continue;
+      seen.add(receipt);
+      result.moves.set(receipt, {
+        moveLock: data.actionSequences(id, receipt).sequences[0].moveLock,
+        minSpirit: m >= 34 ? 200 : 0,
+      });
+      const table = result[stance];
+      if (!table.has(m)) table.set(m, new Set());
+      table.get(m).add(receipt);
+    }
+  }
+  // Some dashes have a startup before accepting an attack. Discard receipts
+  // already produced by a standing, crouching or airborne normal.
+  if (!char.dash) {
+    char.dash = new Map();
+    const normals = new Set(
+      [result.ground, result.air].flatMap((table) => [...table].filter(([m]) => m < 40).flatMap(([, ids]) => [...ids])),
+    );
+    let dash = step(char.seed, 0, 136, data);
+    for (let tick = 1; tick <= 24 && dash.players[0].actionId === 200 && char.dash.size < 3; tick++) {
+      for (let m = 40; m <= 42; m++) {
+        if (char.dash.has(m)) continue;
+        const next = step(dash, 0, 8 | (16 << (m - 40)), data).players[0].actionId;
+        if (inRange(next, 300, 499) && !normals.has(next) && data.actionSequences(id, next).kind === 'ok') {
+          char.dash.set(m, { id: next, tick });
+          normals.add(next);
+        }
+      }
+      dash = step(dash, 0, 8, data);
+    }
+  }
+  for (const [m, dash] of char.dash) result.ground.set(m, new Set([dash.id]));
+  result.attacks = [];
+  result.normalLocks = {};
+  for (let m = 28; m <= 50; m++) {
+    const dash = char.dash.get(m);
+    const words = wordVariants(attackWords(m, char.seed.players[0], dash?.tick));
+    result.attacks[m] = { words, dashing: dash ? wordVariants([8 | (16 << (m - 40))]) : words };
+    if (dash) result.moves.set(dash.id, { moveLock: data.actionSequences(id, dash.id).sequences[0].moveLock });
+  }
+  for (const stance of ['ground', 'air']) {
+    const limits = [-Infinity, -Infinity, -Infinity];
+    for (const [macro, ids] of result[stance]) {
+      if (macro >= 40) continue;
+      const button = macro < 34 ? 0 : macro < 37 ? 1 : 2;
+      for (const id of ids) limits[button] = Math.max(limits[button], result.moves.get(id).moveLock);
+    }
+    result.normalLocks[stance] = limits;
+  }
+  result.cards = new Set([...data.cardTable('common').keys(), ...data.cardTable(id).keys()]);
+  char.last = { levels: levels.slice(), learned: learned.slice(), result };
+  char.profiles.set(key, char.last);
+  return result;
+}
+export function genericMoveTable(state, side, { data, charId }) {
+  const p = state.players[side];
+  character(p, charId);
+  const tables = profile(data, p);
+  return Object.fromEntries(
+    ['ground', 'air'].map(stance => [
+      stance,
+      Object.fromEntries(Array.from(tables[stance], ([m, ids]) => [MACRO_NAMES[m], [...ids]])),
+    ]),
+  );
+}
+
+function ownDirection(p, q) {
+  return Math.sign(q.positionX - p.positionX) || p.direction;
+}
+function holdWord(m, p, q) {
+  if (m === 1) return world(8, ownDirection(p, q));
+  if (m === 2 || m === 4) return world(4, ownDirection(p, q)) | (m === 4 ? 2 : 0);
+  if (m === 3) return 2;
+  if (m === 11) return world(8, p.direction);
+  if (inRange(m, 13, 20)) return world(128 | fly[m - 13], p.direction);
+  return m === 53 ? charge(p) : 0;
+}
+function isHold(m, p, ground) {
+  const free = p.actionId <= 5 || p.actionId === 9;
+  if (m === 0) return true;
+  if (m === 1 || m === 3) return !!(ground && free);
+  if (m === 2 || m === 4)
+    return free || guard(p.actionId) || inRange(p.actionId, 6, 9) || inRange(p.actionId, 180, 299);
+  if (m === 11) return p.actionId === 200;
+  if (inRange(m, 13, 20)) return p.actionId === 214 && p.sequenceId < 5 && p.spirit > 0;
+  return m === 53 && !!charge(p);
+}
+function recipe(m, p, q, ground) {
+  if (inRange(m, 5, 10)) return [jump[(m - 5) % 3] | (m >= 8 ? 128 : 0)];
+  if (m === 11 || m === 12) {
+    const dir = m === 11 ? 8 : 4;
+    return ground ? [128 | dir] : [0, dir, 0, dir];
+  }
+  if (inRange(m, 13, 20)) return ground ? null : [128 | fly[m - 13]];
+  if (inRange(m, 21, 24)) return guard(p.actionId) ? [128, 0, 128 | border[m - 21]] : null;
+  if (inRange(m, 25, 27)) {
+    if ((ground && !downed(p.actionId)) || (!ground && (!inRange(p.actionId, 50, 149) || m === 27))) return null;
+    const button = !(p.prevWord & 16) ? 16 : !(p.prevWord & 32) ? 32 : 128;
+    return [m === 27 ? 0 : (m === 25 ? 8 : 4) | button];
+  }
+  const card = p.hand.cards[0]?.id;
+  if (m === 52) return p.hand.cards.length > 1 ? [256] : null;
+  if (m === 51 || m === 54)
+    return card === undefined || (m === 54 && !inRange(card, 100, 199)) ? null : [512 | (m === 54 ? 2 : 0)];
+  return null;
+}
+
+function receipt(m, old, p, ids) {
+  const id = p.actionId;
+  if (m === 52) return p.inputData.keyInput.changeCard === 4 && old.inputData.keyInput.changeCard !== 4;
+  if (m === 51 && old.hand.cards[0]?.id === 12 && p.mem[2108] && !old.mem[2108]) return true;
+  if (!entered(old, p)) return false;
+  if (m === 54) return id === 690 && inRange(old.hand.cards[0]?.id, 100, 199);
+  if (m === 51)
+    return (
+      id !== 690 &&
+      (p.hand.used.length > old.hand.used.length ||
+        inRange(id, 600, 699) ||
+        (inRange(old.hand.cards[0]?.id, 100, 199) && inRange(id, 500, 599)))
+    );
+  if (inRange(m, 28, 50)) return ids?.has(id) || (m === 28 && inRange(id, 320, 329));
+  if (inRange(m, 5, 7)) return id === m + 1;
+  if (inRange(m, 8, 10)) return id === m + 200 || (m < 10 && id === m + 203);
+  if (m === 11 || m === 12) return id === m + 189 || id === m + 191;
+  if (inRange(m, 13, 20)) return id === 214;
+  if (inRange(m, 21, 24))
+    return id === [220, 222, 223, 224][m - 21] || (m === 23 && id === 226) || (m === 24 && id === 225);
+  return inRange(m, 25, 27) && (id === 197 + m - 25 || (m < 27 && id === 180 + m - 25));
+}
+
+// Simulate shared input prefixes once per decision. Only compact accepted plans
+// survive this call. An executor checks the live receipt when an opponent acts.
+const plansCache = new WeakMap();
+function plansFor(state, side, { data, charId }) {
+  const p = state.players[side],
+    q = state.players[1 - side];
+  character(p, charId);
+  let cached = plansCache.get(state);
+  if (cached?.frame !== state.frame || cached.data !== data) {
+    cached = { frame: state.frame, data, sides: [] };
+    plansCache.set(state, cached);
+  }
+  if (cached.sides[side]) return cached.sides[side];
+  const plans = { rows: new Array(MACRO_COUNT), bits: new Uint8Array(MACRO_COUNT), count: 0, cancel: false };
+  cached.sides[side] = plans;
+  plans.rows[0] = [HOLD];
+  plans.bits[0] = plans.count = 1;
+  if (state.matchState !== fighting || p.hp <= 0) return plans;
+  const metadata = profile(data, p);
+  const cancel = inRange(p.actionId, 300, 599);
+  const open = p.poseCancellable || p.poseHighJumpCancellable || p.poseFrame + 2 >= p.poseDuration;
+  if (cancel && !open) {
+    if (charge(p)) {
+      plans.rows[53] = [HOLD];
+      plans.bits[53] = 1;
+      plans.count++;
+    }
+    if (p.hand.cards.length > 1) {
+      const held = Boolean(p.prevWord & 256);
+      const before = held ? advance(state, 0, 0, data, genericAdvanceOptions) : state;
+      const after = advance(before, side ? 0 : 256, side ? 256 : 0, data, genericAdvanceOptions);
+      if (receipt(52, before.players[side], after.players[side])) {
+        plans.rows[52] = [{ words: held ? [0, 256] : [256], wait: 0, elapsed: held ? 2 : 1,
+          expected: after.players[side].actionId }];
+        plans.bits[52] = 1;
+        plans.count++;
+      }
+    }
+    return plans;
+  }
+  const ground = grounded({ state, data }, p);
+  const table = metadata[ground ? 'ground' : 'air'];
+  const { root, child, terminal } = forecastTimeline(state, side, data, metadata);
+  const waits = [{ node: root, wall: 0 }];
+  function delayed(activeTicks) {
+    while (waits.length <= activeTicks) {
+      let { node, wall } = waits.at(-1);
+      let frozen;
+      do {
+        const branch = node.state;
+        if (
+          branch.matchState !== fighting ||
+          branch.currentRound !== state.currentRound ||
+          branch.players[side].actionId !== p.actionId ||
+          wall >= 180
+        )
+          return null;
+        frozen = branch.players[side].hitstop > 0 || short(branch.players[1 - side], stop) > 0;
+        node = child(node, 0);
+        wall++;
+      } while (frozen);
+      waits.push({ node, wall });
+    }
+    return waits[activeTicks];
+  }
+  for (let m = 1; m < MACRO_COUNT; m++) {
+    if (isHold(m, p, ground)) {
+      plans.rows[m] = [HOLD];
+      plans.bits[m] = 1;
+      plans.count++;
+      continue;
+    }
+    if (m <= 4 || m === 53 || (m >= 5 && m <= 10 && !ground)) continue;
+    const ids = table.get(m);
+    if (inRange(m, 28, 50) && !ids) continue;
+    if (m === 51 || m === 54) {
+      const card = p.hand.cards[0]?.id;
+      if (!metadata.cards.has(card)) continue;
+    }
+    const facing = inRange(m, 25, 26) && !ground ? ownDirection(p, q) : p.direction;
+    let words;
+    if (metadata.attacks[m]) {
+      const spec = metadata.attacks[m];
+      const variants = p.actionId === 200 ? spec.dashing : spec.words;
+      const index = facing > 0 ? 2 : 0;
+      const release = variants[index].length === 1 && Boolean(variants[index][0] & p.prevWord & 1008);
+      words = variants[index + Number(release)];
+    } else {
+      const base = recipe(m, p, q, ground);
+      if (!base) continue;
+      words = base.map(w => world(w, facing));
+      if (words.length === 1 && words[0] & p.prevWord & 1008 && !inRange(m, 25, 27)) words = [0, ...words];
+    }
+    const wake = ground && inRange(m, 25, 27);
+    const offsets = cancel && m !== 52 ? DELAY_BUCKETS : IMMEDIATE;
+    for (let b = 0; b < offsets.length; b++) {
+      const delay = offsets[b];
+      const wait = delayed(delay);
+      if (!wait || wait.node.state.players[side].actionId !== p.actionId) break;
+      let node = wait.node,
+        old;
+      for (let i = 0; i + 1 < words.length; i++) node = child(node, words[i]);
+      old = node.state.players[side];
+      const word = words[words.length - 1];
+      const expected = terminal(node, word, m, ids);
+      const after = expected === undefined ? child(node, word).state : null;
+      let now = after ? after.players[side] : { actionId: expected, currentFrame: 0, poseFrame: 0, sequenceId: 0 },
+        elapsed = words.length;
+      if (wake && downed(now.actionId)) {
+        const branch = cloneForecastFrame(after),
+          tick = replayStepper(branch, data);
+        while (downed(branch.players[side].actionId) && elapsed < 150) {
+          old = { actionId: branch.players[side].actionId };
+          tick(side ? 0 : words.at(-1), side ? words.at(-1) : 0);
+          elapsed++;
+        }
+        now = branch.players[side];
+      }
+      if (!receipt(m, old, now, ids)) continue;
+      if (!plans.bits[m]) {
+        plans.rows[m] = [];
+        plans.count++;
+      }
+      plans.bits[m] |= 1 << b;
+      plans.cancel ||= cancel && m !== 52;
+      plans.rows[m][b] = { words, wait: wait.wall, elapsed: elapsed + wait.wall, expected: now.actionId, ids };
+    }
+  }
+  return plans;
+}
+export function extractMacroMasks(state, side, options) {
+  const plans = plansFor(state, side, options);
+  const macroMask = options.macroMask ?? new Uint8Array(MACRO_COUNT),
+    delayMask = options.delayMask ?? new Uint8Array(MACRO_COUNT);
+  macroMask.fill(0);
+  delayMask.fill(0);
+  for (let m = 0; m < MACRO_COUNT; m++) {
+    if (!plans.bits[m]) continue;
+    macroMask[m] = 1;
+    delayMask[m] = plans.bits[m];
+  }
+  return { macroMask, delayMask, legalMacroCount: plans.count, isCancelContext: plans.cancel };
+}
+
+// A skill card can issue its move immediately or install via the directional
+// card input. Read both receipts from the same plans used by the executor.
+export function resolveGenericTopCard(state, side, options) {
+  const p = state.players[side],
+    charId = character(p, options.charId),
+    card = p.hand.cards[0];
+  if (!card) return null;
+  const plans = plansFor(state, side, options);
+  const skill = inRange(card.id, 100, 199);
+  const stride = skillSlots(charId);
+  return {
+    id: card.id,
+    cost: card.cost,
+    kind: skill ? 'skill' : card.id < 100 ? 'system' : 'spell',
+    slot: skill ? (card.id - 100) % stride : null,
+    variant: skill ? Math.floor((card.id - 100) / stride) : null,
+    activate: plans.rows[51]?.[0]?.expected ?? null,
+    upgrade: plans.rows[54]?.[0]?.expected ?? null,
+  };
+}
+
+export function createMacroExecutor(options) {
+  const { side, holdCadence = DEFAULT_HOLD_CADENCE } = options;
+  if (![0, 1].includes(side) || !Number.isInteger(holdCadence) || holdCadence < 1)
+    throw RangeError('Invalid macro executor options');
+  let active,
+    previous,
+    elapsed = 0,
+    last = { active: false, committed: false, interrupted: false, elapsedFrames: 0 };
+  function observe(state) {
+    if (!active || !previous || state === previous) return;
+    const old = previous.players[side],
+      p = state.players[side],
+      { m, plan } = active;
+    elapsed++;
+    let reason = null,
+      done = false;
+    if (previous.currentRound !== state.currentRound) reason = 'round-change';
+    else if (plan.hold)
+      done = elapsed >= holdCadence || entered(old, p) || old.poseCancellable !== p.poseCancellable;
+    else if (elapsed >= plan.elapsed) {
+      done = receipt(m, old, p, plan.ids) && (m === 52 || p.actionId === plan.expected);
+      if (!done) reason = 'command-rejected';
+    } else if (
+      entered(old, p) &&
+      ((inRange(p.actionId, 50, 166) && !downed(p.actionId)) || p.direction !== old.direction)
+    )
+      reason = 'interrupted';
+    if (done || reason) {
+      last = {
+        active: false,
+        macroId: m,
+        delayBucket: active.delay,
+        elapsedFrames: elapsed,
+        committed: done,
+        interrupted: !!reason,
+        interruptReason: reason,
+      };
+      active = null;
+    }
+    previous = null;
+  }
+  return {
+    startMacro(state, m, delay = 0) {
+      observe(state);
+      const plan = plansFor(state, side, options).rows[m]?.[DELAY_BUCKETS.indexOf(delay)];
+      if (active || !plan) throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);
+      active = { plan, m, delay };
+      elapsed = 0;
+      previous = null;
+    },
+    needsDecision(state) {
+      observe(state);
+      return !active && state.matchState === fighting;
+    },
+    nextWord(state) {
+      observe(state);
+      if (!active) return 0;
+      previous = state;
+      const { plan, m } = active;
+      if (plan.hold) return holdWord(m, state.players[side], state.players[1 - side]);
+      return elapsed < plan.wait ? 0 : plan.words[Math.min(elapsed - plan.wait, plan.words.length - 1)];
+    },
+    status() {
+      return active
+        ? { active: true, macroId: active.m, delayBucket: active.delay, elapsedFrames: elapsed, committed: false }
+        : last;
+    },
+    lastOutcome() {
+      return last;
+    },
+  };
+}
+
+export function labelGenericEvent(old, p, { data, charId }) {
+  character(old, charId);
+  const id = p.actionId;
+  if (receipt(52, old, p) && old.hand.cards.length > 1) return { macro: 52, id, kind: 'cycle' };
+  if (old.hand.cards[0]?.id === 12 && p.mem[2108] && !old.mem[2108]) return { macro: 51, id, kind: 'penny' };
+  if (!entered(old, p)) return null;
+  if (id === 690) return { macro: 54, id, kind: 'upgrade' };
+  if (p.hand.used.length > old.hand.used.length || inRange(id, 600, 699)) return { macro: 51, id, kind: 'card' };
+  if (inRange(id, 300, 599)) {
+    const tables = profile(data, old);
+    const table = tables[old.positionY > 0 ? 'air' : 'ground'];
+    for (const [m, ids] of table) if (ids.has(id)) return { macro: m, id, kind: 'entry' };
+    return { macro: inRange(id, 320, 329) ? 28 : null, id, kind: 'entry' };
+  }
+  if (id === 214) {
+    const dir = world(p.prevWord & 15, p.direction),
+      i = fly.indexOf(dir);
+    return { macro: i < 0 ? null : 13 + i, id, kind: 'entry' };
+  }
+  for (let m = 5; m <= 27; m++) if (receipt(m, old, p)) return { macro: m, id, kind: 'entry' };
+  return null;
+}
+
+export function hasMacroDecision(state, side, masks) {
+  if (masks.legalMacroCount <= 1) return false;
+  const p = state.players[side];
+  return (
+    masks.legalMacroCount !== 2 ||
+    !masks.macroMask[52] ||
+    (!p.hitstop && short(state.players[1 - side], stop) <= 0 && p.currentFrame % 16 === 0)
+  );
+}
+
+export function labelGenericDecision(state, replay, side, data) {
+  const options = { data, charId: state.players[side].characterId, executor: createMacroExecutor };
+  options.labelEvent = (old, p) => labelGenericEvent(old, p, options);
+  const masks = extractMacroMasks(state, side, options);
+  const tape = tapeFor(state, replay, data, side, true, options);
+  if (!hasMacroDecision(state, side, masks) && !(masks.macroMask[52] && tape.get(1)?.event?.macro === 52))
+    return null;
+  return inverse(tape, side, data, masks, true);
+}

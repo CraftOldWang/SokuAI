@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { advance, fighting, loadMatchData, ids } from '../pressure/pressure-engine.mjs';
+import { output, readJson, readSplit, sha256 } from '../combo/split.mjs';
+import { unpack } from '../combo/extract-combo-snapshots.mjs';
+import { pct } from '../combo/openings.mjs';
+import { collect } from './extract-specialist-snapshots.mjs';
+import { techObserver, summarize } from './windows.mjs';
+import { responses, techDefense } from '../../ml/specialist-drill.mjs';
+import { humanTable, humanPath, run as measureHumans } from './eval-human-tech-bands.mjs';
+const {createAgent,loadModel,makeRng}=await import('../../ml/policy-runtime.mjs');
+
+const models=['youmu_bc_top10_high1000_v3','youmu_ppo_macro_v1_final','youmu_ppo_macro_v3_press1_final','youmu_ppo_macro_v3_combo1_final'];
+export function trial(record,policy,data,response,forward) {
+  let {state,key:{side,round}}=unpack(record);
+  const agent=createAgent(policy,{side,data,temp:0,delayTemp:0,btnTemp:1,sampleBtns:false,rng:makeRng(7)});
+  const defend=techDefense({rng:makeRng(record.frame+7),response,forward});
+  const obs=techObserver([side]);
+  const anchor=state.frame;
+  let denied=false;
+  const stats={event(e) {
+    if (e.side===side && e.kind==='comboHit' && e.amount>0 && !obs.rows.length) denied=true;
+    obs.stats.event(e);
+  }};
+  try {
+    while (state.frame-anchor<90 && state.matchState===fighting && state.currentRound===round && state.players.every(p=>p.hp>0)) {
+      globalThis.pressureTap=null;
+      const a=agent.word(state,state.frame-anchor), b=defend(state,1-side);
+      obs.setState(state);
+      globalThis.pressureTap=obs.tap;
+      state=advance(state,side?b:a,side?a:b,data,{stats});
+      obs.finalizeFrame(state);
+      if (obs.rows[0]?.frames===45) break;
+      // A second combo can lead to another tech. Only score the anchored opportunity.
+      if (!obs.rows.length && (denied || state.players[1-side].actionId<50 || state.players[1-side].actionId>=150 ||
+          state.players[1-side].realLimit>=100)) break;
+    }
+  } finally { globalThis.pressureTap=null; }
+  const event=obs.rows[0];
+  return {anchor,side,replay:record.replay,opponent:record.opponent,response,forward,elapsed:state.frame-anchor,
+    observedTech:!!event,...(event??{hit:false,counter:false,guard:false,gotHit:false,stuffed:false,
+      limit100:false,damage:0,attacks:[],behavior:null})};
+}
+export function markdown(r) {
+  return ['# Held-out tech-catch benchmark','',r.protocol,'',
+    '| Model | Trials | Teched | Catch | CH | Forced guard | Stuffed | Limit 100 | Mean hit damage | Attack IDs |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ...r.models.map(({model,summary:s,teched})=>'| '+[model,s.n,teched,...['hit','counter','guard','stuffed','limit100'].map(k=>pct(s[k])),
+      s.damage.toFixed(1),s.distinctAttackIds.length].join(' | ')+' |'),'',
+    humanTable(r.humanBands)].join('\n');
+}
+export async function run({modelPaths = models.map(model => resolve(output, '../ml-models', model + '.json')),
+  out = resolve(output, 'tech-catch-benchmark-baseline')} = {}) {
+  const [split,data]=await Promise.all([readSplit(),loadMatchData(ids)]);
+  const pool=await collect(split,data,true);
+  const report={protocol:'Three scripted responses per anchor. Tech direction alternates between anchors within each matchup and stays fixed across responses and policies. The defender techs on the first legal frame, then pulses neutral air A, B/C or holds back. The policy starts cold and greedy. Score the first observed tech over the next 45 frames, within 90 frames of reset. Rates and mean hit damage use all trials, including zero for denied techs. Attack IDs count observed post-tech Youmu attack starts, including misses.',
+    heldSets:[...split.sets].sort(),heldReplays:split.benchmark.map(({id,set,sha256})=>({id,set,sha256})),
+    snapshots:pool.snapshots.map(r=>{const {key,state}=unpack(r),q=state.players[1-key.side];
+      return {...key,untech:q.untech,realLimit:q.realLimit,action:q.actionId,y:q.positionY};}),models:[]};
+  for (const path of modelPaths) {
+    const model=basename(path,'.json'),policy=await loadModel(path);
+    const runs=[...Map.groupBy(pool.snapshots,r=>r.opponent).values()].flatMap(cell=>
+      cell.flatMap((r,i)=>responses.map(response=>trial(r,policy,data,response,i%2===0))));
+    assert.ok(runs.length>=90 && runs.length<=120);
+    report.models.push({model,sha256:sha256(await readFile(path)),summary:summarize(runs),
+      teched:runs.filter(r=>r.observedTech).length,byResponse:Object.fromEntries(responses.map(k=>[k,summarize(runs.filter(r=>r.response===k))])),runs});
+    console.log(basename(path),runs.length,'trials');
+  }
+  report.humanBands=await readJson(humanPath+'.json').catch(e=>{if(e.code==='ENOENT') return measureHumans(); throw e;});
+  await writeFile(out+'.json',JSON.stringify(report)+'\n');
+  await writeFile(out+'.md',markdown(report));
+  return report;
+}
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) await run();

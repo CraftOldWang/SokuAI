@@ -1,0 +1,303 @@
+import { advance, startMatch } from '../battle/engine.mjs';
+import { Ca as grounded, W as timeStop, y as short } from '../battle/game-rules.mjs';
+import { techDefense } from './specialist-drill.mjs';
+
+const guard = id => id >= 150 && id <= 166;
+const guardType = id => id === 158 ? 'airGuard' : id >= 159 ? 'wrongBlock' : 'correctBlock';
+const melee = id => id >= 300 && id < 400;
+const airMelee = id => id >= 306 && id <= 309;
+const hitstun = id => id >= 50 && id < 143;
+const A = 16, D = 128;
+const jabCache = new WeakMap();
+const jabDirection = (back,input) => [0,back,2][input];
+
+// Same input candidates as the pressure branch probe. Use live dispatch because
+// close/far normals and character-specific inputs do not share one action table.
+function jabs(data, charId) {
+  if (!jabCache.has(data)) jabCache.set(data, new Map());
+  const cache = jabCache.get(data);
+  if (cache.has(charId)) return cache.get(charId);
+  const base = startMatch(data, 5, 17, 14, charId);
+  const atRange = distance => {
+    base.players[0].positionX = 500;
+    base.players[1].positionX = 500 + distance;
+    const trials = [];
+    for (let input = 0; input < 3; input++) {
+      let state = base;
+      for (let tick = 1; tick <= 35; tick++) {
+        state = advance(state, 0, jabDirection(8,input) | (tick % 2 ? A : 0), data, {});
+        const p = state.players[1];
+        if (p.actionId < 300 || p.actionId >= 400) continue;
+        const pose = data.actionSequences(charId,p.actionId).sequences[p.sequenceId]?.poses[p.framePoseId ?? p.poseId];
+        if (!pose?.hitBoxes.length) continue;
+        trials.push({input, tick, reach: Math.max(...pose.hitBoxes.map(box => box.right)) + 20});
+        break;
+      }
+    }
+    return trials.sort((a,b) => a.tick - b.tick);
+  };
+  const result = [atRange(60), atRange(115)];
+  cache.set(charId,result);
+  return result;
+}
+
+function attackPose(data, char, obj, lookAhead) {
+  const poses = data.actionSequences(char,obj.actionId).sequences[obj.sequenceId]?.poses;
+  const index = obj.framePoseId ?? obj.poseId;
+  if (poses?.[index]?.hitBoxes.length) return {pose:poses[index], active:true};
+  if (!lookAhead || !poses) return {};
+  for (let i = index + 1; i < poses.length; i++) {
+    if (poses[i].hitBoxes.length) return {pose:poses[i], active:false};
+  }
+  return {};
+}
+
+function recoveryFrames(data, p) {
+  const poses = data.actionSequences(p.characterId,p.actionId).sequences[p.sequenceId]?.poses;
+  if (!poses) return 0;
+  const remaining = poses.slice(p.poseId);
+  if (remaining.some(pose=>pose.hitBoxes.length)) return 0;
+  // 623C's airborne fall loops until landing, then sequence 3 is fixed recovery.
+  if (p.actionId === 521 && p.characterId === 5 && p.sequenceId === 2) {
+    const fall = Math.ceil((p.speedY + Math.sqrt(p.speedY**2 + 2*p.gravityY*p.positionY)) / p.gravityY);
+    const landing = data.actionSequences(5,521).sequences[3].poses;
+    return Math.max(0,fall) + landing.reduce((sum,pose)=>sum+pose.duration,0);
+  }
+  return remaining.reduce((sum,pose)=>sum+pose.duration,0)-p.poseFrame;
+}
+
+function gapResponse(action, previous, contact) {
+  // 302 is the port's 6A; cover the requested 303 as well.
+  if (action === 511 && contact?.type === 'wrongBlock' && previous===contact.normal && [302,303,304].includes(previous)) return 'hold';
+  if (action === 511) return 'dash';
+  if (action === 560 && ['correctBlock','projectileBlocked'].includes(contact?.type)) return 'border';
+  if (action === 560 && contact?.type === 'wrongBlock') return 'hold';
+  if (action === 510 && previous===contact?.normal && [301,311].includes(previous)) return 'check';
+  if (action >= 400 && action <= 418) {
+    return contact?.type === 'airGuard' && airMelee(contact.normal) ? 'air' : 'groundBullet';
+  }
+  return null;
+}
+
+function overlaps(defender, hurtBoxes, attacker, hitBoxes) {
+  const bounds = (p, box) => [
+    p.positionX + (p.direction === 1 ? box.left : -box.right),
+    p.positionY - box.bottom,
+    p.positionX + (p.direction === 1 ? box.right : -box.left),
+    p.positionY - box.top,
+  ];
+  return hitBoxes.some(box => {
+    const [left, bottom, right, top] = bounds(attacker, box);
+    return hurtBoxes.some(hurt => {
+      const [x0, y0, x1, y1] = bounds(defender, hurt);
+      // Leave room for a projectile moving into range on the next tick.
+      return left < x1 + 18 && right > x0 - 18 && bottom < y1 + 8 && top > y0 - 8;
+    });
+  });
+}
+
+export function createDefenseSparringAgent({side, charId, data, rng, profile = {}}) {
+  if (![0,1].includes(side) || typeof rng !== 'function') throw Error('Expected defender side and seeded RNG');
+  if (profile === 'tech_reactive') {
+    let defend;
+    function reset(nextRng = rng) {
+      rng = nextRng;
+      defend = techDefense({rng});
+    }
+    reset();
+    return {reset, word:state => defend(state,side)};
+  }
+  const turtle = profile === 'iron_turtle';
+  if (turtle) profile = {accuracy:.98, mash:.001, punish:.005, escape:.001};
+  else if (typeof profile !== 'object' || !profile) throw Error('Unknown sparring profile');
+  const jab = jabs(data,charId);
+  let settings, memory;
+  function reset(nextRng = rng) {
+    rng = nextRng;
+    settings = {accuracy:.82 + rng() * .12, mash:.18 + rng() * .49, punish:.98,
+      escape:.24 + rng() * .43, spirit:400 + Math.floor(rng() * 251), blocks:3 + Math.floor(rng()*3),
+      graze:.8, lightGraze:.18, airEscape:.8, ...profile};
+    memory = {words:[], hits:0, lastBlock:-Infinity, nextAttempt:0, action:null, animation:-1,
+      mistake:false, approaching:false, hitstop:0, wasGuard:false};
+  }
+  reset();
+  function word(state) {
+    const p = state.players[side], q = state.players[1-side], m = memory;
+    if (p.characterId !== charId) throw Error('Sparring character mismatch');
+    const youmu = q.characterId===5;
+    const back = p.positionX === q.positionX ? (p.direction === 1 ? 4 : 8) : p.positionX > q.positionX ? 8 : 4;
+    const forward = back ^ 12, distance = Math.abs(p.positionX - q.positionX);
+    const blocking = guard(p.actionId), normal = melee(q.actionId);
+    const newMove = q.actionId !== m.action || q.currentFrame < m.animation;
+    if (blocking && (!m.wasGuard || p.hitstop > m.hitstop || m.blockedProjectile)) {
+      m.hits = state.frame - m.lastBlock > 90 ? 1 : m.hits + 1;
+      m.lastBlock = state.frame;
+      m.contact = {type:p.actionId===158 ? 'airGuard' :
+        m.blockedProjectile ? 'projectileBlocked' : guardType(p.actionId),
+        normal:normal ? q.actionId : melee(m.action) ? m.action : m.contact?.normal};
+    }
+    m.blockedProjectile = false;
+    m.wasGuard = blocking;
+    m.hitstop = p.hitstop;
+    if (newMove) {
+      m.mistake = rng() >= settings.accuracy;
+      m.sawActive = false;
+    }
+    if (q.actionId !== m.action) {
+      if (m.dashUntil >= state.frame && (m.dashKind!=='air' || q.actionId>=300)) {
+        m.dashUntil = undefined;
+        m.words.length = 0;
+      }
+      m.gapStart = state.frame;
+      m.response = youmu && !turtle && gapResponse(q.actionId,m.action,state.frame-m.lastBlock<=55 ? m.contact : undefined);
+      m.gapAttempted = false;
+      m.gapCovered = false;
+      m.punishDecision = undefined;
+    }
+    m.action = q.actionId;
+    m.animation = q.currentFrame;
+    const attack = q.actionId >= 300 ? attackPose(data,q.characterId,q,true) : {};
+    m.sawActive ||= !!attack.active;
+    let pose = attack.pose;
+    let incoming = false, nearbyBullet = false;
+    const hurtBoxes = data.actionSequences(charId,p.actionId).sequences[p.sequenceId]?.poses[p.framePoseId ?? p.poseId]?.hurtBoxes;
+    for (const obj of state.objectManagers[1-side].slots) {
+      if (!obj || obj.collisionLimit <= 0 || obj.collisionType !== 0 ||
+          Math.abs(obj.positionX - p.positionX) > 155 || Math.abs(obj.positionY - p.positionY) > 150) continue;
+      const projectile = attackPose(data,q.characterId,obj,false).pose;
+      nearbyBullet ||= !!(obj.customRect || projectile);
+      if (obj.customRect || projectile && hurtBoxes && overlaps(p,hurtBoxes,obj,projectile.hitBoxes)) {
+        incoming = true;
+        pose ??= projectile;
+        break;
+      }
+    }
+    const flags = pose?.attackFlags;
+    let low = flags?.lowHit && !flags.midHit;
+    if (flags && flags.midHit !== flags.lowHit && m.mistake && m.response !== 'hold') low = !low;
+    const hold = back | (low ? 2 : 0);
+    m.gapCovered ||= m.response==='groundBullet' && incoming;
+    const chargeStartup = youmu && (q.actionId === 302 || q.actionId === 304) &&
+      q.mem?.[2036] && attack.pose && !m.sawActive;
+    if (chargeStartup && nearbyBullet) {
+      m.words.length = 0;
+      return hold;
+    }
+    if (p.hitstop || short(q,timeStop) > 0) return hold;
+    if (m.response === 'hold') return hold;
+    if (m.words.length) return m.words.shift();
+    // A tap also sets the latch on entry. It clears on the first released frame.
+    const nakedCharge = chargeStartup && (q.sequenceId > 0 || q.currentFrame > 0);
+    const ground = grounded({state,data},p);
+    const free = ground && p.actionId <= 5;
+    const airFree = !ground && (p.actionId < 50 || [202,203,214].includes(p.actionId));
+    const candidate = jab[Number(distance > 90)].find(j => j.reach >= distance);
+    if (m.chainUntil >= state.frame && melee(p.actionId) && hitstun(q.actionId) && m.chainHits < 3) {
+      if (p.comboCount > m.comboCount) {
+        m.chainHits++;
+        m.comboCount = p.comboCount;
+      }
+      if (m.chainHits < 3) return p.prevWord & A ? 0 : A;
+    }
+    const startJab = () => {
+      if (p.prevWord & A) return 0;
+      m.dashUntil = undefined;
+      m.chainUntil = state.frame + 80;
+      m.chainHits = 0;
+      m.comboCount = 0;
+      m.nextAttempt = state.frame + candidate.tick;
+      return jabDirection(back,candidate.input) | A;
+    };
+    if (m.dashUntil >= state.frame && !hitstun(q.actionId)) {
+      if (p.actionId >= 202 && p.actionId <= 203 || p.actionId === 214 || p.actionId >= 225 && p.actionId <= 226) {
+        m.grazedAt ??= state.frame;
+        if (state.frame-m.grazedAt >= 4 && distance < 145 && Math.abs(p.positionY-q.positionY) < 125 && !incoming) {
+          return p.prevWord & A ? 0 : A;
+        }
+        return 0;
+      }
+      if ([200,204,223,224].includes(p.actionId)) {
+        m.grazedAt ??= state.frame;
+        const passedShot = m.dashKind==='groundBullet' ? distance<=85 :
+          q.actionId === 560 ? q.sequenceId>=2 : q.currentFrame>=29 || m.projectileGrazed;
+        if (candidate && q.positionY < 70 && passedShot && !incoming) {
+          if (p.actionId===200) return 0;
+          if (p.actionId===204) return startJab();
+        }
+        return p.actionId===200 ? forward | D : 0;
+      }
+      if (free && m.grazedAt !== undefined && candidate && !incoming && q.positionY<80) return startJab();
+      if (free && m.dashKind !== 'air') return forward | D;
+      if (airFree && m.dashKind === 'air') {
+        if (distance<130 && Math.abs(p.positionY-q.positionY)<125 && m.grazedAt!==undefined && !incoming) {
+          return p.prevWord & A ? 0 : A;
+        }
+        return p.prevWord & D ? 0 : forward | D;
+      }
+      if (blocking) return hold;
+    }
+    const groundBulletGap = !m.gapCovered && !attack.active && distance>=70 && distance<=220 && q.positionY<165 &&
+      q.currentFrame<=28 && state.frame-m.gapStart<=28 && state.frame>=m.nextAttempt;
+    if (m.response && !m.gapAttempted && state.frame-m.gapStart<=40 && distance<=250 &&
+        (m.response!=='groundBullet' || groundBulletGap) &&
+        (m.response==='air' ? airFree || p.actionId===158 : free || m.response==='border' && ground && blocking && p.actionId<=157)) {
+      m.gapAttempted = true;
+      const chance=m.response==='check' ? settings.lightGraze : m.response==='air' ? settings.airEscape : settings.graze;
+      if (rng() < chance) {
+        m.dashUntil = state.frame + (m.response==='air' ? 85 : 42);
+        m.dashKind = m.response;
+        m.grazedAt = undefined;
+        m.projectileGrazed = false;
+        if (m.response==='air') {
+          m.words = blocking ? [forward,forward|D] : [forward,0,forward];
+          return blocking ? forward|D : 0;
+        }
+        if (blocking) m.words = [forward,forward|D];
+        return forward | D;
+      }
+    }
+    const stressed = p.spirit <= settings.spirit || m.hits >= settings.blocks && state.frame - m.lastBlock <= 90;
+    const canBorderEscape = blocking && p.actionId <= 158;
+    const escapeCharge = nakedCharge && (canBorderEscape || stressed && free);
+    if ((stressed || escapeCharge) && distance <= 240 && (escapeCharge || state.frame >= m.nextAttempt) &&
+        (free || canBorderEscape)) {
+      m.nextAttempt = state.frame + 9;
+      if (escapeCharge || rng() < settings.escape) {
+        if (blocking) {
+          const dir = escapeCharge || rng() < .5 ? 2 : back;
+          m.words = [dir,dir|128];
+          return dir|128;
+        }
+        m.words = [129,1];
+        return 2;
+      }
+    }
+    if (!free || incoming) return hold;
+    const youmu623C = youmu && q.actionId===521;
+    const recovery = q.actionId >= 300 && q.actionId < 600 &&
+      (m.sawActive || normal || q.collisionType!==0 || youmu623C && q.sequenceId>=2)
+      ? recoveryFrames(data,q) : 0;
+    const landingAtJab = candidate && (q.positionY===0 || q.positionY + q.speedY*candidate.tick -
+      Math.max(0,q.gravityY)*candidate.tick*(candidate.tick+1)/2 <= -20);
+    if (!turtle && candidate && recovery>=candidate.tick+8 && state.frame>=m.nextAttempt &&
+        (youmu623C ? landingAtJab : q.positionY<75)) {
+      m.punishDecision ??= rng() < settings.punish;
+      if (m.punishDecision) return startJab();
+    }
+    const gap = !attack.active && (normal || q.actionId <= 5 || q.actionId >= 400) && !m.response;
+    if (candidate && q.positionY < 100 && gap && (nakedCharge || state.frame >= m.nextAttempt)) {
+      m.nextAttempt = state.frame + candidate.tick;
+      if (nakedCharge || rng() < (recovery && turtle ? settings.punish : settings.mash)) {
+        return jabDirection(back,candidate.input) | A;
+      }
+    }
+    if (distance > 280) m.approaching = true;
+    if (distance < 140) m.approaching = false;
+    return !turtle && m.approaching && !pose ? forward : hold;
+  }
+  return {reset, word, event(e) {
+    if (e.side!==side) return;
+    if (e.kind==='projectileBlocked') memory.blockedProjectile = true;
+    if (e.kind==='projectileGrazed') memory.projectileGrazed = true;
+  }};
+}

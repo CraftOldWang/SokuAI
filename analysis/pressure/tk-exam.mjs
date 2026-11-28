@@ -1,0 +1,40 @@
+import { advance, startMatch } from '../../battle/engine.mjs';
+import { createMacroExecutor, extractMacroMasks } from '../../ml/macros.mjs';
+
+// Frames are one-based input frames. Advantage is the difference between
+// the first neutral defender and attacker frames after the blocked j.6A.
+export function tkTrial(data, {distance=60, low=false, normal=0, policyWord, snapshot, side=0, horizon=100}={}) {
+  let state = snapshot ?? startMatch(data,5,7,14,0);
+  if (!snapshot) {
+    state.players[0].positionX = 500;
+    state.players[1].positionX = 500+distance;
+  }
+  const options = {side, data, actionable:true, v3:true};
+  const executor = createMacroExecutor(options);
+  let jump=null, attack=null, height=null, guard=null, attackerFree=null, defenderFree=null;
+  for (let f=1; f<=horizon; f++) {
+    let word;
+    if (policyWord) word = policyWord(state, f-1);
+    else {
+      if (executor.needsDecision(state)) {
+        const {macroMask} = extractMacroMasks(state,side,options);
+        const macro = normal && f===1 ? normal : !jump && macroMask[9] ? 9 :
+          jump && !attack && macroMask[32] ? 32 : 0;
+        executor.startMacro(state,macro);
+      }
+      word = executor.nextWord(state);
+    }
+    const away = !snapshot || state.players[1-side].positionX >= state.players[side].positionX ? 8 : 4;
+    const guardWord = away | (low ? 2 : 0);
+    state = advance(state,side ? guardWord : word,side ? word : guardWord,data,{});
+    const p = state.players[side], q = state.players[1-side];
+    if (!jump && p.actionId === 209) jump=f;
+    if (!attack && jump && p.actionId === 307) { attack=f; height=p.positionY; }
+    if (attack && q.actionId>=150 && q.actionId<=166) guard=q.actionId;
+    if (guard && !attackerFree && p.actionId<=5) attackerFree=f;
+    if (guard && !defenderFree && !(q.actionId>=150 && q.actionId<=166)) defenderFree=f;
+    if (attackerFree && defenderFree) break;
+  }
+  return {jump,attack,height,guard,advantage:attackerFree && defenderFree ? defenderFree-attackerFree : null,
+    fast:jump !== null && attack === jump+6 && height === 17.5};
+}

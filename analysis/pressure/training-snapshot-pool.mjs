@@ -1,0 +1,102 @@
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { deserialize, serialize } from 'node:v8';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+
+export const top10 = Object.freeze([0,2,3,5,6,7,9,14,17,18]);
+export const categories = Object.freeze(['corner_guard','mid_guard','wrong_block','myon_2c_cover','tk_setup']);
+export const manifestPath = new URL('../../output/external-replays/soku-top10-high/manifest.json', import.meta.url);
+export const baselinePath = new URL('../../output/analysis/pressure-benchmark-baseline.json', import.meta.url);
+export const defaultPool = new URL('../../output/analysis/pressure-train-snapshots-top10.json', import.meta.url);
+export const poolFormat = 'pressure-training/v1';
+
+export async function readPartition(source = manifestPath, benchmark = baselinePath) {
+  const [manifest, baseline] = await Promise.all([source, benchmark].map(async path =>
+    JSON.parse(await readFile(path, 'utf8'))));
+  const byId = new Map(manifest.replays.map(row => [row.id, row]));
+  if (byId.size !== manifest.replays.length || manifest.replays.some(r => !r.id || r.set == null ||
+      source === manifestPath && !r.verified?.ok)) {
+    throw Error('Invalid or duplicate replay in training manifest');
+  }
+  const sets = new Set();
+  for (const {set, replay, opponent} of baseline.snapshots) {
+    const source = byId.get(replay);
+    if (set == null || String(source?.set) !== String(set) || source?.oppId !== opponent) {
+      throw Error('Benchmark provenance mismatch: ' + replay);
+    }
+    sets.add(String(set));
+  }
+  if (sets.size !== 14) throw Error('Expected 14 held-out benchmark sets');
+  const heldIds = new Set(manifest.replays.filter(r => sets.has(String(r.set))).map(r => r.id));
+  function check({replay, set, opponent, side}) {
+    const row = byId.get(replay);
+    if (!row?.verified?.ok || sets.has(String(set)) || heldIds.has(replay) || String(row.set) !== String(set) ||
+        ![0,1].includes(side) || row.oppId !== opponent || row.characters[side] !== 5 ||
+        row.characters[1-side] !== opponent) throw Error('Excluded or mismatched training snapshot: ' + replay);
+  }
+  return {rows: manifest.replays.filter(r => r.verified?.ok && !heldIds.has(r.id)), sets, heldIds,
+    heldRows: manifest.replays.filter(r => heldIds.has(r.id)), check};
+}
+
+// Each compressed record owns its engine arrays. A reset inflates just one record.
+export function pack(key, state) {
+  return {...key, packed: deflateRawSync(serialize({key, state})).toString('base64')};
+}
+
+export async function loadTrainingPool(path = defaultPool, {specialist = false, combo = false, generic = false} = {}) {
+  const pool = JSON.parse(await readFile(path, 'utf8'));
+  if (pool.format !== poolFormat || !pool.snapshots?.length) throw Error('Unsupported training pool');
+  const targetChar = pool.targetChar ?? 5;
+  const rival = targetChar !== 5;
+  if (rival && (!generic || specialist || !Number.isInteger(targetChar) || typeof pool.replayManifest !== 'string')) {
+    throw Error('Rival combo pool requires a generic episode and replay provenance');
+  }
+  const split = rival
+    ? await (await import('../combo/rival-replay-selection.mjs')).readRivalSelection(
+      resolve(dirname(path instanceof URL ? fileURLToPath(path) : path), pool.replayManifest), targetChar)
+    : await readPartition();
+  const groups = new Map();
+  const drills = specialist ? await import('../../ml/specialist-drill.mjs') : null;
+  const allowedCategories = drills ? Object.keys(drills.specialistProfiles) : categories;
+  const provenance = specialist || pool.snapshots.some(row=>row.category==='guard_crush_followup')
+    ? await (await import('../combo/split.mjs')).readSplit() : null;
+  for (const row of pool.snapshots) {
+    const synthetic = drills?.remiliaCategories.includes(row.category);
+    if (rival) {
+      const replay = split.byId.get(row.replay);
+      if (!replay || replay.set !== row.set || !replay.eligibleSides.includes(row.side) ||
+          replay.characters[1-row.side] !== row.opponent) throw Error('Excluded or mismatched rival snapshot: ' + row.replay);
+    } else if (synthetic) {
+      const id = `v4-3-remilia-seed-${row.seed}`;
+      if (!Number.isInteger(row.seed) || row.seed<101 || row.seed>160 || row.set!==id || row.replay!==id ||
+          row.side!==0 || row.opponent!==6 || !/^[a-f0-9]{64}$/.test(row.sha256) ||
+          provenance.overlaps({id:row.replay,set:row.set,sha256:row.sha256})) throw Error('Invalid Remilia simulation provenance');
+    } else {
+      split.check(row);
+      if (provenance?.overlaps(provenance.byId.get(row.replay))) throw Error('Held-out training replay');
+    }
+    const crush = combo && row.category==='guard_crush_followup';
+    if ((!crush && !allowedCategories.includes(row.category)) || !rival && !top10.includes(row.opponent)) throw Error('Invalid reset pool category or opponent');
+    if (!groups.has(row.opponent)) groups.set(row.opponent, []);
+    groups.get(row.opponent).push(row);
+  }
+  function restore(row) {
+    const {packed, ...descriptor} = row;
+    const {key, state} = deserialize(inflateRawSync(Buffer.from(packed, 'base64')));
+    if (Object.keys(key).length !== Object.keys(descriptor).length ||
+        Object.entries(descriptor).some(([k,v]) => key[k] !== v) || state.frame !== key.frame ||
+        state.currentRound !== key.round || state.players[key.side].characterId !== targetChar ||
+        state.players[1-key.side].characterId !== key.opponent) throw Error('Snapshot cache mismatch');
+    const defender = state.players[1-key.side];
+    if (key.category==='guard_crush_followup' && ![143,145].includes(defender.actionId) ||
+        key.category==='remilia_22b_defense' && defender.actionId!==560 ||
+        key.category==='remilia_564_punish' && defender.actionId!==564) throw Error('Invalid drill starting action');
+    return {state, key};
+  }
+  return {groups, restore, sample(char, rng) {
+    const rows = groups.get(char);
+    if (!rows?.length) throw Error('No training snapshots for opponent ' + char);
+    return restore(rows[Math.floor(rng() * rows.length)]);
+  }};
+}

@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { loadMatchData, ids } from '../pressure/pressure-engine.mjs';
+import { eligibleSides } from '../pressure/eval-human-elo-bands.mjs';
+import { scan, spell, confirmable, mean, pct, label } from './openings.mjs';
+import { output, readJson, readSplit, sha256 } from './split.mjs';
+
+export const humanPath = resolve(output,'human-elo-combo-bands');
+const root = fileURLToPath(new URL('../../output/external-replays/soku-elo-tiers/', import.meta.url));
+export function summarize(rows) {
+  const limited = c => c.limit >= 100;
+  const cells = Object.fromEntries(['corner','mid'].map(z => {
+    const cell = rows.filter(c => c.zone === z);
+    return [z,{n:cell.length, limitRate:mean(cell,limited)}];
+  }));
+  return {n:rows.length,limitRate:mean(rows,limited),...cells,damage:mean(rows,c=>c.damage),
+    hits:mean(rows,c=>c.hits),oneHitDrop:mean(rows,c=>c.hits===1 && !limited(c)),
+    spellFinisher:mean(rows,c=>spell(c.finisher))};
+}
+
+function table(title, first, rows) {
+  return [title,'',
+    '| '+first+' | Openings | 出圈 | Corner (n) | Mid (n) | Mean damage | Mean hits | 1-hit drop | Spell finish |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ...rows.map(([key,s]) => '| '+[key,s.n,pct(s.limitRate),
+      ...[s.corner,s.mid].map(z=>pct(z.limitRate)+' ('+z.n+')'),s.damage?.toFixed(1)??'—',
+      s.hits?.toFixed(2)??'—',pct(s.oneHitDrop),pct(s.spellFinisher)].join(' | ')+' |'),''].join('\n');
+}
+export function humanTable(report) {
+  return ['## Human Elo combo reference bands','', report.protocol,'',
+    ...[['all','All damaging hit openings'],['confirmable','Confirmable melee and skill starters']].map(([k,title])=>
+      table('### '+title,'Elo',report.bands.map(b=>[b.elo,b[k]]))),
+    table('### 2500 Elo starter breakdown','Starter (action ID)',report.starters.map(s=>[label(s.id)+' ('+s.id+')',s]))].join('\n');
+}
+
+export async function run({save=true}={}) {
+  const [manifest, split, data] = await Promise.all([readJson(resolve(root,'manifest.json')),readSplit(),loadMatchData(ids)]);
+  const report = {protocol:'Observed human matches. Each in-band Youmu side contributes its own openings. 出圈 uses peak defender realLimit ≥100. Corner uses defender X ≤120 or ≥1160 on the opening hit. Damage and hits include the starter. A 1-hit drop is any single hit below limit, including a round-ending hit. Spell finish uses the last damaging hit’s originating action (600–689).',bands:[],starters:[]};
+  const seen = new Set();
+  for (const elo of [1800,2000,2300,2500]) {
+    const tier='elo_'+elo, bounds=manifest.tierStats[tier];
+    const entries=manifest.replays.filter(r=>r.verified?.ok === true && r.tier===tier);
+    assert.equal(entries.length,40);
+    const rows=[];
+    let perspectives=0, excluded=0;
+    for (const r of entries) {
+      assert.ok(!seen.has(r.id),r.id);
+      seen.add(r.id);
+      const hash = sha256(await readFile(resolve(root,r.file)));
+      if (split.overlaps({...r,sha256:hash})) { excluded++; continue; }
+      const sides=eligibleSides(r,bounds);
+      assert.ok(sides.length,r.id);
+      perspectives+=sides.length;
+      rows.push(...await scan(root,r,sides,data));
+    }
+    const confirmed = rows.filter(c=>confirmable.has(c.starter));
+    assert.ok(confirmed.length && confirmed.length <= rows.length);
+    report.bands.push({elo,bounds:[bounds.rmin,bounds.rmax],replays:entries.length-excluded,excluded,perspectives,
+      all:summarize(rows),confirmable:summarize(confirmed)});
+    if (elo===2500) report.starters = [...Map.groupBy(rows,c=>c.starter)]
+      .map(([id,c])=>({id,confirmable:confirmable.has(id),...summarize(c)})).sort((a,b)=>b.n-a.n || a.id-b.id);
+    console.log(elo,rows.length,'openings;',confirmed.length,'confirmable');
+  }
+  if (save) {
+    await writeFile(humanPath+'.json',JSON.stringify(report,null,2)+'\n');
+    await writeFile(humanPath+'.md',humanTable(report)+'\n');
+  }
+  return report;
+}
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) await run();

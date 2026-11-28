@@ -1,0 +1,130 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { observer, walk, readReplay, guard, zone, fighting, ids } from './pressure-engine.mjs';
+import { forkObserver, chooseJab } from './pressure-branches.mjs';
+
+// Load the pressure observer before modules that also import the battle engine.
+const { persistentMyon, coverShots } = await import('../../ml/myon.mjs');
+
+export const defaultBaselinePath = fileURLToPath(new URL('../../output/analysis/pressure-benchmark-baseline.json', import.meta.url));
+
+export async function heldOutRows(root, manifest, legacyMetaPaths, baselinePath = defaultBaselinePath) {
+  const baseline = baselinePath === null ? null : await readFile(baselinePath,'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (baseline !== null) {
+    const { snapshots: snapshotKeys } = JSON.parse(baseline);
+    if (!Array.isArray(snapshotKeys) || !snapshotKeys.length) throw Error('Benchmark baseline has no snapshots');
+    const byId = new Map(manifest.replays.map(row => [row.id,row]));
+    const sets = new Set(snapshotKeys.map(({ replay, set, opponent }) => {
+      const row = byId.get(replay);
+      if (set == null || !row || String(row.set) !== String(set) || row.oppId !== opponent) {
+        throw Error('Benchmark snapshot does not match the replay manifest: ' + replay);
+      }
+      return String(set);
+    }));
+    return {rows:manifest.replays.filter(row => sets.has(String(row.set))),snapshotKeys};
+  }
+
+  // Exclude a whole set if either historical BC dataset contains a replay in it.
+  const known = new Set();
+  for (const path of legacyMetaPaths) {
+    const meta = JSON.parse(await readFile(path,'utf8'));
+    for (const id of meta.replayIds) known.add(id);
+  }
+  const { benchmarkSets } = await import('../../ml/replay-sets.mjs');
+  const sets = benchmarkSets(manifest.replays);
+  const held = manifest.replays.filter(r => sets.has(String(r.set)));
+  const excluded = new Set();
+  for (const r of held) {
+    const hash=createHash('sha256').update(await readFile(resolve(root,r.file))).digest('hex').slice(0,16);
+    if (known.has(hash) || known.has(r.id)) excluded.add(r.set);
+  }
+  return {rows:held.filter(r => !excluded.has(r.set)),snapshotKeys:null};
+}
+
+function captureSnapshot(base, data, state, row, side, kind, cell, contact) {
+  const key={kind,opponent:row.oppId,set:row.set,replay:row.id,side,round:state.currentRound,frame:state.frame,
+    zone:cell,guard:state.players[1-side].actionId,source:contact?.source??412};
+  const snapshot=structuredClone(state), history=forkObserver(base,data,snapshot);
+  const jab = (kind==='corner'||kind==='mid') && chooseJab(snapshot,data,history,key,['5A','4A','2A','6A','3A']);
+  if (jab) key.jab = jab.input;
+  globalThis.pressureTap=base.tap;
+  return {key,snapshot,history,jab};
+}
+
+async function collectPinnedSnapshots(root, rows, data, keys) {
+  const byId = new Map(rows.map(row => [row.id,row]));
+  const samples = new Map();
+  for (const [id,replayKeys] of Map.groupBy(keys,key=>key.replay)) {
+    const row = byId.get(id);
+    const replay = await readReplay(resolve(root,row.file),row);
+    const base = observer(data);
+    const byFrame = Map.groupBy(replayKeys,key=>key.frame);
+    try {
+      walk(replay,data,base,state=>{
+        const frameKeys = byFrame.get(state.frame);
+        if (!frameKeys || state.matchState!==fighting) return;
+        for (const key of frameKeys) {
+          const p = state.players[key.side], q = state.players[1-key.side];
+          if (p?.characterId!==5 || q.characterId!==key.opponent) continue;
+          const contact = base.sides[key.side].contacts.at(-1);
+          const blocked = contact?.f===state.frame && guard(q.actionId);
+          const sample = captureSnapshot(base,data,state,row,key.side,key.kind,zone(q.positionX),blocked?contact:null);
+          if (!isDeepStrictEqual(sample.key,key)) {
+            throw Error(`Benchmark snapshot changed: expected ${JSON.stringify(key)}, got ${JSON.stringify(sample.key)}`);
+          }
+          samples.set(key,sample);
+        }
+        byFrame.delete(state.frame);
+        return byFrame.size>0;
+      });
+    } finally {
+      globalThis.pressureTap=null;
+    }
+  }
+  return keys.map(key=>{
+    if (!samples.has(key)) throw Error(`Cannot reproduce benchmark snapshot: ${key.replay} frame ${key.frame} side ${key.side} (${key.kind})`);
+    return samples.get(key);
+  });
+}
+
+export async function collectSnapshots(root, rows, data, snapshotKeys = null) {
+  if (snapshotKeys !== null) return collectPinnedSnapshots(root,rows,data,snapshotKeys);
+  const samples=[];
+  for (const opponent of ids) {
+    const counts = {mid:0, corner:0, wrong:0, busy:0};
+    const complete = () => Object.values(counts).every(n => n===2);
+    for (const r of rows.filter(r=>r.oppId===opponent)) {
+      const base=observer(data), replay=await readReplay(resolve(root,r.file),r);
+      const last = new Map();
+      walk(replay,data,base,state=>{
+        if (state.matchState!==fighting) return;
+        for (const side of [0,1]) {
+          const p=state.players[side], q=state.players[1-side];
+          if (p.characterId!==5 || q.characterId!==opponent) continue;
+          const contact=base.sides[side].contacts.at(-1);
+          const blocked=contact?.f===state.frame && guard(q.actionId);
+          const cell=zone(q.positionX);
+          const busy=persistentMyon(state,side)?.sequenceId===5 && coverShots(state,side).length>0 &&
+            base.sides[side].command?.id===412;
+          for (const [kind,eligible] of [[cell,blocked],['wrong',blocked && q.actionId>=159 &&
+              [302,304].includes(contact?.source)],['busy',busy]]) {
+            if (!eligible || counts[kind]>=2 || state.frame-(last.get(kind)??-Infinity)<180) continue;
+            counts[kind]++;
+            last.set(kind,state.frame);
+            samples.push(captureSnapshot(base,data,state,r,side,kind,cell,blocked?contact:null));
+          }
+        }
+        return !complete();
+      });
+      if (complete()) break;
+    }
+    if (counts.mid!==2 || counts.corner!==2) throw Error('Insufficient pressure snapshots for matchup '+opponent);
+  }
+  return samples;
+}
