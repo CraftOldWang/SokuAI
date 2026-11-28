@@ -32,7 +32,7 @@ node battle/run-mirror.mjs 1200
 node ml/export-macro-dataset.mjs --schema v4 --replays output/external-replays/soku-top10-high/manifest.json --limit 48 --out output/tutorial/data
 python ml/train_bc_macro.py --data output/tutorial/data --out-dir output/tutorial/models --out-tag youmu_bc_demo --epochs 1 --device cpu
 python ml/train_ppo_macro.py --bc-ckpt output/tutorial/models/youmu_bc_demo.pt --out-dir output/tutorial/models --out-tag youmu_ppo_demo --workers 1 --envs-per-worker 1 --rollout-steps 64 --chunk-len 32 --updates 1 --device cpu
-node ml/export-replay.mjs --model output/tutorial/models/youmu_ppo_demo_final.json --opponent lua --seed 1 --mode full-match --out output/tutorial/demo.rep --verify --no-copy-to-game
+node ml/export-replay.mjs --model output/tutorial/models/youmu_ppo_demo_final.json --opponent lua --seed 1 --mode full-match --max-frames 20000 --out output/tutorial/demo.rep --verify --no-copy-to-game
 ```
 
 1. 导出器回放双方逐帧输入，在可决策时刻标注妖梦选择的宏动作与取消延迟。带 set 的清单可以按整组留出评测，避免同组录像跨集合。
