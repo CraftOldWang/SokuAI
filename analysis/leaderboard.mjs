@@ -129,7 +129,7 @@ function bo3Cell(report) {
   return report ? `${report.wins}/${report.matches} (${pct(report.winRate)})` : '—';
 }
 
-function markdown({ models, humans, skippedReports, v4_2 }) {
+function markdown({ models, humans, skippedReports, v4_2, v4_3 }) {
   const hasTech = models.some(row => row.techCatch.length);
   const headings = ['模型 / 人类 Elo', '压制 n', '命中', '破防', '均削灵', '抓逃', '挥空',
     '连段 n', '出圈', '版边 / 中场', '连段均伤', '连段前五攻击占比', 'BO3 胜场'];
@@ -143,13 +143,15 @@ function markdown({ models, humans, skippedReports, v4_2 }) {
   for (const row of [...models, ...humans]) {
     const { pressure, combo, bo3, elo } = row;
     const p = pressure?.pressure, c = combo?.summary;
-    const cells = [elo ? 'Human ' + elo : '`' + short(row.model) + '`',
+    const label = row.update == null ? '' : ' · U' + row.update + (row.showcase ? ' Showcase' : ' best');
+    const cells = [elo ? 'Human ' + elo : '`' + short(row.model) + '`' + label,
       p?.n ?? '—', pct(p?.hit), pct(p?.crush), decimal(p?.spiritDamage), pct(p?.catchRate), pct(p?.whiffRate),
       c?.n ?? '—', pct(c?.limitRate), c ? pct(c.corner.limitRate) + ' / ' + pct(c.mid.limitRate) : '—',
       decimal(c?.damage), pct(c?.top5Share), bo3Cell(bo3)];
     if (hasTech) cells.push(row.techCatch?.map(({ summary, source }) => {
       const rate = summary.catchRate ?? summary.techCatchRate ?? summary.successRate ?? summary.hit;
-      return `[${rate == null ? '报告' : pct(rate)}](./${encodeURIComponent(source.split('/').at(-1))})`;
+      const link = source.slice(analysis.length).split('/').map(encodeURIComponent).join('/');
+      return `[${rate == null ? '报告' : pct(rate)}](./${link})`;
     }).join(' / ') || '—');
     lines.push(tableRow(cells));
   }
@@ -174,12 +176,75 @@ function markdown({ models, humans, skippedReports, v4_2 }) {
     }
     lines.push('', '总榜的 V4_2 BO3 主列为标准 100 场。[完整评测](./ppo-macro-v4-2-report.md)');
   }
+  if (v4_3) {
+    const opponents = Object.keys(v4_3.opponents);
+    const headers = ['检查点', '标准 100', '标准 100（0.6）', '原 Rival 40', 'V2 Rival 60',
+      '直战 U240', ...Object.values(v4_3.opponents).map(model => '`' + model + '`')];
+    lines.push('', '## V4_3 Rival 与直战', '', tableRow(headers), tableRow(headers.map(() => '---')));
+    for (const [id, row] of Object.entries(v4_3.checkpoints)) {
+      lines.push(tableRow([id + ' U' + row.update + (id === v4_3.selected ? ' Showcase' : ''),
+        row.standard, row.standard06, row.original, row.v2Rivals, row.headToHead,
+        ...opponents.map(key => cell(row.opponents[key]))]));
+    }
+    lines.push('', '总榜 BO3 主列沿用历史温度的标准 100 场。V2 Rival 包含五个 V2 陪练和 V1 Boss 衣玖。' +
+      '[完整评测](./ppo-macro-v4-3-report.md)');
+  }
   lines.push('', '— 表示缺少报告或分母。BO3 汇总按报告覆盖的对手和场次计数，卡表与帧上限见 JSON 明细。');
   if (skippedReports.length) {
     lines.push('', '以下报告使用了不同的快照或评测配置，已从总榜排除。');
     for (const { source } of skippedReports) lines.push('- `' + source + '`');
   }
   return lines.join('\n') + '\n';
+}
+
+const cell = row => row.wins + '/' + row.matches;
+
+async function optionalReport(source) {
+  return readJson(source).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+}
+
+function v43Leaderboard(report, source) {
+  const { checkpoints, combat, selection, benchmarks, benchmarkSources } = report;
+  const entries = ['best', 'final'];
+  const rivalRows = suite => Object.fromEntries(Object.entries(suite.v2).map(([key, row]) =>
+    [key, { wins: row.wins, matches: row.matches, roundsWon: row.roundsWon,
+      roundsLost: row.roundsLost, avgDmgDealt: row.avgDmgDealt, avgDmgTaken: row.avgDmgTaken }]));
+  const v4_3 = {
+    source,
+    selected: selection.checkpoint,
+    decisiveMetric: selection.decisiveMetric,
+    opponents: Object.fromEntries(Object.entries(combat.final.v2).map(([key, row]) => [key, modelId(row.opponent)])),
+    checkpoints: Object.fromEntries(entries.map(id => {
+      const row = combat[id];
+      return [id, { model: modelId(checkpoints[id].model), update: checkpoints[id].update,
+        modelSha256: checkpoints[id].sha256, standard: cell(row.standardTotal), standard06: cell(row.standardTotal06),
+        common: cell(row.common), common06: cell(row.common06), original: cell(row.originalRivals),
+        v2Rivals: cell(row.v2Total), headToHead: cell(row.direct.v42), opponents: rivalRows(row) }];
+    })),
+    v4_2_control: { v2Rivals: cell(combat.v42.v2Total), opponents: rivalRows(combat.v42) },
+  };
+  const rows = entries.map(id => {
+    const { model, update, sha256 } = checkpoints[id];
+    const { pressure, combo, tech } = benchmarks[id];
+    const { standard, standardTotal: { wins, matches } } = combat[id];
+    return {
+      model: modelId(model), update, showcase: id === selection.checkpoint,
+      pressure: { sha256, pressure, source: benchmarkSources.pressure.source },
+      combo: { sha256, summary: combo, source: benchmarkSources.combo.source },
+      techCatch: [{ summary: tech, source: benchmarkSources['tech-catch'].source }],
+      bo3: { wins, matches, winRate: wins / matches, opponents: Object.values(standard).map(row => {
+        const { difficulty, decks, deckMode, temp, btnTemp, oppTemp, oppBtnTemp, maxFramesPerRound, matchFrameLimit,
+          wins, matches, avgDmgDealt, avgDmgTaken, matchResults } = row;
+        return { source, opponent: modelId(row.opponent), difficulty, decks, deckMode, temp, btnTemp, oppTemp, oppBtnTemp,
+          maxFramesPerRound, matchFrameLimit, wins, matches, completeMatches: matchResults.filter(match =>
+            match.stop === 'match-complete').length, avgDmgDealt, avgDmgTaken, seeds: matchResults.map(match => match.seed) };
+      }) },
+    };
+  });
+  return { v4_3, rows };
 }
 
 async function main() {
@@ -190,11 +255,11 @@ async function main() {
     readBenchmark('pressure', skippedReports), readBenchmark('combo', skippedReports),
     readBo3(), readTechCatch(), readJson(humanPressureSource), readJson(humanComboSource),
   ]);
-  const v42 = await readJson(analysis+'ppo-macro-v4-2-report.json').catch(error => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
-  const cell = r => r.wins+'/'+r.matches;
+  const v43Source = analysis + 'ppo-macro-v4-3-report.json';
+  const [v42, v43] = await Promise.all([
+    optionalReport(analysis + 'ppo-macro-v4-2-report.json'), optionalReport(v43Source),
+  ]);
+  const latest = v43 && v43Leaderboard(v43, v43Source);
   const v4_2 = v42 && {selected:v42.selection.checkpoint,checkpoints:Object.fromEntries(
     Object.entries(v42.combat).map(([id,r])=>[id,{update:v42.checkpoints[id].update,
       modelSha256:v42.checkpoints[id].sha256,standard:cell(r.standardTotal),common:cell(r.common),
@@ -203,11 +268,15 @@ async function main() {
   const report = {
     version: 1,
     ...(v4_2 ? {v4_2} : {}),
+    ...(latest ? { v4_3: latest.v4_3 } : {}),
     protocols: { pressure: pressure.protocol, combo: combo.protocol,
       humanPressure: humanPressure.protocol, humanCombo: humanCombo.protocol },
     skippedReports: skippedReports.sort((a, b) => a.source.localeCompare(b.source)),
-    models: models.map(model => ({ model, pressure: pressure.byModel.get(model) ?? null,
-      combo: combo.byModel.get(model) ?? null, bo3: bo3.get(model) ?? null, techCatch: techCatch.byModel.get(model) ?? [] })),
+    models: [
+      ...models.map(model => ({ model, pressure: pressure.byModel.get(model) ?? null,
+        combo: combo.byModel.get(model) ?? null, bo3: bo3.get(model) ?? null, techCatch: techCatch.byModel.get(model) ?? [] })),
+      ...(latest?.rows ?? []),
+    ],
     humans: elos.map(elo => {
       const { pressure, replays: pressureReplays, perspectives: pressurePerspectives } =
         humanPressure.bands.find(band => band.elo === elo);

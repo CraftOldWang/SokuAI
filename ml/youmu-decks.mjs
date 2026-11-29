@@ -1,4 +1,5 @@
 import { advance } from '../battle/engine.mjs';
+import { replayStepper } from '../battle/advance-frame.mjs';
 import { godDeck } from '../battle/god-ai-decks.mjs';
 import { MAINSTREAM_YOUMU_DECKS, getMainstreamOpponentDeck, hasMainstreamOpponentDeck } from './opponent-decks.mjs';
 import { Ha as fighting, Ma as initializeReplay } from '../battle/game-rules.mjs';
@@ -78,7 +79,10 @@ export function evaluationDecks(data, policy, {deck, p1Deck, p2Deck, mode}, scri
 export function startYoumuDeckMatch(data, seed, advanceOptions = {}, oppCharId = 5, decks = DEFAULT_DECKS, p1Char = 5) {
   const [player1, player2] = decks.map((deck, i) => ({ character: { id: i ? oppCharId : p1Char }, deck, unknown: 1 }));
   let state = initializeReplay({ player1, player2, randomSeed: seed, stageId: 14, musicId: 43, postPlayer: 1 }, data, {});
-  for (let i = 0; i < 900 && state.matchState !== fighting; i++) state = advance(state, 0, 0, data, advanceOptions);
+  const step = advanceOptions.owned
+    ? replayStepper(state, data, advanceOptions.stats, advanceOptions)
+    : (p1, p2) => advance(state, p1, p2, data, advanceOptions);
+  for (let i = 0; i < 900 && state.matchState !== fighting; i++) state = step(0, 0);
   if (state.matchState !== fighting) throw new Error('Match did not reach the fighting phase');
   return state;
 }

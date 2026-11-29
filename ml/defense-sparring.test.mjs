@@ -7,7 +7,8 @@ import { makeRng } from './policy-runtime.mjs';
 import { createDefenseSparringAgent } from './defense-sparring.mjs';
 import { pressureReward } from './pressure-reward.mjs';
 import { specialistDrill } from './specialist-drill.mjs';
-import { Eb as context, sa as setAction } from '../battle/game-rules.mjs';
+import { Eb as context, sa as setAction, ua as drawCard } from '../battle/game-rules.mjs';
+import { startYoumuDeckMatch } from './youmu-decks.mjs';
 
 const characters = [...top10,13];
 const data = await loadMatchData(characters);
@@ -61,6 +62,67 @@ function pressureTrial({char=5,x=1165,distance,first=0,guard=8,motion,air=false,
 
 const hitMove=(result,id)=>result.events.some(e=>e.kind==='hit' && e.side===1 && e.actionId===id);
 const grazed=result=>result.events.some(e=>e.side===1 && e.kind==='projectileGrazed');
+
+function aaaBulletTrial(char, seed, handSize=0, cardId=101) {
+  let state = handSize ? startYoumuDeckMatch(data,seed,{},char) : start(char);
+  const defender = state.players[1];
+  Object.assign(state.players[0],{positionX:1040});
+  Object.assign(defender,{positionX:1095});
+  if (handSize) {
+    defender.deck = [cardId,...Array(19).fill(12)];
+    for (let slot=0;slot<handSize;slot++) assert.ok(drawCard(context(state,data,{}),defender));
+  }
+  const bot=createDefenseSparringAgent({side:1,charId:char,data,rng:makeRng(seed*7919),
+    profile:{mash:0,escape:0,accuracy:1}});
+  const events=[], actions=new Set(), attackerActions=new Set();
+  let card=false, used=false;
+  for (let tick=0;tick<130;tick++) {
+    const attacker = state.players[0];
+    const bullet = attacker.actionId===321 && attacker.collisionType!==0;
+    const attack = bullet ? 40 : !attackerActions.has(401) && tick%2===0 ? 16 : 0;
+    const word=bot.word(state);
+    card ||= word===512;
+    state=advance(state,attack,attackerActions.has(401) ? word : 8,data,{stats:{event(e) {
+      bot.event(e);
+      events.push(e);
+    }}});
+    actions.add(state.players[1].actionId);
+    attackerActions.add(state.players[0].actionId);
+    used ||= actions.has(520) || actions.has(607);
+  }
+  assert.ok([300,320,321,401].every(action => attackerActions.has(action)), [...attackerActions].join(','));
+  return {events,actions,card,used};
+}
+
+test('AAA into 6B is answered with forward graze or Youmu 623C',t=>{
+  let dash=0, dp=0, punish=0;
+  for (let seed=1;seed<=30;seed++) {
+    const iku=aaaBulletTrial(13,seed), mirror=aaaBulletTrial(5,seed);
+    dash += Number(iku.actions.has(200));
+    dp += Number(mirror.actions.has(521));
+    punish += Number(hitMove(iku,401) || hitMove(mirror,401));
+  }
+  t.diagnostic(`${dash}/30 Iku dashes, ${dp}/30 mirror DPs, ${punish}/30 seeds with a punish`);
+  assert.ok(dash>=22 && dp>=7 && punish>=15);
+});
+
+test('affordable slot-zero reversal card is used at a realistic rate',t=>{
+  let attempts=0, used=0;
+  for (let seed=1;seed<=50;seed++) {
+    const affordable=aaaBulletTrial(5,seed,1);
+    attempts += Number(affordable.card);
+    used += Number(affordable.card && affordable.used);
+    assert.equal(aaaBulletTrial(5,seed,3,207).card,false);
+  }
+  t.diagnostic(`${attempts}/50 activation attempts, ${used}/50 skill actions`);
+  assert.ok(attempts>=12 && attempts<=30 && used===attempts);
+  let ikuCasts=0;
+  for (let seed=1;seed<=12;seed++) {
+    const iku=aaaBulletTrial(13,seed,4,207);
+    ikuCasts += Number(iku.card && iku.actions.has(607));
+  }
+  assert.ok(ikuCasts>=2);
+});
 
 test('every sparring character can punish and land two follow-ups after 623C',()=>{
   for (const char of characters) {

@@ -1,24 +1,44 @@
 import { endianness } from 'node:os';
 import { resolve } from 'node:path';
+import { PerformanceObserver } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
-import { loadMacroMatchData } from './macro-match-data.mjs';
-import { advance } from '../battle/engine.mjs';
-import { cloneYoumuTrainingFrame } from '../battle/advance-frame.mjs';
-import { Bb as matchFinished, Ha as fighting } from '../battle/game-rules.mjs';
+import { parentPort, workerData } from 'node:worker_threads';
+import { attachMatchData } from '../battle/engine.mjs';
+import { attachTrainingPool } from '../analysis/pressure/training-snapshot-pool.mjs';
+import { loadMacroMatchData, useWorkerMacroMatchData } from './macro-match-data.mjs';
+import { cloneYoumuTrainingFrame, replayStepper } from '../battle/advance-frame.mjs';
+import { Bb as matchFinished, Ha as fighting, W as timeStop } from '../battle/game-rules.mjs';
 import { alwaysTechWord, createComboDrill } from './combo-drill.mjs';
 import { godOpponent, isolateLua, loadGodDriver, trainingOpponents } from '../battle/god-ai.mjs';
 import { createDefenseSparringAgent } from './defense-sparring.mjs';
 import { remilia22bOpponent, specialistDrill } from './specialist-drill.mjs';
 import { pressureReward } from './pressure-reward.mjs';
+import { BehaviorObserver, behaviorTotals, opponentCode, rewardIndex } from './behavior-telemetry.mjs';
+import { MACRO_OUTCOME } from './macro-vocabulary.mjs';
 import { spiritPenalty } from './spirit-economy.mjs';
 import { createEpisodeSampler, episodeRng } from './pressure-episodes.mjs';
 import { loadYoumuDriver } from '../battle/youmu-ai.mjs';
 import { MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM, HAND_SLOTS,
   ENV_DIM_V2, OPP_CHAR_COUNT, SELF_DIM_V2, extractActionIds, extractHandCardTokens, macroEnvFeatures, extractSelfFeaturesV2 } from './features.mjs';
-import { createAgent, loadModel, makeRng, matchWinner } from './policy-runtime.mjs';
+import { createAgent, loadFlatGRUPolicy, loadModel, makeRng, matchWinner, readPolicyWeights, sampleMasked } from './policy-runtime.mjs';
+import { readBinaryPackets } from './read-binary-packets.mjs';
 import { mainstreamDeck, startYoumuDeckMatch, trainingDecks } from './youmu-decks.mjs';
 
 const argv = process.argv.slice(2);
+const resources = new Map();
+let nextResource = 0;
+function requestResource(kind, path, options) {
+  const id = nextResource++;
+  return new Promise(resolve => {
+    resources.set(id, resolve);
+    parentPort.postMessage({kind, id, path, options});
+  });
+}
+if (parentPort) parentPort.on('message', message => {
+  if (message.kind !== 'resource') return;
+  resources.get(message.id)(message.data);
+  resources.delete(message.id);
+});
 const modelArgs = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] !== '--human-opp-models') continue;
@@ -28,12 +48,12 @@ for (let i = 0; i < argv.length; i++) {
   argv.splice(i, end - i);
   i--;
 }
-const {values:flags,positionals} = parseArgs({args:argv,allowPositionals:true,options:{help:{type:'boolean'},...Object.fromEntries(
-  ['p1-char','specialist-pool','specialist-ratio','specialist-horizon','tech-catch-bonus','punish-bonus','human-opp-prob',
+const {values:flags,positionals} = parseArgs({args:argv,allowPositionals:true,options:{help:{type:'boolean'},'pipeline-telemetry':{type:'boolean'},'behavior-telemetry':{type:'boolean'},...Object.fromEntries(
+  ['p1-char','chars','specialist-pool','specialist-ratio','specialist-horizon','tech-catch-bonus','punish-bonus','human-opp-prob',
     'self-crush-penalty','low-spirit-flight-penalty','block-bonus','counter-taken-penalty',
     'graze-bonus','wasted-spell-penalty'].map(k=>[k,{type:'string'}]))}});
 if (flags.help) {
-  console.log('Worker [size] [envDim] [gate] [--human-opp-models paths...] [--human-opp-prob 0..1]\n' +
+  console.log('Worker [size] [envDim] [gate] [--chars 0,2,5] [--human-opp-models paths...] [--human-opp-prob 0..1]\n' +
     '--self-crush-penalty: reward subtracted per own guard crush, first 3/episode.\n' +
     '--block-bonus and --counter-taken-penalty: first 30 melee blocks and 5 counters taken per episode.\n' +
     '--graze-bonus and --wasted-spell-penalty: first 25 grazed enemy projectiles and 6 whiffed Youmu spells per episode.\n' +
@@ -41,6 +61,59 @@ if (flags.help) {
   process.exit(0);
 }
 const humanProb = Number(flags['human-opp-prob'] ?? 0);
+const behavior = flags['behavior-telemetry'] ? behaviorTotals() : null;
+const behaviorBytes = behavior && Buffer.from(behavior.buffer);
+const telemetry = flags['pipeline-telemetry'] || behavior !== null;
+const phases = {simStepMs:0, p1MaskMs:0, p1NnMs:0, p2MaskMs:0, p2NnMs:0, obsRewardMs:0};
+let p2WordMs = 0, measuring = false;
+const telemetryBytes = telemetry ? Buffer.alloc(10 * 8) : null;
+let gcObserver, gcCount = 0, gcPauseMs = 0, gcStart = Infinity;
+function recordGc(entries) {
+  for (const entry of entries) {
+    if (entry.startTime < gcStart) continue;
+    gcCount++;
+    gcPauseMs += entry.duration;
+  }
+}
+if (telemetry) {
+  try {
+    gcObserver = new PerformanceObserver(list => recordGc(list.getEntries()));
+    gcObserver.observe({entryTypes:['gc']});
+  } catch {
+    gcObserver = undefined;
+  }
+}
+function writeGcDelta() {
+  if (gcObserver) recordGc(gcObserver.takeRecords());
+  telemetryBytes.writeDoubleLE(gcCount, 64);
+  telemetryBytes.writeDoubleLE(gcPauseMs, 72);
+  gcCount = gcPauseMs = 0;
+}
+
+function startTiming() {
+  const start = performance.now();
+  if (telemetry) {
+    for (const phase of Object.keys(phases)) phases[phase] = 0;
+    p2WordMs = 0;
+    measuring = true;
+    if (gcStart === Infinity) gcStart = start;
+  }
+  return start;
+}
+
+function finishTiming(start) {
+  const total = performance.now() - start;
+  if (telemetry) {
+    measuring = false;
+    const p2OtherMs = p2WordMs - phases.p2MaskMs - phases.p2NnMs;
+    const {simStepMs, p1MaskMs, p1NnMs, p2MaskMs, p2NnMs, obsRewardMs} = phases;
+    const other = total - (simStepMs + p1MaskMs + p1NnMs + p2MaskMs + p2NnMs + p2OtherMs + obsRewardMs);
+    const values = [simStepMs, p1MaskMs, p1NnMs, p2MaskMs, p2NnMs, p2OtherMs, obsRewardMs, other];
+    for (let i = 0; i < values.length; i++) telemetryBytes.writeDoubleLE(values[i], i * 8);
+    writeGcDelta();
+  }
+  return total;
+}
 const pressureDefaults = {};
 for (const [flag, key] of [['block-bonus','block'], ['counter-taken-penalty','counterTaken'],
   ['graze-bonus','graze'], ['wasted-spell-penalty','wastedSpell']]) {
@@ -67,7 +140,22 @@ if (!(specialistRatio>=0 && specialistRatio<=1) || specialistRatio && !flags['sp
     specialistDefaults.specialistHorizon>65535 || ![specialistDefaults.techCatchBonus,specialistDefaults.punishBonus]
       .every(n=>Number.isFinite(n) && n>=0)) throw Error('Invalid worker specialist options');
 if (![71,91,MACRO_V3_ENV_DIM,MACRO_V4_ENV_DIM].includes(envDim)) throw new Error('Invalid IPC envDim');
-const data = await loadMacroMatchData(envDim !== 71);
+const charCsv = flags.chars;
+if (charCsv !== undefined && !/^(?:1[0-9]|[0-9])(?:,(?:1[0-9]|[0-9]))*$/.test(charCsv)) {
+  throw Error('Invalid --chars: expected comma-separated character IDs in 0..19');
+}
+const loadedChars = charCsv === undefined
+  ? (envDim === 71 ? new Set([5]) : null)
+  : new Set(charCsv.split(',').map(Number));
+function requireLoadedChar(char) {
+  if (loadedChars && !loadedChars.has(char)) {
+    throw Error(`Character ID ${char} is not loaded in this worker (loaded: ${[...loadedChars].sort((a, b) => a - b).join(',')})`);
+  }
+}
+requireLoadedChar(p1Char);
+const data = workerData?.assets ? attachMatchData(workerData.assets) :
+  await loadMacroMatchData(charCsv === undefined ? envDim !== 71 : loadedChars);
+useWorkerMacroMatchData(data);
 const {
   createCancelClock, createMacroExecutor, extractMacroExtraFeatures, extractMacroMasks, hasMacroDecision,
   DELAY_BUCKETS, MACRO_COUNT, MACRO_EXTRA_DIM,
@@ -76,12 +164,12 @@ const SELF_DIM = v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM_V2 +
 
 const advanceOptions = generic ? (await import('./generic-macro-timeline.mjs')).genericAdvanceOptions :
   envDim !== 71 ? {} : { cloneFrame: cloneYoumuTrainingFrame };
+const openingOptions = { ...advanceOptions, owned: true };
 const environments = Array(size).fill(null);
 const policyCache = new Map();
 const humanModels = [];
 for (const name of modelArgs) {
-  const path = resolve(name), policy = await loadModel(path);
-  policyCache.set(path, policy);
+  const path = resolve(name), policy = await opponentPolicy(path);
   humanModels.push({type:'neural', pool:'human-bc', modelPath:path, oppCharId:policy.charId});
 }
 
@@ -89,7 +177,7 @@ for (const name of modelArgs) {
 // the byte arrays so every typed-array block starts on its native alignment.
 const header = 12;
 const cardBytes = v4 ? 2 * HAND_SLOTS * Uint16Array.BYTES_PER_ELEMENT : 0;
-const response = Buffer.alloc(header + size * ((SELF_DIM + envDim + 3) * 4 + 2 + MACRO_COUNT * 2 + 2 + cardBytes));
+const response = Buffer.alloc(header + size * ((SELF_DIM + envDim + 3) * 4 + 2 + MACRO_COUNT * 2 + 2 + cardBytes + (behavior ? 2 : 0)));
 let offset = header;
 function field(Type, width = 1) {
   const view = new Type(response.buffer, response.byteOffset + offset, size * width);
@@ -102,10 +190,36 @@ const durations = field(Uint16Array), dones = field(Uint8Array), cancels = field
 const macros = field(Uint8Array, MACRO_COUNT), delays = field(Uint8Array, MACRO_COUNT);
 const ownCardIds = v4 ? field(Uint16Array, HAND_SLOTS) : null;
 const oppCardIds = v4 ? field(Uint16Array, HAND_SLOTS) : null;
+const opponentIds = behavior ? field(Uint16Array) : null;
+
+let actor, actorBuffer;
+function initializeActor(model, buffer) {
+  if (actor || model.arch !== 'gru_macro' || model.selfDim !== SELF_DIM || model.envDim !== envDim ||
+      (model.charId ?? 5) !== p1Char || (model.macroMode === 'generic') !== generic ||
+      model.macroCount !== MACRO_COUNT || JSON.stringify(model.delayBuckets) !== JSON.stringify(DELAY_BUCKETS)) {
+    throw Error('P1 actor schema does not match macro worker');
+  }
+  actor = loadFlatGRUPolicy(model, buffer);
+}
+
+// Each record stores the observation and masks before the selected macro,
+// followed by its action, transition outcome and wall-clock step duration.
+const observationFields = [
+  [own, SELF_DIM], [env, envDim], [ownAct, 1], [oppAct, 1],
+  [macros, MACRO_COUNT], [delays, MACRO_COUNT],
+  ...(v4 ? [[ownCardIds, HAND_SLOTS], [oppCardIds, HAND_SLOTS]] : []),
+  ...(behavior ? [[opponentIds, 1]] : []),
+];
+const observationBytes = observationFields.reduce((n, [view, width]) => n + width * view.BYTES_PER_ELEMENT, 0);
+const transitionBytes = observationBytes + 17;
+const envViews = Array.from({length:size}, (_, i) => observationFields.map(([view, width]) =>
+  view.subarray(i * width, (i + 1) * width)));
+const envBytes = envViews.map(views => views.map(view => Buffer.from(view.buffer, view.byteOffset, view.byteLength)));
 
 async function opponentPolicy(modelPath) {
   const path = resolve(modelPath);
-  const policy = policyCache.get(path) ?? await loadModel(path);
+  const policy = policyCache.get(path) ?? await loadModel(path, parentPort ?
+    source => requestResource('model', source) : undefined);
   policyCache.delete(path);
   policyCache.set(path, policy);
   if (policyCache.size > 8) policyCache.delete(policyCache.keys().next().value);
@@ -138,15 +252,32 @@ async function createOpponent(config, seed, side) {
   }
   if (type !== 'neural') throw new Error(`Unknown opponent type ${type}`);
   const policy = await opponentPolicy(config.modelPath);
+  requireLoadedChar(policy.charId ?? 5);
   const humanBC = config.pool === 'human-bc';
   if (humanBC && ((policy.arch !== 'gru' && policy.macroMode!=='generic') || policy.featureVersion !== 2 || policy.delay !== 0 ||
       policy.charId !== config.oppCharId)) throw Error('Human opponent model/character mismatch');
   const newAgent = round => createAgent(policy, { data, advanceOptions, side, rng: makeRng((seed + 1000 * round) * 1315423911),
     actionRepeat: config.actionRepeat ?? policy.actionRepeat, temp: config.temp ?? 0.6,
-    btnTemp: config.btnTemp ?? 0.9, delayTemp: config.delayTemp, sampleBtns: config.sampleBtns ?? true });
+    btnTemp: config.btnTemp ?? 0.9, delayTemp: config.delayTemp, sampleBtns: config.sampleBtns ?? true,
+    profiler: telemetry ? phases : undefined, lazyMask: policy.macroMaskIndependent === true });
   let agent = newAgent(0);
   return { type, char:policy.charId ?? 5, humanBC, name: config.name ?? policy.version, difficulty: null,
     word:(state, frame) => agent.word(state, frame), resetRound:round => { agent = newAgent(round); } };
+}
+
+// Executors retain the last observation for receipt, hitstop and facing
+// checks. Rewards also read the old HP, tech fields and selected card.
+// Detach those fields before the owned engine mutates its fighters.
+function previousFighter(p) {
+  const { hp, spirit, hitstop, actionId, currentFrame, sequenceId, direction, collisionType,
+    poseCancellable, poseHighJumpCancellable, positionY, realLimit, untech } = p;
+  return { hp, spirit, hitstop, actionId, currentFrame, sequenceId, direction, collisionType,
+    poseCancellable, poseHighJumpCancellable, positionY, realLimit, untech,
+    mem: { [timeStop]: p.mem[timeStop], [timeStop + 1]: p.mem[timeStop + 1], 2108: p.mem[2108] },
+    hand: { cards: { length: p.hand.cards.length, 0: p.hand.cards[0] },
+      used: { length: p.hand.used.length } },
+    inputData: { keyInput: { changeCard: p.inputData.keyInput.changeCard } },
+  };
 }
 
 class Environment {
@@ -160,12 +291,15 @@ class Environment {
     this.pool = config.opponent?.pool ?? (opponent.type === 'neural' ? 'selfplay' : opponent.type);
     this.actions = new Set();
     this.side = snapshot?.key.side ?? 0;
+    this.behavior = behavior && new BehaviorObserver(behavior, this.side, p1Char === 5);
+    if (behavior) opponentIds[index] = opponentCode(this.char, this.pool, opponent.difficulty);
     this.maskOppChar = config.maskOppChar === true && envDim >= ENV_DIM_V2 + OPP_CHAR_COUNT;
     this.snapshot = snapshot?.key;
     if (snapshot) {
-      this.state = snapshot.state;
-      if (config.comboPool) this.combo = createComboDrill(this.state, this.side, config);
-      if (config.specialistPool) this.specialist = specialistDrill(this.state,this.side,this.snapshot.category,config);
+      this.battle = snapshot.state;
+      this.state = this.battle;
+      if (config.comboPool) this.combo = createComboDrill(this.state, this.side, config, this.behavior);
+      if (config.specialistPool) this.specialist = specialistDrill(this.state,this.side,this.snapshot.category,config,this.behavior);
       this.maxFrames = this.specialist ? config.specialistHorizon ?? 150 : this.combo ? config.comboHorizon ?? 200 : config.snapshotHorizon ?? 180;
       if (!Number.isInteger(this.maxFrames) || this.maxFrames < 1 || this.maxFrames > 65535) throw Error('Invalid snapshot horizon');
     } else {
@@ -175,25 +309,29 @@ class Environment {
         decks[1] = mainstreamDeck(data, this.char, Math.floor(deckRng() * 3));
       }
       if (v3 || generic) this.decks = decks;
-      this.state = startYoumuDeckMatch(data, seed, advanceOptions, this.char, decks,p1Char);
+      this.battle = startYoumuDeckMatch(data, seed, openingOptions, this.char, decks,p1Char);
     }
+    this.state = { ...this.battle };
     this.initialHp = this.state.players.map(p => p.hp);
     this.roundStart = 0;
     this.damage = [0, 0];
     this.roundWins = [0, 0];
     if (config.pressureReward || Object.keys(pressureDefaults).length || snapshot || opponent.type === 'defense-sparring') {
-      this.shaping = pressureReward(this.side, {...pressureDefaults, ...config.pressureReward}, data);
+      this.shaping = pressureReward(this.side, {...pressureDefaults, ...config.pressureReward}, data, this.behavior);
     }
     this.liveOptions = this.shaping ? {...advanceOptions, stats:this.shaping} : advanceOptions;
     const crush = Number(config.selfCrushPenalty ?? flags['self-crush-penalty'] ?? 0);
     const flight = Number(config.lowSpiritFlightPenalty ?? flags['low-spirit-flight-penalty'] ?? 0);
-    if (crush !== 0 || flight !== 0) this.spiritCost = spiritPenalty(this.side, crush, flight);
-    if (this.specialist || this.spiritCost || opponent.event) this.liveOptions = {...advanceOptions, stats:{event:e=>{
+    if (crush !== 0 || flight !== 0) this.spiritCost = spiritPenalty(this.side, crush, flight, this.behavior);
+    if (this.specialist || this.spiritCost || opponent.event || this.behavior) this.liveOptions = {...advanceOptions, stats:{event:e=>{
       this.shaping?.event(e);
       this.specialist?.event(e);
       this.spiritCost?.event(e);
       opponent.event?.(e);
+      this.behavior?.event(e, this.battle);
     }}};
+    this.stepBattle = replayStepper(this.battle, data, this.liveOptions.stats, advanceOptions);
+    if (opponent.humanBC) this.stepBetweenRounds = replayStepper(this.battle, data, undefined, advanceOptions);
     this.clock = v3 && createCancelClock();
     this.executor = createMacroExecutor({ side:this.side, holdCadence: 4, data, actionable: true, v3, v4, exactHold:v3, myonDeliveryGate, advanceOptions });
     this.maskOptions = { data, charId:p1Char, actionable: true, v3, v4, exactHold:v3, myonDeliveryGate, advanceOptions,
@@ -223,22 +361,45 @@ class Environment {
 
   ready() {
     if (!this.executor.needsDecision(this.state)) return false;
+    const start = measuring && performance.now();
     this.masks = extractMacroMasks(this.state, this.side, this.maskOptions);
     if (!this.masks.legalMacroCount) throw new Error('Empty macro mask');
-    return hasMacroDecision(this.state, this.side, this.masks);
+    const decision = hasMacroDecision(this.state, this.side, this.masks);
+    if (measuring) phases.p1MaskMs += performance.now() - start;
+    return decision;
   }
 
   tick() {
     const state = this.state;
     const word = this.executor.nextWord(state);
+    let start = measuring && performance.now();
     const other = this.opponent.word(state, this.frames - this.roundStart);
-    this.state = advance(state, this.side ? other : word, this.side ? word : other, data, this.liveOptions);
-    if (this.clock) this.maskOptions.cancelContactAge = this.clock(this.state,this.side);
+    if (measuring) p2WordMs += performance.now() - start;
+    // Each observation keeps its own identity for state-keyed forecast caches
+    // and executor/policy deduplication. Only this worker owns the engine state.
+    state.players = state.players.map(previousFighter);
+    start = measuring && performance.now();
+    this.stepBattle(this.side ? other : word, this.side ? word : other);
+    if (measuring) phases.simStepMs += performance.now() - start;
+    this.state = { ...this.battle };
+    if (this.clock) {
+      start = measuring && performance.now();
+      this.maskOptions.cancelContactAge = this.clock(this.state,this.side);
+      if (measuring) phases.p1MaskMs += performance.now() - start;
+    }
     this.frames++;
+    start = measuring && performance.now();
     const p1 = this.state.players[this.side], p2 = this.state.players[1-this.side];
-    let reward = ((state.players[1-this.side].hp - p2.hp) - this.dmgTakenWeight * (state.players[this.side].hp - p1.hp)) / 1000;
+    const dealt = state.players[1-this.side].hp - p2.hp;
+    const taken = this.dmgTakenWeight * (state.players[this.side].hp - p1.hp);
+    let reward = (dealt - taken) / 1000;
     const roundEnd = this.state.matchState !== fighting || this.snapshot &&
       (this.state.currentRound !== this.snapshot.round || p1.hp <= 0 || p2.hp <= 0);
+    if (this.behavior?.active) {
+      this.behavior.frame(state, this.state, roundEnd, this.executor);
+      if (dealt) this.behavior.reward(rewardIndex.damageDealt, dealt / 1000);
+      if (taken) this.behavior.reward(rewardIndex.damageTaken, -taken / 1000);
+    }
     if (this.shaping) {
       this.shaping.frame(state, this.state, roundEnd);
       reward += this.shaping.take();
@@ -247,15 +408,23 @@ class Environment {
     if (this.combo) reward += this.combo.tick(this.state, roundEnd);
     if (this.specialist) reward += this.specialist.tick(state,this.state);
     let matchEnd = roundEnd;
+    const ownHp = p1.hp, oppHp = p2.hp;
     if (roundEnd && this.opponent.humanBC) {
-      if (p1.hp !== p2.hp) this.roundWins[Number(p2.hp > p1.hp)]++;
-      for (let i = 0; i < 1800 && this.state.matchState !== fighting && !matchFinished(this.state); i++)
-        this.state = advance(this.state, 0, 0, data, advanceOptions);
+      if (ownHp !== oppHp) this.roundWins[Number(oppHp > ownHp)]++;
+      if (measuring) {
+        const now = performance.now();
+        phases.obsRewardMs += now - start;
+        start = now;
+      }
+      for (let i = 0; i < 1800 && this.battle.matchState !== fighting && !matchFinished(this.battle); i++)
+        this.stepBetweenRounds(0, 0);
+      if (measuring) phases.simStepMs += performance.now() - start;
+      this.state = { ...this.battle };
       matchEnd = matchFinished(this.state);
       if (!matchEnd) {
         if (this.state.matchState !== fighting) throw Error('Human BC match round transition stalled');
-        this.damage[0] += this.initialHp[1] - p2.hp;
-        this.damage[1] += this.initialHp[0] - p1.hp;
+        this.damage[0] += this.initialHp[1] - oppHp;
+        this.damage[1] += this.initialHp[0] - ownHp;
         this.initialHp = this.state.players.map(p => p.hp);
         this.roundStart = this.frames;
         this.opponent.resetRound(this.state.currentRound);
@@ -265,15 +434,20 @@ class Environment {
           this.maskOptions.cancelContactAge = this.clock(this.state,this.side);
         }
       }
+      start = measuring && performance.now();
     }
     this.done = matchEnd || this.combo?.done || this.frames >= this.maxFrames;
+    let bonus = 0;
     if (this.opponent.humanBC) {
       if (this.done) {
-        this.matchOutcome = Math.sign(this.roundWins[0] - this.roundWins[1]) || Math.sign(p1.hp - p2.hp);
-        reward += this.winBonus * this.matchOutcome;
+        this.matchOutcome = Math.sign(this.roundWins[0] - this.roundWins[1]) || Math.sign(ownHp - oppHp);
+        bonus = this.winBonus * this.matchOutcome;
       }
-    } else if (roundEnd || this.done && !this.snapshot) reward += this.winBonus * Math.sign(p1.hp - p2.hp);
+    } else if (roundEnd || this.done && !this.snapshot) bonus = this.winBonus * Math.sign(p1.hp - p2.hp);
+    reward += bonus;
+    if (bonus && this.behavior?.active) this.behavior.reward(rewardIndex.winBonus, bonus);
     this.episodeReward += reward;
+    if (measuring) phases.obsRewardMs += performance.now() - start;
     return reward;
   }
 
@@ -304,19 +478,25 @@ class Environment {
         !this.masks.macroMask[macro] || !(this.masks.delayMask[macro] & (1 << bucket))) {
       throw new Error(`Masked macro ${macro}/${bucket} in environment ${this.index}`);
     }
-    if (!this.forcedStart) this.executor.startMacro(this.state, macro, DELAY_BUCKETS[bucket]);
+    const executed = !this.forcedStart, executor = this.executor;
+    if (executed) executor.startMacro(this.state, macro, DELAY_BUCKETS[bucket]);
     this.forcedStart = false;
     this.macroSteps++;
     this.actions.add(macro);
     let reward = 0, discount = 1, dt = 0;
+    this.behavior?.begin();
     do {
+      if (this.behavior) this.behavior.discount = discount;
       reward += discount * this.tick();
       discount *= this.gamma;
       dt++;
     } while (!this.done && !this.ready());
+    this.behavior?.finish(executed ? executor.outcomeCode() : MACRO_OUTCOME.forced, this.done);
+    const obsStart = measuring && performance.now();
     rewards[this.index] = reward;
     durations[this.index] = dt;
     this.observe();
+    if (measuring) phases.obsRewardMs += performance.now() - obsStart;
     if (!this.done) return null;
     const p1Hp = this.state.players[this.side].hp, p2Hp = this.state.players[1-this.side].hp;
     const dmgDealt = this.damage[0] + this.initialHp[1-this.side] - p2Hp, dmgTaken = this.damage[1] + this.initialHp[this.side] - p1Hp;
@@ -337,21 +517,47 @@ class Environment {
   }
 }
 
-async function writeResponse(jsMs = 0, episodes = []) {
+const schemaTag = envDim === 71 ? Buffer.alloc(0) : Buffer.from(v4 ? 'MCV4' : v3 ? 'MCV3' : 'MCV2');
+async function writeResponse(jsMs = 0, episodes = [], tail = null) {
   const metadata = episodes.length ? Buffer.from(JSON.stringify(episodes)) : null;
   response.writeDoubleLE(jsMs, 0);
   response.writeUInt32LE(metadata?.length ?? 0, 8);
-  let payload = metadata ? Buffer.concat([response, metadata]) : response;
-  if (envDim !== 71) payload = Buffer.concat([Buffer.from(v4 ? 'MCV4' : v3 ? 'MCV3' : 'MCV2'), payload]);
+  const parts = [schemaTag, response];
+  if (telemetryBytes) parts.push(telemetryBytes);
+  if (metadata) parts.push(metadata);
+  if (tail) parts.push(tail);
+  await writePayload(parts);
+}
+
+async function writePayload(parts) {
+  const length = parts.reduce((total, part) => total + part.length, 0);
+  if (parentPort) {
+    const prefix = 8;
+    const payload = Buffer.allocUnsafeSlow(prefix + length);
+    payload.writeUInt32LE(workerData.id, 0);
+    payload.writeUInt32LE(length, 4);
+    let offset = prefix;
+    for (const part of parts) {
+      payload.set(part, offset);
+      offset += part.length;
+    }
+    parentPort.postMessage({kind:'reply', payload}, [payload.buffer]);
+    return;
+  }
+  const payload = Buffer.concat(parts, length);
   await new Promise((resolveWrite, reject) => process.stdout.write(payload, err => err ? reject(err) : resolveWrite()));
 }
 
-const sampleEpisode = createEpisodeSampler(envDim === 71, generic || v4);
+const sampleEpisode = createEpisodeSampler(envDim === 71, generic || v4, parentPort ?
+  async (path, options) => attachTrainingPool(await requestResource('pool', path, options)) : undefined);
 async function reset({ envIndices, configs }) {
   if (!Array.isArray(envIndices) || envIndices.length !== configs?.length) throw new Error('Invalid reset batch');
   for (const [i, index] of envIndices.entries()) {
     if (!Number.isInteger(index) || index < 0 || index >= size) throw new Error('Invalid reset index');
     let config = configs[i];
+    for (const char of [config.oppCharId, config.opponent?.oppCharId]) {
+      if (char != null) requireLoadedChar(char);
+    }
     // Trainer reset packets already carry a mutually exclusive pool choice.
     // Standalone workers can also sample specialist resets via launch flags.
     if (!config.snapshotPool && !config.comboPool && !config.specialistPool && specialistRatio &&
@@ -374,36 +580,155 @@ async function reset({ envIndices, configs }) {
       config = {...config, opponent:{...config.opponent, oppCharId:policy.charId}};
     }
     const {opponent, snapshot} = await sampleEpisode(config);
+    requireLoadedChar(opponent.oppCharId);
+    for (const player of snapshot?.state.players ?? []) requireLoadedChar(player.characterId);
     const driver = await createOpponent(opponent, config.seed, 1-(snapshot?.key.side ?? 0));
+    requireLoadedChar(driver.char ?? 5);
     environments[index] = new Environment({...config, opponent}, driver, index, snapshot);
+    if (actor) {
+      environments[index].p1Hidden = new Float32Array(actor.hiddenDim);
+      environments[index].p1Rng = episodeRng(config.seed, 'p1-rollout');
+    }
   }
 }
 
-let pending = Buffer.alloc(0);
-for await (const chunk of process.stdin) {
-  pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-  while (pending.length) {
-    const opcode = pending[0];
-    if (opcode === 3) { process.stdin.destroy(); process.exit(0); }
-    if (opcode === 1) {
-      if (pending.length < 5) break;
-      const end = 5 + pending.readUInt32LE(1);
-      if (pending.length < end) break;
-      await reset(JSON.parse(pending.toString('utf8', 5, end)));
-      pending = pending.subarray(end);
-      await writeResponse();
-    } else if (opcode === 2) {
-      const end = 1 + size * 2;
-      if (pending.length < end) break;
-      if (environments.includes(null)) throw new Error('Reset all macro environments before stepping');
-      const start = performance.now(), episodes = [];
-      for (const [i, environment] of environments.entries()) {
-        const episode = environment.step(pending[1 + i * 2], pending[2 + i * 2]);
-        if (episode) episodes.push(episode);
+async function rollout({steps, configs}) {
+  if (!actor || steps?.length !== size || !steps.every(n => Number.isSafeInteger(n) && n >= 0)) {
+    throw Error('Invalid local rollout request');
+  }
+  const hidden = Buffer.allocUnsafe(size * actor.hiddenDim * 4);
+  const records = Buffer.allocUnsafe(steps.reduce((a, b) => a + b, 0) * transitionBytes);
+  const counts = new Array(size).fill(0), episodes = [], resetEnvs = [];
+  let used = 0, pos = 0, resetMs = 0, exhausted = false;
+  const start = startTiming();
+  for (let i = 0; i < size; i++) {
+    let environment = environments[i];
+    const h = environment.p1Hidden;
+    hidden.set(Buffer.from(h.buffer, h.byteOffset, h.byteLength), i * h.byteLength);
+    const [self, features, , , mask, delayMask, selfCards, oppCards] = envViews[i];
+    while (environment.done || counts[i] < steps[i]) {
+      if (environment.done) {
+        if (used === configs.length) {
+          exhausted = true;
+          break;
+        }
+        const resetStart = performance.now();
+        const {p2MaskMs, p2NnMs} = phases;
+        measuring = false;
+        await reset({envIndices:[i], configs:[configs[used++]]});
+        resetMs += performance.now() - resetStart;
+        Object.assign(phases, {p2MaskMs, p2NnMs});
+        resetEnvs.push(i);
+        measuring = Boolean(telemetry);
+        environment = environments[i];
+        if (counts[i] === steps[i]) break;
       }
-      pending = pending.subarray(end);
-      await writeResponse(performance.now() - start, episodes);
-    } else throw new Error(`Unknown macro environment opcode ${opcode}`);
+      const stepStart = performance.now();
+      for (const bytes of envBytes[i]) {
+        records.set(bytes, pos);
+        pos += bytes.length;
+      }
+      const nnStart = performance.now();
+      const result = actor.forward(self, features, ownAct[i], oppAct[i], environment.p1Hidden, selfCards, oppCards);
+      environment.p1Hidden = result.hNext;
+      const macro = sampleMasked(result.macroLogits, id => mask[id] !== 0, 1, environment.p1Rng);
+      const bits = delayMask[macro];
+      const delay = bits === 1 ? 0 : sampleMasked(actor.delayLogits(result.output, macro),
+        id => (bits & (1 << id)) !== 0, 1, environment.p1Rng);
+      if (telemetry) phases.p1NnMs += performance.now() - nnStart;
+      const episode = environment.step(macro, delay);
+      records[pos++] = macro;
+      records[pos++] = delay;
+      records.writeFloatLE(rewards[i], pos);
+      records.writeUInt16LE(durations[i], pos + 4);
+      records[pos + 6] = dones[i];
+      records.writeDoubleLE(performance.now() - stepStart, pos + 7);
+      pos += 15;
+      if (episode) episodes.push({...episode, step:counts[i]});
+      counts[i]++;
+    }
+  }
+  const total = finishTiming(start);
+  const metadata = Buffer.from(JSON.stringify({counts, resetEnvs, resetMs, exhausted, episodes}));
+  const prefix = Buffer.allocUnsafe(16);
+  prefix.writeUInt32LE(12 + metadata.length + (telemetryBytes?.length ?? 0) + hidden.length + pos + response.length - header, 0);
+  prefix.writeUInt32LE(metadata.length, 4);
+  prefix.writeDoubleLE(total, 8);
+  await writePayload([prefix, metadata, ...(telemetryBytes ? [telemetryBytes] : []), hidden,
+    records.subarray(0, pos), response.subarray(header)]);
+}
+
+function packetLength(packet) {
+  switch (packet[0]) {
+    case 1:
+    case 5: // UPDATE_P1_WEIGHTS
+    case 6: // ROLLOUT
+      return packet.length < 5 ? Infinity : 5 + packet.readUInt32LE(1);
+    case 2: return 1 + size * 2;
+    case 3: return 1;
+    case 4: if (telemetry) return 1; break;
+  }
+  throw new Error(`Unknown macro environment opcode ${packet[0]}`);
+}
+
+async function handlePacket(packet) {
+  if (packet[0] === 1) {
+    await reset(JSON.parse(packet.toString('utf8', 5)));
+    telemetryBytes?.fill(0);
+    await writeResponse();
+    return;
+  }
+  // The coordinator drains GC published after the last step or terminal reset.
+  if (packet[0] === 4) {
+    telemetryBytes.fill(0);
+    writeGcDelta();
+    gcStart = Infinity;
+    await writeResponse(0, [], behaviorBytes);
+    behavior?.fill(0);
+    return;
+  }
+  if (packet[0] === 5) {
+    if (parentPort) throw Error('Threaded actor weights belong to the host');
+    const {model, bytes} = readPolicyWeights(packet.subarray(5));
+    if (model) {
+      actorBuffer = new ArrayBuffer(bytes.length);
+      initializeActor(model, actorBuffer);
+    }
+    if (actorBuffer?.byteLength !== bytes.length) throw Error('Actor weight size mismatch');
+    const start = performance.now();
+    new Uint8Array(actorBuffer).set(bytes);
+    const reply = Buffer.alloc(9);
+    reply[0] = 5;
+    reply.writeDoubleLE(performance.now() - start, 1);
+    await writePayload([reply]);
+    return;
+  }
+  if (environments.includes(null)) throw new Error('Reset all macro environments before stepping');
+  if (packet[0] === 6) return rollout(JSON.parse(packet.toString('utf8', 5)));
+  const start = startTiming(), episodes = [];
+  for (const [i, environment] of environments.entries()) {
+    const episode = environment.step(packet[1 + i * 2], packet[2 + i * 2]);
+    if (episode) episodes.push(episode);
+  }
+  await writeResponse(finishTiming(start), episodes);
+}
+
+if (parentPort) {
+  parentPort.on('message', async message => {
+    if (message.kind === 'close') return parentPort.close();
+    if (message.kind === 'actor') {
+      initializeActor(message.model, message.buffer);
+      parentPort.postMessage({kind:'actor-ready'});
+      return;
+    }
+    if (message.kind !== 'request') return;
+    const packet = Buffer.from(message.packet.buffer, message.packet.byteOffset, message.packet.byteLength);
+    if (packetLength(packet) !== packet.length || packet[0] === 3) throw new Error('Invalid macro environment request');
+    await handlePacket(packet);
+  });
+} else {
+  for await (const packet of readBinaryPackets(process.stdin, packetLength)) {
+    if (packet[0] === 3) break;
+    await handlePacket(packet);
   }
 }
-if (pending.length) throw new Error('Incomplete macro environment request');

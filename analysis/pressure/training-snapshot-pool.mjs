@@ -83,20 +83,63 @@ export async function loadTrainingPool(path = defaultPool, {specialist = false, 
   }
   function restore(row) {
     const {packed, ...descriptor} = row;
-    const {key, state} = deserialize(inflateRawSync(Buffer.from(packed, 'base64')));
-    if (Object.keys(key).length !== Object.keys(descriptor).length ||
-        Object.entries(descriptor).some(([k,v]) => key[k] !== v) || state.frame !== key.frame ||
-        state.currentRound !== key.round || state.players[key.side].characterId !== targetChar ||
-        state.players[1-key.side].characterId !== key.opponent) throw Error('Snapshot cache mismatch');
-    const defender = state.players[1-key.side];
-    if (key.category==='guard_crush_followup' && ![143,145].includes(defender.actionId) ||
-        key.category==='remilia_22b_defense' && defender.actionId!==560 ||
-        key.category==='remilia_564_punish' && defender.actionId!==564) throw Error('Invalid drill starting action');
-    return {state, key};
+    return restoreSnapshot(Buffer.from(packed, 'base64'), descriptor, targetChar);
   }
-  return {groups, restore, sample(char, rng) {
+  return {groups, restore, targetChar, sample(char, rng) {
     const rows = groups.get(char);
     if (!rows?.length) throw Error('No training snapshots for opponent ' + char);
     return restore(rows[Math.floor(rng() * rows.length)]);
+  }};
+}
+
+function restoreSnapshot(packed, descriptor, targetChar) {
+  const {key, state} = deserialize(inflateRawSync(packed));
+  if (Object.keys(key).length !== Object.keys(descriptor).length ||
+      Object.entries(descriptor).some(([k,v]) => key[k] !== v) || state.frame !== key.frame ||
+      state.currentRound !== key.round || state.players[key.side].characterId !== targetChar ||
+      state.players[1-key.side].characterId !== key.opponent) throw Error('Snapshot cache mismatch');
+  const defender = state.players[1-key.side];
+  if (key.category==='guard_crush_followup' && ![143,145].includes(defender.actionId) ||
+      key.category==='remilia_22b_defense' && defender.actionId!==560 ||
+      key.category==='remilia_564_punish' && defender.actionId!==564) throw Error('Invalid drill starting action');
+  return {state, key};
+}
+
+export async function loadSharedTrainingPool(path, options) {
+  const pool = await loadTrainingPool(path, options);
+  const groups = new Map(), records = [];
+  let bytes = 0;
+  for (const [char, rows] of pool.groups) {
+    const start = records.length;
+    for (const {packed, ...descriptor} of rows) {
+      const key = Buffer.from(JSON.stringify(descriptor));
+      const state = Buffer.from(packed, 'base64');
+      records.push([key, state]);
+      bytes += key.length + state.length;
+    }
+    groups.set(char, [start, rows.length]);
+  }
+  const data = new Uint8Array(new SharedArrayBuffer(bytes));
+  const offsets = new Uint32Array(new SharedArrayBuffer((records.length * 2 + 1) * 4));
+  let offset = 0, i = 0;
+  for (const record of records) {
+    for (const part of record) {
+      offsets[i++] = offset;
+      data.set(part, offset);
+      offset += part.length;
+    }
+  }
+  offsets[i] = offset;
+  return {data, offsets, groups, targetChar:pool.targetChar};
+}
+
+export function attachTrainingPool({data, offsets, groups, targetChar}) {
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  return {groups, sample(char, rng) {
+    const group = groups.get(char);
+    if (!group) throw Error('No training snapshots for opponent ' + char);
+    const i = (group[0] + Math.floor(rng() * group[1])) * 2;
+    const descriptor = JSON.parse(bytes.toString('utf8', offsets[i], offsets[i + 1]));
+    return restoreSnapshot(bytes.subarray(offsets[i + 1], offsets[i + 2]), descriptor, targetChar);
   }};
 }

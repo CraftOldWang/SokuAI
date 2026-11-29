@@ -198,7 +198,7 @@ function receipt(m, old, p, ids) {
 // Simulate shared input prefixes once per decision. Only compact accepted plans
 // survive this call. An executor checks the live receipt when an opponent acts.
 const plansCache = new WeakMap();
-function plansFor(state, side, { data, charId }) {
+export function plansFor(state, side, { data, charId }) {
   const p = state.players[side],
     q = state.players[1 - side];
   character(p, charId);

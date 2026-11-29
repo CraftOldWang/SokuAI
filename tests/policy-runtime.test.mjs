@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { ENV_DIM, SELF_DIM } from '../ml/features.mjs';
-import { loadGRUPolicy, loadPolicy } from '../ml/policy-runtime.mjs';
+import { fileURLToPath } from 'node:url';
+import { replayStepper } from '../battle/advance-frame.mjs';
+import { copy, loadMatchData } from '../battle/engine.mjs';
+import { Ha as fighting, Ma as initialize } from '../battle/game-rules.mjs';
+import { parseReplayBinary } from '../ml/export-dataset.mjs';
+import { ENV_DIM, SELF_DIM, SELF_DIM_V2, macroEnvFeatures, writeSelfFeaturesV2 } from '../ml/features.mjs';
+import { createAgent, createMacroRanking, loadGRUPolicy, loadModel, loadPolicy, loadSharedModelSource, makeRng } from '../ml/policy-runtime.mjs';
 
 const vector = (size, value = 0) => Array(size).fill(value);
 const matrix = (rows, cols) => Array.from({length: rows}, (_, row) =>
@@ -95,4 +101,180 @@ test('macro forward state and delay logits survive interleaved calls to one poli
   assert.deepEqual(first, original);
   assert.deepEqual(delay, originalDelay);
   assert.deepEqual(policy.delayLogits(first.output, 3), originalDelay);
+});
+
+test('shared exported model weights preserve exact recurrent state and logits', async () => {
+  for (const name of ['youmu_ppo_macro_v4_3_final', 'sakuya_ppo_macro_v2_final', 'sakuya_bc_high2300_v2']) {
+    const path = fileURLToPath(new URL(`../output/ml-models/${name}.json`, import.meta.url));
+    const source = await loadSharedModelSource(path);
+    for (const value of Object.values(source.packedWeights)) {
+      const tensor = Array.isArray(value) ? value[0] : value;
+      assert.ok(tensor.buffer instanceof SharedArrayBuffer);
+      assert.ok(tensor instanceof Float32Array);
+    }
+    const [reference, shared] = await Promise.all([loadModel(path), loadModel(path, () => structuredClone(source))]);
+    const self = Float32Array.from({length:source.selfDim}, (_, i) => Math.sin(i));
+    const env = Float32Array.from({length:source.envDim}, (_, i) => Math.cos(i));
+    const cards = Uint16Array.of(1, 7, 10, 4, 0);
+    let hidden = new Float32Array(reference.hiddenDim);
+    for (let i = 0; i < 32; i++) {
+      const expected = reference.forward(self, env, i * 11, i * 7, hidden, cards, cards);
+      const actual = shared.forward(self, env, i * 11, i * 7, hidden, cards, cards);
+      assert.ok(Object.values(expected).every(values => values.every(Number.isFinite)));
+      assert.deepEqual(actual, expected);
+      if (reference.delayLogits) {
+        assert.deepEqual(shared.delayLogits(actual.output, i), reference.delayLogits(expected.output, i));
+      }
+      hidden = expected.hNext;
+    }
+  }
+});
+
+const rivals = [
+  [2, 'sakuya_ppo_macro_v2_final'],
+  [6, 'remilia_ppo_macro_v2_final'],
+  [13, 'iku_ppo_macro_v1_final'],
+];
+
+async function rivalReplay(charId, model) {
+  const corpus = new URL(`../output/external-replays/${charId === 13 ? 'soku-iku-high' : 'soku-top10-high'}/`, import.meta.url);
+  const manifest = JSON.parse(await readFile(new URL('manifest.json', corpus)));
+  const row = manifest.replays.find(row => row.verified.ok && row.characters.includes(5) && row.characters.includes(charId));
+  const replay = parseReplayBinary(await readFile(new URL(row.file, corpus)));
+  const data = await loadMatchData(replay.player1.character.id, replay.player2.character.id);
+  const side = Number(replay.player2.character.id === charId);
+  const policy = await loadModel(fileURLToPath(new URL(`../output/ml-models/${model}.json`, import.meta.url)));
+  return { replay, data, side, policy };
+}
+
+function trackedRival(policy, data, side, lazyMask) {
+  const runtime = policy.macroRuntime;
+  let boundary, launch, forward;
+  const agent = createAgent({
+    ...policy,
+    macroRuntime: {
+      ...runtime,
+      createMacroExecutor(options) {
+        const executor = runtime.createMacroExecutor(options);
+        return {
+          ...executor,
+          needsDecision(state) { return boundary = executor.needsDecision(state); },
+          startMacro(state, macro, delay) {
+            launch = { macro, delay };
+            executor.startMacro(state, macro, delay);
+          },
+        };
+      },
+    },
+    forward(...args) {
+      const result = policy.forward(...args);
+      forward = { hidden: args[4].slice(), next: result.hNext.slice() };
+      return result;
+    },
+  }, { data, side, lazyMask, temp: 0, rng: makeRng(1) });
+  return state => {
+    boundary = false;
+    launch = forward = undefined;
+    const word = agent.word(state);
+    return { word, boundary, forced: boundary && launch === undefined, launch, forward };
+  };
+}
+
+for (const [charId, model] of rivals) {
+  test(`lazy greedy matches ${model} across 2,100 fighting frames`, async t => {
+    const { replay, data, side, policy } = await rivalReplay(charId, model);
+    const cases = charId === 2 ? [true, false] : [true];
+    for (const skipForcedObservation of cases) {
+      const options = { ...policy, skipForcedObservation };
+      const full = trackedRival(options, data, side, false);
+      const lazy = trackedRival(options, data, side, true);
+      const state = initialize(replay, data, {});
+      const tick = replayStepper(state, data);
+      const inputs = [replay.player1.inputWords, replay.player2.inputWords];
+      const tape = [], lazyTape = [];
+      let expectedHidden = new Float32Array(policy.hiddenDim);
+      let round, forced = 0, decisions = 0, singleForcedObservations = 0;
+      while (tape.length < 2100 && state.inputIndex < replay.frameCount) {
+        const index = state.inputIndex;
+        if (state.matchState === fighting) {
+          if (round !== state.currentRound) expectedHidden.fill(0);
+          round = state.currentRound;
+          const reference = full(copy(state));
+          const actual = lazy(copy(state));
+          const info = `${model}/${index}`;
+          assert.equal(actual.boundary, reference.boundary, info);
+          assert.equal(actual.forced, reference.forced, info);
+          assert.deepEqual(actual.launch, reference.launch, info);
+          if (actual.forward) assert.deepEqual(actual.forward.hidden, expectedHidden, info);
+          if (reference.forward) {
+            assert.deepEqual(actual.forward, reference.forward, info);
+            expectedHidden = reference.forward.next;
+            singleForcedObservations += Number(reference.forced);
+          }
+          decisions += Number(Boolean(reference.launch));
+          forced += Number(reference.forced);
+          tape.push(reference.word);
+          lazyTape.push(actual.word);
+        }
+        tick(inputs[0][index], inputs[1][index]);
+      }
+      assert.equal(tape.length, 2100);
+      assert.deepEqual(lazyTape, tape);
+      assert.ok(decisions && forced);
+      assert.equal(singleForcedObservations > 0, !skipForcedObservation);
+      t.diagnostic(JSON.stringify({ skipForcedObservation, frames: tape.length, decisions, forced, singleForcedObservations }));
+    }
+  });
+}
+
+test('Gumbel-Max matches masked softmax on real Sakuya states', async t => {
+  const { replay, data, side, policy } = await rivalReplay(...rivals[0]);
+  const runtime = policy.macroRuntime;
+  const state = initialize(replay, data, {});
+  const tick = replayStepper(state, data);
+  const options = { data, charId: policy.charId };
+  const inputs = [replay.player1.inputWords, replay.player2.inputWords];
+  const cases = new Map([['grounded', null], ['airborne', null], ['cancel', null]]);
+  let hidden = new Float32Array(policy.hiddenDim);
+  while ([...cases.values()].some(value => !value) && state.inputIndex < replay.frameCount) {
+    const index = state.inputIndex;
+    if (state.matchState === fighting && index % 11 === 0) {
+      const frame = copy(state);
+      const p = frame.players[side], q = frame.players[1 - side];
+      const masks = runtime.extractMacroMasks(frame, side, options);
+      if (masks.legalMacroCount > 4) {
+        const self = new Float32Array(policy.selfDim);
+        writeSelfFeaturesV2(frame, side, self.subarray(0, SELF_DIM_V2));
+        runtime.extractMacroExtraFeatures(frame, side, options, self.subarray(SELF_DIM_V2));
+        const env = macroEnvFeatures(frame, side, policy.envDim, data);
+        const result = policy.forward(self, env, p.actionId, q.actionId, hidden);
+        hidden = result.hNext;
+        const kind = masks.isCancelContext ? 'cancel' : p.positionY > 0 ? 'airborne' : 'grounded';
+        if (!cases.get(kind)) cases.set(kind, { frame, masks, logits: result.macroLogits });
+      }
+    }
+    tick(inputs[0][index], inputs[1][index]);
+  }
+  const samples = 20_000;
+  for (const [kind, fixture] of cases) {
+    assert.ok(fixture, kind);
+    const { frame, masks, logits } = fixture;
+    for (const temp of [0.6, 1.0]) {
+      const rank = createMacroRanking(logits.length, temp, makeRng(27));
+      const counts = new Uint32Array(logits.length);
+      const session = runtime.createLazyPlanSession(frame, side, options);
+      for (let i = 0; i < samples; i++) {
+        const macro = rank(logits).find(session.planSingleMacro);
+        assert.equal(masks.macroMask[macro], 1, 'Illegal Gumbel-Max selection');
+        counts[macro]++;
+      }
+      const peak = Math.max(...logits.filter((_, i) => masks.macroMask[i]));
+      const weights = Array.from(logits, (logit, i) => masks.macroMask[i] ? Math.exp((logit - peak) / temp) : 0);
+      const total = weights.reduce((sum, value) => sum + value, 0);
+      const errors = weights.map((value, i) => Math.abs(counts[i] / samples - value / total));
+      const maxError = Math.max(...errors), tv = errors.reduce((sum, value) => sum + value, 0) / 2;
+      assert.ok(maxError < 0.015 && tv < 0.02, JSON.stringify({ kind, temp, maxError, tv }));
+      t.diagnostic(JSON.stringify({ kind, frame: frame.frame, temp, samples, maxError, tv }));
+    }
+  }
 });

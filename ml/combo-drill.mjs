@@ -1,3 +1,5 @@
+import { rewardIndex } from './behavior-telemetry.mjs';
+
 const inHitstun = p => p.actionId >= 50 && p.actionId < 150;
 const inCrush = p => p.actionId === 143 || p.actionId === 145;
 
@@ -9,7 +11,7 @@ export function alwaysTechWord(state, side) {
   return inHitstun(p) && !inCrush(p) ? back | (p.prevWord & 16 ? 32 : 16) : back;
 }
 
-export function createComboDrill(state, side, {limit100Bonus = 0, comboDropPenalty = 0}) {
+export function createComboDrill(state, side, {limit100Bonus = 0, comboDropPenalty = 0}, observer) {
   if (![limit100Bonus, comboDropPenalty].every(n => Number.isFinite(n) && n >= 0)) throw Error('Invalid combo rewards');
   const defender = state.players[1-side];
   const crushStart = inCrush(defender);
@@ -39,6 +41,10 @@ export function createComboDrill(state, side, {limit100Bonus = 0, comboDropPenal
     // hitstun recovery all leave the engine's 50..149 damage actions.
     this.done = (started || reachedLimit) && !stunned;
     stats.comboDropped = this.done && !reachedLimit && !roundEnd && (!crushStart || stats.comboDamage === 0);
+    if (observer?.active) {
+      if (credit) observer.reward(rewardIndex.limit100, limit100Bonus);
+      if (stats.comboDropped) observer.reward(rewardIndex.comboDrop, -comboDropPenalty);
+    }
     return (credit ? limit100Bonus : 0) - (stats.comboDropped ? comboDropPenalty : 0);
   }};
 }

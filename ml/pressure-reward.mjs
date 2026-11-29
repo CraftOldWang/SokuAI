@@ -1,8 +1,10 @@
+import { rewardIndex } from './behavior-telemetry.mjs';
+
 const isSpell = id => id >= 600 && id < 690;
 
 // Engine block costs belong to the victim. Hit and counterHit belong to
 // the attacker; hit.actionId is the victim's action before hitstun.
-export function pressureReward(side, coefficients = {}, data) {
+export function pressureReward(side, coefficients = {}, data, observer) {
   const limits = {guardCrush:3, spiritDamage:1000, counterHit:5, escapeCatch:3, graze:25, wastedSpell:6};
   if (coefficients.block) limits.block = 30;
   if (coefficients.counterTaken) limits.counterTaken = 5;
@@ -13,7 +15,9 @@ export function pressureReward(side, coefficients = {}, data) {
     const n = Math.min(Math.max(amount,0),Math.max(0,limits[key]-totals[key]));
     // Report all observed events, even after their reward budget is exhausted.
     totals[key] += amount;
-    reward += n * (coefficients[key] ?? 0) * scale;
+    const delta = n * (coefficients[key] ?? 0) * scale;
+    reward += delta;
+    if (observer?.active && delta) observer.reward(rewardIndex[key], delta);
   }
   function finishSpell() {
     if (spell && !spell.effective) add('wastedSpell',1,-spell.costScale * (spell.blocked ? .65 : 1));

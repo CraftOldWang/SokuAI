@@ -1,6 +1,7 @@
 import { Ha as fighting } from '../battle/game-rules.mjs';
+import { rewardIndex } from './behavior-telemetry.mjs';
 
-export function spiritPenalty(side, crushCost, flightCost) {
+export function spiritPenalty(side, crushCost, flightCost, observer) {
   if (![crushCost, flightCost].every(n => Number.isFinite(n) && n >= 0)) throw Error('Invalid spirit penalty');
   let crushes = 0, frames = 0, pending = 0;
   return {
@@ -8,12 +9,14 @@ export function spiritPenalty(side, crushCost, flightCost) {
       if (e.kind === 'guardCrush' && e.side === side && crushes < 3) {
         crushes++;
         pending += crushCost;
+        if (observer?.active && crushCost) observer.reward(rewardIndex.selfGuardCrush, -crushCost);
       }
     },
     take(player, opponent) {
       if (player.actionId === 214 && player.spirit <= 200 && !(opponent.actionId >= 50 && opponent.actionId < 150) && frames < 100) {
         frames++;
         pending += flightCost;
+        if (observer?.active && flightCost) observer.reward(rewardIndex.lowSpiritFlight, -flightCost);
       }
       const cost = pending;
       pending = 0;

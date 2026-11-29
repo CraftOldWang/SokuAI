@@ -11,6 +11,7 @@ export const MACRO_NAMES = Object.freeze([
   'ACTIVATE_TOP_CARD', 'CYCLE_HAND', 'HOLD_CHARGE', 'UPGRADE_TOP_SKILL',
 ]);
 export const MACRO_COUNT = 55;
+export const MACRO_OUTCOME = Object.freeze({forced:0, completed:1, interrupted:2, invalid:3, pending:4});
 export const DELAY_BUCKETS = Object.freeze([0, 1, 2, 4, 8, 14]);
 export const DELAY_COUNT = DELAY_BUCKETS.length;
 export const DEFAULT_HOLD_CADENCE = 4;

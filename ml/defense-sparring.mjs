@@ -7,7 +7,17 @@ const guardType = id => id === 158 ? 'airGuard' : id >= 159 ? 'wrongBlock' : 'co
 const melee = id => id >= 300 && id < 400;
 const airMelee = id => id >= 306 && id <= 309;
 const hitstun = id => id >= 50 && id < 143;
-const A = 16, D = 128;
+const A = 16, C = 64, D = 128, CARD_ACTIVATE = 512;
+const slowGroundBullet = id => id === 400 || id === 401 || id === 404;
+const earlyProtection = (data, char, action) => {
+  let elapsed = 0;
+  for (const pose of data.actionSequences(char,action).sequences[0]?.poses ?? []) {
+    if (elapsed > 5) break;
+    if (pose.flags.meleeInvincible || pose.flags.projectileInvincible || pose.flags.graze) return true;
+    elapsed += pose.duration;
+  }
+  return false;
+};
 const jabCache = new WeakMap();
 const jabDirection = (back,input) => [0,back,2][input];
 
@@ -67,6 +77,7 @@ function recoveryFrames(data, p) {
 }
 
 function gapResponse(action, previous, contact) {
+  if (slowGroundBullet(action) && melee(contact?.normal) && contact.type !== 'airGuard') return 'closeBullet';
   // 302 is the port's 6A; cover the requested 303 as well.
   if (action === 511 && contact?.type === 'wrongBlock' && previous===contact.normal && [302,303,304].includes(previous)) return 'hold';
   if (action === 511) return 'dash';
@@ -111,12 +122,14 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
   if (turtle) profile = {accuracy:.98, mash:.001, punish:.005, escape:.001};
   else if (typeof profile !== 'object' || !profile) throw Error('Unknown sparring profile');
   const jab = jabs(data,charId);
+  const reversalCards = new Set([...data.cardTable(charId)].filter(([id]) =>
+    charId === 5 && id === 101 || id >= 200 && earlyProtection(data,charId,id+400)).map(([id]) => id));
   let settings, memory;
   function reset(nextRng = rng) {
     rng = nextRng;
     settings = {accuracy:.82 + rng() * .12, mash:.18 + rng() * .49, punish:.98,
       escape:.24 + rng() * .43, spirit:400 + Math.floor(rng() * 251), blocks:3 + Math.floor(rng()*3),
-      graze:.8, lightGraze:.18, airEscape:.8, ...profile};
+      graze:.8, lightGraze:.18, airEscape:.8, closeGraze:.9, grazeDP:.5, reversalCard:.4, ...profile};
     memory = {words:[], hits:0, lastBlock:-Infinity, nextAttempt:0, action:null, animation:-1,
       mistake:false, approaching:false, hitstop:0, wasGuard:false};
   }
@@ -142,6 +155,7 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     if (newMove) {
       m.mistake = rng() >= settings.accuracy;
       m.sawActive = false;
+      m.cardAttempted = false;
     }
     if (q.actionId !== m.action) {
       if (m.dashUntil >= state.frame && (m.dashKind!=='air' || q.actionId>=300)) {
@@ -176,7 +190,7 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     let low = flags?.lowHit && !flags.midHit;
     if (flags && flags.midHit !== flags.lowHit && m.mistake && m.response !== 'hold') low = !low;
     const hold = back | (low ? 2 : 0);
-    m.gapCovered ||= m.response==='groundBullet' && incoming;
+    m.gapCovered ||= ['groundBullet','closeBullet'].includes(m.response) && incoming;
     const chargeStartup = youmu && (q.actionId === 302 || q.actionId === 304) &&
       q.mem?.[2036] && attack.pose && !m.sawActive;
     if (chargeStartup && nearbyBullet) {
@@ -192,6 +206,15 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     const free = ground && p.actionId <= 5;
     const airFree = !ground && (p.actionId < 50 || [202,203,214].includes(p.actionId));
     const candidate = jab[Number(distance > 90)].find(j => j.reach >= distance);
+    const closeBulletGap = m.response === 'closeBullet' && !m.gapCovered && q.currentFrame <= 28 && distance < 260;
+    const top = p.hand?.cards[0];
+    if (!turtle && youmu && free && distance < 260 && !incoming && !attack.active && !m.cardAttempted &&
+        state.frame-m.lastBlock <= 55 && melee(m.contact?.normal) &&
+        (normal || closeBulletGap || m.response && !m.gapCovered || q.actionId <= 5) &&
+        reversalCards.has(top?.id) && top.cost <= p.hand.cards.length && !(p.prevWord & CARD_ACTIVATE) && !p.mem[2102]) {
+      m.cardAttempted = true;
+      if (rng() < settings.reversalCard) return CARD_ACTIVATE;
+    }
     if (m.chainUntil >= state.frame && melee(p.actionId) && hitstun(q.actionId) && m.chainHits < 3) {
       if (p.comboCount > m.comboCount) {
         m.chainHits++;
@@ -218,7 +241,8 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
       }
       if ([200,204,223,224].includes(p.actionId)) {
         m.grazedAt ??= state.frame;
-        const passedShot = m.dashKind==='groundBullet' ? distance<=85 :
+        const passedShot = m.dashKind==='closeBullet' ? distance<=55 || m.projectileGrazed && distance<=85 :
+          m.dashKind==='groundBullet' ? distance<=85 :
           q.actionId === 560 ? q.sequenceId>=2 : q.currentFrame>=29 || m.projectileGrazed;
         if (candidate && q.positionY < 70 && passedShot && !incoming) {
           if (p.actionId===200) return 0;
@@ -238,12 +262,18 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     }
     const groundBulletGap = !m.gapCovered && !attack.active && distance>=70 && distance<=220 && q.positionY<165 &&
       q.currentFrame<=28 && state.frame-m.gapStart<=28 && state.frame>=m.nextAttempt;
-    if (m.response && !m.gapAttempted && state.frame-m.gapStart<=40 && distance<=250 &&
+    if (m.response && !m.gapAttempted && state.frame-m.gapStart<=40 && (distance<=250 || closeBulletGap) &&
+        (m.response!=='closeBullet' || closeBulletGap) &&
         (m.response!=='groundBullet' || groundBulletGap) &&
         (m.response==='air' ? airFree || p.actionId===158 : free || m.response==='border' && ground && blocking && p.actionId<=157)) {
       m.gapAttempted = true;
-      const chance=m.response==='check' ? settings.lightGraze : m.response==='air' ? settings.airEscape : settings.graze;
+      const chance=m.response==='closeBullet' ? settings.closeGraze : m.response==='check' ? settings.lightGraze :
+        m.response==='air' ? settings.airEscape : settings.graze;
       if (rng() < chance) {
+        if (closeBulletGap && charId===5 && free && p.spirit >= 200 && rng() < settings.grazeDP) {
+          m.words = [2,forward|2|C];
+          return forward;
+        }
         m.dashUntil = state.frame + (m.response==='air' ? 85 : 42);
         m.dashKind = m.response;
         m.grazedAt = undefined;

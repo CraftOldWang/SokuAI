@@ -10,6 +10,120 @@ from render_dashboard import render_dashboard
 
 
 class DashboardTest(unittest.TestCase):
+    def test_behavior_charts_support_mixed_records(self):
+        rows = [{"update": 1}, {"update": 2, "behavior": {}}, {"update": 3, "behavior": {
+            "byOpponent": {"5:normal": {"winRate": .5, "maskedEntropyNorm": .6,
+                                       "top2ActionShare": .7, "top2Macros": [2, 4]}},
+            "global": {"ppoApproxKl": 0, "bcPriorKl": .1, "bcForwardKl": .2},
+            "badHabits": {"uncoveredCharged3A": 3, "lowSpiritFlightFrameFrac": .01},
+            "macroHealth": {"completedRate": 1, "interruptedRate": 0, "invalidCancelRate": 0},
+            "rewardShares": {"damageDealt": {"absoluteShare": 1}, "block": {"absoluteShare": 0}},
+        }}]
+        with tempfile.TemporaryDirectory() as temp:
+            models = Path(temp)
+            path = models / "youmu_macro_metrics.json"
+            path.write_text(json.dumps({"arch": "gru_macro", "updates": rows}))
+            page = render_dashboard("macro", models, path)
+        self.assertIn("Policy &amp; Behavior Telemetry", page)
+        script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
+        output = subprocess.check_output(["node", "-e", "const palette =" + script +
+            "\nconst rows=" + json.dumps(rows) +
+            ";console.log(JSON.stringify([behaviorConfigs(rows.slice(0, 2)),"
+            "behaviorConfigs(rows).flatMap(c=>c.series.map(s=>[s.key, valueAt(rows[2], s), s.macroKey]))]));"], text=True)
+        legacy, mixed = json.loads(output)
+        self.assertEqual(legacy, [])
+        values = {key: (value, macro_key) for key, value, macro_key in mixed}
+        self.assertEqual(values["behavior.byOpponent.5:normal.top2ActionShare"], (70, "5:normal"))
+        self.assertEqual(values["behavior.badHabits.lowSpiritFlightFrameFrac"][0], 1)
+        self.assertEqual(values["behavior.global.ppoApproxKl"][0], 0)
+        self.assertEqual(values["behavior.macroHealth.interruptedRate"][0], 0)
+        self.assertEqual(values["behavior.rewardShares.damageDealt.absoluteShare"][0], 100)
+        self.assertNotIn("behavior.rewardShares.block.absoluteShare", values)
+
+    def test_pipeline_charts_support_legacy_rows_and_missing_resources(self):
+        pipeline = {"pythonBreakdownMs": {"ipcMs": 0}, "workerBreakdownMs": {"p2NnMs": 12},
+                    "workerStepTailMs": {"p99": 23}, "stragglerMs": {"gapMs": 4}, "inferBatch": {"mean": 9},
+                    "nodeGc": {"pauseMs": .5}, "resources": {"nodeRssMb": None, "diskWrittenKb": 2}}
+        with tempfile.TemporaryDirectory() as temp:
+            models = Path(temp)
+            path = models / "youmu_macro_metrics.json"
+            js = {"pythonBreakdownMs": {"weightSyncMs": 3}, "workerBreakdownMs": {"p1NnMs": 7}}
+            rows = [{"update": 1}, {"update": 2, "pipeline": pipeline}, {"update": 3, "pipeline": js}]
+            path.write_text(json.dumps({"arch": "gru_macro", "updates": rows}))
+            page = render_dashboard("macro", models, path)
+            self.assertIn("Pipeline Telemetry", page)
+            script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
+            result = subprocess.check_output(["node", "-e", "const palette =" + script +
+                "\nconst rows=" + json.dumps(rows) +
+                ";console.log(JSON.stringify([pipelineConfigs(rows.slice(0, 1)),"
+                "pipelineConfigs(rows).map(c => [c.title, Object.fromEntries(c.series.map(s => "
+                "[s.key, rows.map(row => valueAt(row, s))]))])]))"], text=True)
+            legacy, mixed = json.loads(result)
+            self.assertEqual(legacy, [])
+            charts = dict(mixed)
+            self.assertEqual(list(charts), ["Python Update Phase Breakdown", "Worker Internal Breakdown",
+                                            "Worker Step Tail Latency", "System Resources"])
+            self.assertEqual(charts["Python Update Phase Breakdown"]["pipeline.pythonBreakdownMs.ipcMs"], [None, 0, None])
+            self.assertEqual(charts["Python Update Phase Breakdown"]["pipeline.pythonBreakdownMs.weightSyncMs"], [None, None, 3])
+            self.assertEqual(charts["Worker Internal Breakdown"]["pipeline.workerBreakdownMs.p1NnMs"], [None, None, 7])
+            self.assertEqual(charts["Worker Step Tail Latency"]["pipeline.stragglerMs.gapMs"], [None, 4, None])
+            self.assertEqual(charts["System Resources"], {"pipeline.nodeGc.pauseMs": [None, .5, None],
+                                                         "pipeline.resources.diskWrittenKb": [None, 2, None]})
+
+    def test_live_journal_merges_newer_rows_and_ignores_incomplete_tail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            models = Path(temp)
+            path = models / "youmu_macro_metrics.json"
+            journal = path.with_suffix(".jsonl")
+            prefix = {"update": 1, "fps": 10, "updateSec": 19}
+            second = {"update": 2, "fps": 20, "updateSec": 19}
+            third = {"update": 3, "fps": 30, "updateSec": 19}
+            path.write_text(json.dumps({"arch": "gru_macro", "elapsedSeconds": 20, "updates": [prefix]}))
+            journal.write_text("\n".join(map(json.dumps, [dict(prefix, fps=99), third,
+                                                          dict(second, fps=99), second])) + '\n{"update":4')
+
+            def render(expected):
+                page = render_dashboard("macro", models)
+                payload = json.loads(re.search(r'id="chart-data"[^>]*>(.*?)</script>', page, re.S)[1])
+                self.assertEqual(payload["updates"], expected)
+                self.assertEqual(payload["arch"], "gru_macro")
+                (run, metrics), = discover_runs(models)
+                self.assertEqual(metrics["updates"], expected)
+                self.assertEqual(run["latestUpdate"], 3)
+                self.assertEqual(run["updatesCount"], 3)
+                return run, page
+
+            run, page = render([prefix, second, third])
+            self.assertIn("<h2>Total Elapsed Time</h2><strong>58s</strong>", page)
+            self.assertEqual(run["mtime"], journal.stat().st_mtime_ns / 1e9)
+            path.unlink()
+            render([dict(prefix, fps=99), second, third])
+            journal.write_bytes(journal.read_bytes().rsplit(b"\n", 1)[0])
+            render([dict(prefix, fps=99), second, third])
+
+    def test_ppo_diagnostics_plot_only_available_values(self):
+        keys = ("approxKl", "explainedVariance", "gradNorm", "maxGradNorm")
+        legacy = {"update": 1}
+        constant = {"update": 2, "approxKl": 0, "explainedVariance": None}
+        latest = dict(zip(keys, (.003, -.25, .75, 1.5)), update=3)
+        with tempfile.TemporaryDirectory() as temp:
+            models = Path(temp)
+            path = models / "youmu_macro_metrics.json"
+            for rows in ([legacy], [legacy, constant], [legacy, constant, latest]):
+                with self.subTest(rows=rows):
+                    path.write_text(json.dumps({"arch": "gru_macro", "updates": rows}))
+                    page = render_dashboard("macro", models, path)
+                    script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
+                    result = subprocess.check_output(["node", "-e", "const palette =" + script +
+                        "\nconst rows=" + json.dumps(rows) +
+                        ";console.log(JSON.stringify(Object.fromEntries(chartConfigs(rows,{},'gru_macro')"
+                        ".flatMap(c=>c.series.map(s=>[s.key,rows.map(row=>valueAt(row,s))])))))"], text=True)
+                    curves = json.loads(result)
+                    expected = {key: [row.get(key) for row in rows] for key in keys
+                                if any(row.get(key) is not None for row in rows)}
+                    self.assertEqual({key: curves[key] for key in keys if key in curves}, expected)
+                    self.assertEqual("<h2>Explained variance</h2>" in page, "explainedVariance" in expected)
+
     def test_timing_labels_match_on_cards_and_run_overview(self):
         with tempfile.TemporaryDirectory() as temp:
             models = Path(temp)

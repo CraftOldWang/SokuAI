@@ -15,6 +15,7 @@ import {
   MACRO_NAMES,
   DELAY_BUCKETS,
   MACRO_COUNT,
+  MACRO_OUTCOME,
   MACRO_EXTRA_DIM,
   DEFAULT_HOLD_CADENCE,
 } from './macro-vocabulary.mjs';
@@ -55,10 +56,11 @@ function variant(p, slot, stride) {
   return 0;
 }
 
-export function extractGenericMacroExtraFeatures(state, side, { data, charId } = {}) {
+export function extractGenericMacroExtraFeatures(state, side, { data, charId } = {},
+  out = new Float32Array(MACRO_EXTRA_DIM)) {
   const p = state.players[side],
     id = character(p, charId);
-  const out = new Float32Array(MACRO_EXTRA_DIM);
+  out[11] = out[12] = 0;
   const stride = skillSlots(id);
   for (let slot = 0; slot < 4; slot++) {
     const v = variant(p, slot, stride);
@@ -269,7 +271,7 @@ function recipe(m, p, q, ground) {
 function receipt(m, old, p, ids) {
   const id = p.actionId;
   if (m === 52) return p.inputData.keyInput.changeCard === 4 && old.inputData.keyInput.changeCard !== 4;
-  if (m === 51 && old.hand.cards[0]?.id === 12 && p.mem[2108] && !old.mem[2108]) return true;
+  if (m === 51 && old.hand.cards[0]?.id === 12 && (p.pennyActive ?? p.mem[2108]) && !old.mem[2108]) return true;
   if (!entered(old, p)) return false;
   if (m === 54) return id === 690 && inRange(old.hand.cards[0]?.id, 100, 199);
   if (m === 51)
@@ -289,112 +291,154 @@ function receipt(m, old, p, ids) {
   return inRange(m, 25, 27) && (id === 197 + m - 25 || (m < 27 && id === 180 + m - 25));
 }
 
-// Simulate shared input prefixes once per decision. Only compact accepted plans
-// survive this call. An executor checks the live receipt when an opponent acts.
 const plansCache = new WeakMap();
-function plansFor(state, side, { data, charId }) {
+function framePlans(state, data) {
+  let cached = plansCache.get(state);
+  if (cached?.frame !== state.frame || cached.data !== data) {
+    cached = { frame: state.frame, data, sides: [], accepted: [], lockedCycles: [] };
+    plansCache.set(state, cached);
+  }
+  return cached;
+}
+
+function lockedAttack(p) {
+  return inRange(p.actionId, 300, 599) &&
+    !(p.poseCancellable || p.poseHighJumpCancellable || p.poseFrame + 2 >= p.poseDuration);
+}
+
+function cardOnlyDecision(state, side, p) {
+  return !p.hitstop && short(state.players[1 - side], stop) <= 0 && p.currentFrame % 16 === 0;
+}
+
+function lockedCycle(state, side, data) {
+  const cycles = framePlans(state, data).lockedCycles;
+  if (cycles[side] !== undefined) return cycles[side];
+  const p = state.players[side];
+  if (p.hand.cards.length <= 1) return cycles[side] = null;
+  const held = Boolean(p.prevWord & 256);
+  const before = held ? advance(state, 0, 0, data, genericAdvanceOptions) : state;
+  const after = advance(before, side ? 0 : 256, side ? 256 : 0, data, genericAdvanceOptions);
+  return cycles[side] = receipt(52, before.players[side], after.players[side])
+    ? { words: held ? [0, 256] : [256], wait: 0, elapsed: held ? 2 : 1, expected: after.players[side].actionId }
+    : null;
+}
+
+// A locked attack offers only WAIT, charge and cycle. On a cycle sampling
+// tick an exact release/press forecast takes at most two steps.
+export function isKnownForcedTick(state, side, charId, data) {
+  const p = state.players[side];
+  character(p, charId);
+  return state.matchState !== fighting || p.hp <= 0 ||
+    lockedAttack(p) && !charge(p) && (p.hand.cards.length <= 1 || !cardOnlyDecision(state, side, p) ||
+      data !== undefined && !lockedCycle(state, side, data));
+}
+
+const holdPlan = Object.freeze({ bits: 1, row: Object.freeze([HOLD]), cancel: false });
+const decisionProbes = [28, 34, 37, 5, 11, 17, 2, 29, 30, 8, 12];
+const remainingDecisionProbes = Array.from({ length: MACRO_COUNT - 1 }, (_, i) => i + 1)
+  .filter(m => m !== 52 && !decisionProbes.includes(m));
+
+// All recipe checks in a session share wait states and command prefixes.
+// The frame cache keeps only complete plans, leaving the forecast tree local.
+export function createLazyPlanSession(state, side, { data, charId }) {
   const p = state.players[side],
     q = state.players[1 - side];
   character(p, charId);
-  let cached = plansCache.get(state);
-  if (cached?.frame !== state.frame || cached.data !== data) {
-    cached = { frame: state.frame, data, sides: [] };
-    plansCache.set(state, cached);
-  }
-  if (cached.sides[side]) return cached.sides[side];
-  const plans = { rows: new Array(MACRO_COUNT), bits: new Uint8Array(MACRO_COUNT), count: 0, cancel: false };
-  cached.sides[side] = plans;
-  plans.rows[0] = [HOLD];
-  plans.bits[0] = plans.count = 1;
-  if (state.matchState !== fighting || p.hp <= 0) return plans;
-  const metadata = profile(data, p);
+  const unavailable = state.matchState !== fighting || p.hp <= 0;
+  const locked = lockedAttack(p);
   const cancel = inRange(p.actionId, 300, 599);
-  const open = p.poseCancellable || p.poseHighJumpCancellable || p.poseFrame + 2 >= p.poseDuration;
-  if (cancel && !open) {
-    if (charge(p)) {
-      plans.rows[53] = [HOLD];
-      plans.bits[53] = 1;
-      plans.count++;
-    }
-    if (p.hand.cards.length > 1) {
-      const held = Boolean(p.prevWord & 256);
-      const before = held ? advance(state, 0, 0, data, genericAdvanceOptions) : state;
-      const after = advance(before, side ? 0 : 256, side ? 256 : 0, data, genericAdvanceOptions);
-      if (receipt(52, before.players[side], after.players[side])) {
-        plans.rows[52] = [{ words: held ? [0, 256] : [256], wait: 0, elapsed: held ? 2 : 1,
-          expected: after.players[side].actionId }];
-        plans.bits[52] = 1;
-        plans.count++;
-      }
-    }
-    return plans;
-  }
-  const ground = grounded({ state, data }, p);
-  const table = metadata[ground ? 'ground' : 'air'];
-  const { root, child, terminal } = forecastTimeline(state, side, data, metadata);
-  const waits = [{ node: root, wall: 0 }];
-  function delayed(activeTicks) {
-    while (waits.length <= activeTicks) {
-      let { node, wall } = waits.at(-1);
-      let frozen;
-      do {
-        const branch = node.state;
+  const ground = !unavailable && !locked && grounded({ state, data }, p);
+  const projectsNormals = p.characterId === 2;
+  const checked = [];
+  const missedImmediate = [];
+  let metadata, table, timeline, waits;
+  let reachedEnd = false;
+  function delayed(bucket) {
+    while (waits.length <= bucket) {
+      if (reachedEnd) return null;
+      const { node, wall: startWall } = waits.at(-1);
+      const target = DELAY_BUCKETS[waits.length];
+      let active = DELAY_BUCKETS[waits.length - 1], wall = startWall;
+      let branch = node.state, child, tick;
+      while (active < target) {
         if (
           branch.matchState !== fighting ||
           branch.currentRound !== state.currentRound ||
           branch.players[side].actionId !== p.actionId ||
           wall >= 180
-        )
+        ) {
+          reachedEnd = true;
           return null;
-        frozen = branch.players[side].hitstop > 0 || short(branch.players[1 - side], stop) > 0;
-        node = child(node, 0);
+        }
+        const frozen = branch.players[side].hitstop > 0 || short(branch.players[1 - side], stop) > 0;
+        if (!frozen) active++;
+        if (!child) {
+          child = timeline.child(node, 0);
+          branch = child.state;
+        } else {
+          // Only the first neutral step shares a command prefix at this
+          // bucket. The remaining ticks can advance one owned frame in place.
+          if (!tick) {
+            branch = cloneForecastFrame(branch);
+            tick = replayStepper(branch, data, undefined, genericAdvanceOptions);
+          }
+          tick(0, 0);
+        }
         wall++;
-      } while (frozen);
-      waits.push({ node, wall });
+      }
+      waits.push({ node: tick ? timeline.waitNode(branch) : child, wall });
     }
-    return waits[activeTicks];
+    return waits[bucket];
   }
-  for (let m = 1; m < MACRO_COUNT; m++) {
-    if (isHold(m, p, ground)) {
-      plans.rows[m] = [HOLD];
-      plans.bits[m] = 1;
-      plans.count++;
-      continue;
+  function scan(m, first, plan, immediate = false) {
+    if (m === 0) return holdPlan;
+    if (unavailable) return null;
+    if (locked) {
+      if (m === 53 && charge(p)) return holdPlan;
+      const cycle = m === 52 && lockedCycle(state, side, data);
+      return cycle ? { bits: 1, row: [cycle], cancel: false } : null;
     }
-    if (m <= 4 || m === 53 || (m >= 5 && m <= 10 && !ground)) continue;
+    if (isHold(m, p, ground)) return holdPlan;
+    if (m <= 4 || m === 53 || (m >= 5 && m <= 10 && !ground)) return null;
+    const attack = inRange(m, 28, 50);
+    const base = attack ? null : recipe(m, p, q, ground);
+    if (!attack && !base) return null;
+    if (!metadata) {
+      metadata = profile(data, p);
+      table = metadata[ground ? 'ground' : 'air'];
+    }
     const ids = table.get(m);
-    if (inRange(m, 28, 50) && !ids) continue;
-    if (m === 51 || m === 54) {
-      const card = p.hand.cards[0]?.id;
-      if (!metadata.cards.has(card)) continue;
-    }
+    if (attack && !ids || (m === 51 || m === 54) && !metadata.cards.has(p.hand.cards[0]?.id)) return null;
     const facing = inRange(m, 25, 26) && !ground ? ownDirection(p, q) : p.direction;
     let words;
-    if (metadata.attacks[m]) {
+    if (attack) {
       const spec = metadata.attacks[m];
       const variants = p.actionId === 200 ? spec.dashing : spec.words;
       const index = facing > 0 ? 2 : 0;
       const release = variants[index].length === 1 && Boolean(variants[index][0] & p.prevWord & 1008);
       words = variants[index + Number(release)];
     } else {
-      const base = recipe(m, p, q, ground);
-      if (!base) continue;
       words = base.map(w => world(w, facing));
       if (words.length === 1 && words[0] & p.prevWord & 1008 && !inRange(m, 25, 27)) words = [0, ...words];
     }
     const wake = ground && inRange(m, 25, 27);
-    const offsets = cancel && m !== 52 ? DELAY_BUCKETS : IMMEDIATE;
-    for (let b = 0; b < offsets.length; b++) {
-      const delay = offsets[b];
-      const wait = delayed(delay);
+    const delayedCancel = cancel && m !== 52;
+    const offsets = delayedCancel && !immediate ? DELAY_BUCKETS : IMMEDIATE;
+    if (!timeline) {
+      timeline = forecastTimeline(state, side, data, metadata);
+      waits = [{ node: timeline.root, wall: 0 }];
+    }
+    for (let b = plan?.row.length ?? Number(Boolean(missedImmediate[m])); b < offsets.length; b++) {
+      const wait = delayed(b);
       if (!wait || wait.node.state.players[side].actionId !== p.actionId) break;
       let node = wait.node,
         old;
-      for (let i = 0; i + 1 < words.length; i++) node = child(node, words[i]);
+      for (let i = 0; i + 1 < words.length; i++) node = timeline.child(node, words[i]);
       old = node.state.players[side];
       const word = words[words.length - 1];
-      const expected = terminal(node, word, m, ids);
-      const after = expected === undefined ? child(node, word).state : null;
+      const expected = projectsNormals ? timeline.terminal(node, word, m, ids) : undefined;
+      const after = expected === undefined ?
+        (wake || m === 52 ? timeline.child(node, word).state : timeline.receipt(node, word)) : null;
       let now = after ? after.players[side] : { actionId: expected, currentFrame: 0, poseFrame: 0, sequenceId: 0 },
         elapsed = words.length;
       if (wake && downed(now.actionId)) {
@@ -408,16 +452,70 @@ function plansFor(state, side, { data, charId }) {
         now = branch.players[side];
       }
       if (!receipt(m, old, now, ids)) continue;
-      if (!plans.bits[m]) {
-        plans.rows[m] = [];
-        plans.count++;
-      }
-      plans.bits[m] |= 1 << b;
-      plans.cancel ||= cancel && m !== 52;
-      plans.rows[m][b] = { words, wait: wait.wall, elapsed: elapsed + wait.wall, expected: now.actionId, ids };
+      plan ??= { bits: 0, row: [], cancel: delayedCancel };
+      plan.bits |= 1 << b;
+      plan.row[b] = { words, wait: wait.wall, elapsed: elapsed + wait.wall, expected: now.actionId, ids };
+      if (first) break;
     }
+    return plan ?? null;
   }
-  return plans;
+
+  function planSingleMacro(m) {
+    if (checked[m] === undefined) checked[m] = scan(m, true);
+    return checked[m] !== null;
+  }
+
+  function canStartNow(m) {
+    if (checked[m] !== undefined) return checked[m] !== null;
+    if (missedImmediate[m]) return false;
+    const plan = scan(m, true, undefined, true);
+    if (plan || !cancel) checked[m] = plan;
+    else missedImmediate[m] = true;
+    return plan !== null;
+  }
+
+  function hasDecision(selected = 0) {
+    if (selected !== 0 && (selected !== 52 || cardOnlyDecision(state, side, p))) return true;
+    if (unavailable) return false;
+    if (locked) return !!charge(p) || cardOnlyDecision(state, side, p) && planSingleMacro(52);
+    // A legal hold proves a decision without advancing the forecast.
+    if (isHold(2, p, ground) || isHold(11, p, ground) || isHold(13, p, ground) || charge(p)) return true;
+    // An immediate receipt on a second recipe can avoid forecasting every
+    // delay on the first recipe just to establish that this is a boundary.
+    return decisionProbes.some(canStartNow) || cancel && decisionProbes.some(planSingleMacro) ||
+      remainingDecisionProbes.some(planSingleMacro) ||
+      cardOnlyDecision(state, side, p) && planSingleMacro(52);
+  }
+
+  return {
+    planSingleMacro,
+    hasDecision,
+    completeMacro(m) {
+      const first = checked[m];
+      const plan = first && !first.cancel ? first : scan(m, false, first);
+      if (!plan) throw RangeError('Illegal generic macro ' + MACRO_NAMES[m]);
+      framePlans(state, data).accepted[side] = { m, row: plan.row };
+      return plan;
+    },
+    allPlans() {
+      const plans = { rows: new Array(MACRO_COUNT), bits: new Uint8Array(MACRO_COUNT), count: 0, cancel: false };
+      for (let m = 0; m < MACRO_COUNT; m++) {
+        const plan = scan(m, false);
+        if (!plan) continue;
+        plans.rows[m] = plan.row;
+        plans.bits[m] = plan.bits;
+        plans.count++;
+        plans.cancel ||= plan.cancel;
+      }
+      return plans;
+    },
+  };
+}
+
+export function plansFor(state, side, options) {
+  character(state.players[side], options.charId);
+  const { sides } = framePlans(state, options.data);
+  return sides[side] ??= createLazyPlanSession(state, side, options).allPlans();
 }
 export function extractMacroMasks(state, side, options) {
   const plans = plansFor(state, side, options);
@@ -498,7 +596,10 @@ export function createMacroExecutor(options) {
   return {
     startMacro(state, m, delay = 0) {
       observe(state);
-      const plan = plansFor(state, side, options).rows[m]?.[DELAY_BUCKETS.indexOf(delay)];
+      character(state.players[side], options.charId);
+      const accepted = framePlans(state, options.data).accepted[side];
+      const row = accepted?.m === m ? accepted.row : plansFor(state, side, options).rows[m];
+      const plan = row?.[DELAY_BUCKETS.indexOf(delay)];
       if (active || !plan) throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);
       active = { plan, m, delay };
       elapsed = 0;
@@ -523,6 +624,11 @@ export function createMacroExecutor(options) {
     },
     lastOutcome() {
       return last;
+    },
+    outcomeCode() {
+      if (active) return MACRO_OUTCOME.pending;
+      if (last.interruptReason === 'round-change') return MACRO_OUTCOME.interrupted;
+      return last.committed ? MACRO_OUTCOME.completed : MACRO_OUTCOME.invalid;
     },
   };
 }
@@ -556,7 +662,7 @@ export function hasMacroDecision(state, side, masks) {
   return (
     masks.legalMacroCount !== 2 ||
     !masks.macroMask[52] ||
-    (!p.hitstop && short(state.players[1 - side], stop) <= 0 && p.currentFrame % 16 === 0)
+    cardOnlyDecision(state, side, p)
   );
 }
 

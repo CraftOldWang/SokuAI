@@ -21,6 +21,7 @@ function trial(sample, script, policy, data, index) {
   const agent=makeAgent(policy,data,side);
   const audit=newAudit();
   const j6A=[];
+  let uncoveredStart=false, nakedCharged3A=0;
   const recordAction=obs.tap.action;
   obs.tap.action=(ctx, p, id)=>{
     if (p.id===side && id===307 && ctx.state.matchState===fighting) {
@@ -55,7 +56,12 @@ function trial(sample, script, policy, data, index) {
       const before=persistentMyon(state,side)?.sequenceId, covered=coverShots(state,side).length>0;
       const actionCount=a.actions.length;
       state=advance(state,side?defend:word,side?word:defend,data,{stats});
+      const now=state.players[side];
+      const charged=audit.charged[304];
       auditStep(audit,p,state.players[side]);
+      if (now.actionId===304 && (p.actionId!==304 || now.currentFrame<p.currentFrame && now.sequenceId===0))
+        uncoveredStart=!covered && !(q.actionId>=50 && q.actionId<200);
+      if (audit.charged[304]>charged && uncoveredStart) nakedCharged3A++;
       obs.finalizeFrame(state);
       if (pending!==null && !state.players[side].mem[2258]) {
         if (!(before===0 && persistentMyon(state,side)?.sequenceId===pending)) drops++;
@@ -71,7 +77,7 @@ function trial(sample, script, policy, data, index) {
   audit.lowRisingJ6A=j6A.filter(({height,speedY})=>height>0 && height<=40 && speedY>0).length;
   return {script,...(script==='BE'?{input:beBack?'4DD':'2DD'}:{}),
     ...scoreWindow(a,d,start,q0,state.players[1-side],escape),writes,drops,pending:+(pending!==null),coverFollow,audit,
-    j6A};
+    j6A,nakedCharged3A};
 }
 
 export function markdown(report) {

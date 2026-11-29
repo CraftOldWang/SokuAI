@@ -10,7 +10,7 @@ export function episodeRng(seed, stream) {
   return makeRng(createHash('sha256').update(stream + '/' + seed).digest().readUInt32LE());
 }
 
-export function createEpisodeSampler(mirrorOnly, generic=false) {
+export function createEpisodeSampler(mirrorOnly, generic=false, loadPool=loadTrainingPool) {
   const defaults = mirrorOnly ? [5] : Array.from({length:20}, (_,i) => i);
   const pools = new Map();
   return async config => {
@@ -28,7 +28,7 @@ export function createEpisodeSampler(mirrorOnly, generic=false) {
       const path = resolve(poolPath);
       const genericCombo = generic && !!config.comboPool;
       const cacheKey = (config.specialistPool?'specialist/':config.comboPool?'combo/':'pressure/') + path;
-      if (!pools.has(cacheKey)) pools.set(cacheKey, await loadTrainingPool(path,
+      if (!pools.has(cacheKey)) pools.set(cacheKey, await loadPool(path,
         {specialist:!!config.specialistPool,combo:!!config.comboPool,generic:genericCombo}));
       pool = pools.get(cacheKey);
       allowed = allowed.filter(id => pool.groups.has(id));

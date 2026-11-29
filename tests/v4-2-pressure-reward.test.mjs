@@ -86,8 +86,10 @@ for (const spell of [202,203]) for (const result of ['whiff','hit','guard']) {
       assert.equal(run.state.players[1].hp,10000);
       assert.ok(!run.events.some(e=>e.kind==='blockedContact' && e.side===1));
     }
-    assert.equal(run.shaping.totals.wastedSpell,Number(result==='whiff'));
-    assert.equal(run.reward,result==='whiff' ? -cost : 0);
+    const crushed = run.events.slice(castStart).some(e=>e.kind==='guardCrush' && e.side===1);
+    const scale = run.state.players[1].hp < hp || crushed ? 0 : result==='guard' ? .65 : 1;
+    assert.equal(run.shaping.totals.wastedSpell,Number(scale>0));
+    assert.equal(run.reward,scale ? -cost*scale : 0);
   });
 }
 
@@ -106,4 +108,19 @@ test('pressure shaping caps distinct grazes and cost-scaled whiffs across rounds
   shaping.frame(state(0),state(690),true); // System action outside the spell range.
   assert.equal(shaping.totals.wastedSpell,7);
   assert.ok(Math.abs(shaping.take()+2.4)<1e-12);
+});
+
+test('offensive spells distinguish whiff, full block, crush and HP damage', () => {
+  for (const actionId of [603,604,620]) for (const knockdown of [89,95,96,97,98]) {
+    const state = (move, hp=10000) => ({players:[{characterId:5,actionId:move,
+      hand:{cards:[{id:actionId-400,cost:4}]}},{actionId:knockdown,hp}]});
+    for (const [events, hp, scale] of [[[],10000,1], [['blockedContact'],10000,.65],
+      [['blockedContact','guardCrush'],10000,0], [['blockedContact'],9999,0]]) {
+      const shaping = pressureReward(0,{wastedSpell:5});
+      shaping.frame(state(304),state(actionId),false);
+      for (const kind of events) shaping.event({kind,side:1});
+      shaping.frame(state(actionId),state(0,hp),false);
+      assert.equal(shaping.take(),scale ? -4*scale : 0);
+    }
+  }
 });

@@ -6,30 +6,68 @@ import math
 import os
 import random
 import signal
+import struct
 import subprocess
 import sys
 import time
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
-from threading import Event
+from queue import Queue
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 import numpy as np
 import torch
 from torch import nn
 
+from behavior_telemetry import WIRE as BEHAVIOR_WIRE, masked_entropy_norm, summarize_behavior
 from train_bc_gru import configure_gru_precision, model_dimensions, positive_int
 from lua_difficulties import DEFAULT_MIX, parse_mix
+from pipeline_telemetry import WORKER_TELEMETRY, resources, summarize
 from training_throttle import add_limits, apply_limits, idle, nonnegative, subprocess_priority_flags
 from train_bc_macro import (CARD_EMBED_DIM, CARD_EMBED_VOCAB, DELAYS, ENV_DIM, HAND_SLOTS, MACROS,
                             MACRO_V4_ENV_DIM, MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, ROOT, SELF_DIM,
                             MacroEncoder, MacroGRU as YoumuMacroGRUNet, macro_json_metadata, verify_js)
-from train_ppo_gru import BinaryWorkerGroup, SingleFrameBatch, as_chunks, map_actions, read_exact, snapshot, write_binary
+from train_ppo_gru import BINARY_HEADER, BinaryWorkerGroup, SingleFrameBatch, as_chunks, map_actions, read_exact, snapshot, write_binary
 
 MODEL_DIR = ROOT / "output/ml-models"
+TRAINING_RUNTIME = ContextVar("training_runtime", default=None)
+
+
+class TrainingRuntime:
+    def __init__(self, compute_lock=None):
+        self.compute_lock = compute_lock
+        self.rng = {}
+        self.capture_entropy = False
+        self.entropy = None
+
+    def initialize_rng(self, args, device):
+        if self.compute_lock is None:
+            return
+        saved = getattr(args, "resume_state", {})
+        for kind, key in (("cpu", "torch_rng"), ("cuda", "cuda_rng")):
+            if kind == "cuda" and device.type != kind:
+                continue
+            state = saved.get(key)
+            if state is None:
+                state = torch.get_rng_state() if kind == "cpu" else torch.cuda.get_rng_state(device)
+            generator = torch.Generator(device=kind)
+            generator.set_state(state)
+            self.rng[kind] = generator
+
+
+def training_guard():
+    runtime = TRAINING_RUNTIME.get()
+    return runtime.compute_lock if runtime and runtime.compute_lock is not None else nullcontext()
+
+
+def training_rng(device):
+    runtime = TRAINING_RUNTIME.get()
+    return runtime.rng.get(device.type) if runtime else None
 
 
 def opponent_chars(text):
@@ -46,11 +84,13 @@ def probability(value):
     return value
 
 
-def args_for_run():
+def args_for_run(argv=None):
     resume_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     resume_parser.add_argument("--resume-ckpt", type=Path)
-    resume_path = resume_parser.parse_known_args()[0].resume_ckpt
+    resume_path = resume_parser.parse_known_args(argv)[0].resume_ckpt
     p = argparse.ArgumentParser(description=__doc__, parents=[resume_parser])
+    p.add_argument("--reset-best-on-resume", action="store_true",
+                   help="Start fresh checkpoint selection and rolling episode windows after changing the training mix")
     p.add_argument("--bc-ckpt", type=Path)
     p.add_argument("--opp-char-dropout", type=probability, default=0., help="Per-training-episode opponent character masking probability")
     p.add_argument("--checkpoint-interval", type=int, default=20, help="Updates between resume checkpoints (0 disables periodic saves)")
@@ -90,6 +130,9 @@ def args_for_run():
     p.add_argument("--bc-json", type=Path)
     p.add_argument("--lua-difficulties", type=parse_mix, default=DEFAULT_MIX)
     p.add_argument("--pipeline", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--worker-mode", choices=("threads", "processes"), default="processes")
+    p.add_argument("--node-v8-pool-size", type=int,
+                   help="Node V8 background pool size (default: 0, automatic, in threads mode; unset in processes mode)")
     p.add_argument("--infer-min-workers", type=int, default=0,
                    help="Target workers per inference batch (0 auto, 1 disables waiting)")
     p.add_argument("--infer-coalesce-ms", type=nonnegative, default=1.5,
@@ -108,6 +151,8 @@ def args_for_run():
                           "max_grad_norm": .5, "opp_temp": .6}.items():
         p.add_argument("--" + name.replace("_", "-"), type=float, default=default)
     p.add_argument("--device", choices=("cpu", "cuda"))
+    p.add_argument("--rollout-infer-device", choices=("same", "cpu", "js"), default="same",
+                   help="Run the rollout actor on the training device, on PyTorch CPU, or inside JS workers")
     add_limits(p, positive_int)
     p.add_argument("--rollout-sleep-ms", type=nonnegative, default=0., help="Idle milliseconds before each rollout dispatch")
     p.add_argument("--minibatch-sleep-ms", type=nonnegative, default=0., help="Idle milliseconds after each PPO optimizer minibatch")
@@ -127,9 +172,14 @@ def args_for_run():
             defaults["opp_chars"] = tuple(defaults["opp_chars"])
         # num_envs already includes the effect of the --workers shorthand.
         defaults.pop("workers", None)
+        defaults.pop("reset_best_on_resume", None)
         p.set_defaults(**{action.dest: defaults[action.dest] for action in p._actions
                           if action.dest in defaults and action.dest != "resume_ckpt"})
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.node_v8_pool_size is not None and args.node_v8_pool_size < 0:
+        p.error("--node-v8-pool-size must be nonnegative")
+    if args.reset_best_on_resume and not resume_path:
+        p.error("--reset-best-on-resume requires --resume-ckpt")
     if args.infer_min_workers < 0:
         p.error("--infer-min-workers must be nonnegative")
     if resume_path:
@@ -176,10 +226,119 @@ def args_for_run():
     return args
 
 
+POOL_HEADER = struct.Struct("<II")
+POOL_CONTROL = 0xffffffff
+POOL_CLOSE = POOL_HEADER.pack(POOL_CONTROL, 0)
+PACKET_SIZE = struct.Struct("<I")
+ROLLOUT_HEADER = struct.Struct("<Id")
+UPDATE_P1_WEIGHTS = 5
+ROLLOUT = 6
+WEIGHT_ACK = struct.Struct("<Bd")
+
+
+def pack_actor(actor, meta=None):
+    state = actor.state_dict()
+    metadata = b""
+    if meta is not None:
+        model = macro_json_metadata(meta, "rollout")
+        model["tensors"] = [(key, list(tensor.shape)) for key, tensor in state.items()]
+        metadata = json.dumps(model, separators=(",", ":")).encode()
+    flat = torch.cat([tensor.reshape(-1) for tensor in state.values()]).cpu()
+    return PACKET_SIZE.pack(len(metadata)) + metadata + flat.numpy().astype("<f4", copy=False).tobytes()
+
+
+class MacroThreadPool:
+    def __init__(self, host, count):
+        self.host = host
+        self.write_lock = Lock()
+        self.replies = [Queue() for _ in range(count)]
+        self.control = Queue()
+        self.steps = {}
+        self.error = None
+        self.workers = [MacroThreadWorker(self, index) for index in range(count)]
+        self.reader = Thread(target=self.read_replies, name="macro-pool-ipc", daemon=True)
+        self.reader.start()
+
+    def read_replies(self):
+        try:
+            while True:
+                index, size = POOL_HEADER.unpack(read_exact(self.host.stdout, POOL_HEADER.size))
+                if index == POOL_CONTROL and size == WEIGHT_ACK.size:
+                    self.control.put(read_exact(self.host.stdout, WEIGHT_ACK.size))
+                    continue
+                if index >= len(self.replies) or not size:
+                    raise ValueError(f"Invalid macro thread pool response for worker {index}")
+                packet = read_exact(self.host.stdout, size)
+                with self.write_lock:
+                    step = self.steps.pop(index, None)
+                if step is None:
+                    self.replies[index].put(packet)
+                else:
+                    complete, future = step
+                    try:
+                        future.set_result(complete(index, packet))
+                    except Exception as error:
+                        future.set_exception(error)
+        except (EOFError, OSError, ValueError) as error:
+            with self.write_lock:
+                self.error = error
+                for _, future in self.steps.values():
+                    future.set_exception(error)
+                self.steps.clear()
+            for reply in self.replies:
+                reply.put(error)
+            self.control.put(error)
+
+    def update_weights(self, payload):
+        with self.write_lock:
+            if self.error:
+                raise RuntimeError("Macro thread pool closed its output") from self.error
+            write_binary(self.host, POOL_HEADER.pack(POOL_CONTROL, 1 + len(payload)) + bytes([UPDATE_P1_WEIGHTS]) + payload)
+        reply = self.control.get()
+        if isinstance(reply, Exception):
+            raise RuntimeError("Macro thread pool failed to sync weights") from reply
+        return reply
+
+    def send_steps(self, group, actions, width, complete):
+        packets, futures = [], []
+        for i, worker in enumerate(group):
+            body = actions[i * width:(i + 1) * width].tobytes()
+            packets.append(POOL_HEADER.pack(worker, 1 + len(body)) + b"\x02" + body)
+            futures.append(Future())
+        with self.write_lock:
+            if self.error:
+                raise RuntimeError("Macro thread pool closed its output") from self.error
+            for worker, future in zip(group, futures):
+                self.steps[worker] = (complete, future)
+            write_binary(self.host, b"".join(packets))
+        return futures
+
+
+class MacroThreadWorker:
+    def __init__(self, pool, index):
+        self.pool = pool
+        self.index = index
+        self.pid = pool.host.pid
+        self.stdin = self
+
+    def write(self, data):
+        with self.pool.write_lock:
+            write_binary(self.pool.host, POOL_HEADER.pack(self.index, len(data)) + data)
+        return len(data)
+
+    def receive(self):
+        response = self.pool.replies[self.index].get()
+        if isinstance(response, Exception):
+            raise RuntimeError(f"Macro worker {self.index} lost its host ({self.pid})") from response
+        return response
+
+
 class MacroWorkers(BinaryWorkerGroup):
-    def __init__(self, workers, envs_per_worker, env_dim, self_dim=SELF_DIM):
+    def __init__(self, workers, envs_per_worker, env_dim, self_dim=SELF_DIM, behavior=False):
         super().__init__(workers, envs_per_worker, self_dim, env_dim)
         self.env_dim = env_dim
+        self.tag = {91: b"MCV2", 102: b"MCV3", MACRO_V4_ENV_DIM: b"MCV4"}.get(env_dim, b"")
+        self.thread_pool = workers[0].pool if isinstance(workers[0], MacroThreadWorker) else None
         k = envs_per_worker
         fields = [
             ("self", "<f4", (k, self_dim)), ("env", "<f4", (k, env_dim)),
@@ -195,28 +354,165 @@ class MacroWorkers(BinaryWorkerGroup):
                 fields.append((key, "<u2", (k, HAND_SLOTS)))
                 self.obs_keys += (key,)
                 self.observations += (np.empty((n, HAND_SLOTS), np.uint16),)
+        self.behavior = behavior
+        self.opponents = np.empty(n, np.uint16) if behavior else None
+        if behavior:
+            fields.append(("opponent", "<u2", (k,)))
+            self.obs_keys += ("opponent",)
+            self.observations += (self.opponents,)
         self.body_dtype = np.dtype(fields)
+        local = {name: (dtype, shape[1:]) for name, dtype, shape in fields}
+        transition_fields = ["self", "env", "selfAct", "oppAct", "macroMask", "delayMask"]
+        if env_dim == MACRO_V4_ENV_DIM:
+            transition_fields += ["selfCards", "oppCards"]
+        if behavior:
+            transition_fields.append("opponent")
+        self.transition_dtype = np.dtype(
+            [(key, *local[key]) for key in transition_fields] +
+            [("action", "u1", (2,)), ("reward", "<f4"), ("dt", "<u2"), ("done", "u1"), ("ms", "<f8")])
         self.dt = np.zeros(n, dtype=np.uint16)
+        self.step_samples = None
+        self.batch_sizes = []
+        self.rollout_samples = []
+        self.rollout_step_times = []
+
+    @property
+    def frame_observations(self):
+        return self.observations[:-1] if self.behavior else self.observations
+
+    def start_update(self):
+        self.step_samples = [[] for _ in self.workers]
+        self.batch_sizes.clear()
+        self.rollout_samples = [[] for _ in self.workers]
+        self.rollout_step_times.clear()
+
+    def sync_actor(self, actor, readers, meta=None):
+        with training_guard():
+            payload = pack_actor(actor, meta)
+        if self.thread_pool:
+            responses = [self.thread_pool.update_weights(payload)]
+        else:
+            packet = struct.pack("<BI", UPDATE_P1_WEIGHTS, len(payload)) + payload
+
+            def update(worker):
+                write_binary(worker, packet)
+                return read_exact(worker.stdout, WEIGHT_ACK.size)
+
+            responses = list(readers.map(update, self.workers))
+        acknowledgements = [WEIGHT_ACK.unpack(reply) for reply in responses]
+        if any(op != UPDATE_P1_WEIGHTS or not math.isfinite(ms) or ms < 0 for op, ms in acknowledgements):
+            raise ValueError("Invalid macro actor sync acknowledgement")
+        return max(ms for _, ms in acknowledgements)
+
+    def request_rollout(self, index, steps, configs):
+        body = json.dumps(dict(steps=steps, configs=configs), separators=(",", ":")).encode()
+        write_binary(self.workers[index], struct.pack("<BI", ROLLOUT, len(body)) + body)
+
+    def receive_rollout(self, index, hidden_dim):
+        # A length-prefixed reply contains metadata, timing, each env's
+        # starting hidden state and transitions, then the bootstrap frames.
+        worker = self.workers[index]
+        if self.thread_pool:
+            packet = memoryview(worker.receive())
+            length, = PACKET_SIZE.unpack_from(packet)
+            packet = packet[PACKET_SIZE.size:]
+            if length != len(packet):
+                raise ValueError("Invalid local rollout response length")
+        else:
+            length, = PACKET_SIZE.unpack(read_exact(worker.stdout, PACKET_SIZE.size))
+            packet = read_exact(worker.stdout, length)
+        metadata_size, total = ROLLOUT_HEADER.unpack_from(packet)
+        end = ROLLOUT_HEADER.size + metadata_size
+        metadata = json.loads(bytes(packet[ROLLOUT_HEADER.size:end]))
+        sample = WORKER_TELEMETRY.unpack_from(packet, end)
+        offset = end + WORKER_TELEMETRY.size
+        k = self.envs_per_worker
+        hidden = np.frombuffer(packet, dtype="<f4", count=k * hidden_dim, offset=offset).reshape(k, hidden_dim)
+        offset += hidden.nbytes
+        records = np.frombuffer(packet, dtype=self.transition_dtype, count=sum(metadata["counts"]), offset=offset)
+        offset += records.nbytes
+        if len(packet) != offset + self.body_dtype.itemsize:
+            raise ValueError("Invalid local rollout record count")
+        body = np.frombuffer(packet, dtype=self.body_dtype, count=1, offset=offset)[0]
+        self.record_step(index, body, [])
+        self.rollout_samples[index].append((total, *sample))
+        self.rollout_step_times.append(records["ms"].copy())
+        return metadata, hidden, records, total
+
+    def drain_gc(self):
+        for worker in self.workers:
+            write_binary(worker, b"\x04")
+        count, pause = 0, 0.
+        if self.behavior:
+            self.behavior_totals = np.zeros(BEHAVIOR_WIRE.size // 8, np.float64)
+        for worker in self.workers:
+            if self.thread_pool:
+                packet = worker.receive()
+                if self.behavior:
+                    tail, packet = packet[-BEHAVIOR_WIRE.size:], packet[:-BEHAVIOR_WIRE.size]
+                sample = self.decode_packet(packet)[3]
+            else:
+                sample = self.receive_process(worker)[3]
+                if self.behavior:
+                    tail = read_exact(worker.stdout, BEHAVIOR_WIRE.size)
+            if self.behavior:
+                self.behavior_totals += np.frombuffer(tail, dtype="<f8")
+            count += int(sample[-2])
+            pause += sample[-1]
+        return count, pause
 
     def receive(self, worker):
-        tag = {91: b"MCV2", 102: b"MCV3", MACRO_V4_ENV_DIM: b"MCV4"}.get(self.env_dim)
-        if tag and read_exact(worker.stdout, 4) != tag:
+        if isinstance(worker, MacroThreadWorker):
+            return self.decode_packet(worker.receive())[:3]
+        return self.receive_process(worker)[:3]
+
+    def receive_process(self, worker):
+        try:
+            if self.tag and read_exact(worker.stdout, len(self.tag)) != self.tag:
+                raise ValueError("Worker macro schema mismatch")
+            js_ms, metadata_size = BINARY_HEADER.unpack(read_exact(worker.stdout, BINARY_HEADER.size))
+            body = read_exact(worker.stdout, self.body_dtype.itemsize + WORKER_TELEMETRY.size)
+            metadata = json.loads(read_exact(worker.stdout, metadata_size)) if metadata_size else []
+        except EOFError as error:
+            raise RuntimeError(f"Environment worker {worker.pid} closed its output (exit={worker.poll()})") from error
+        sample = WORKER_TELEMETRY.unpack_from(body, self.body_dtype.itemsize)
+        return np.frombuffer(body, dtype=self.body_dtype, count=1)[0], metadata, js_ms, sample
+
+    def decode_packet(self, packet):
+        if not packet.startswith(self.tag):
             raise ValueError("Worker macro schema mismatch")
-        return super().receive(worker)
+        js_ms, metadata_size = BINARY_HEADER.unpack_from(packet, len(self.tag))
+        offset = len(self.tag) + BINARY_HEADER.size
+        end = offset + self.body_dtype.itemsize
+        metadata_start = end + WORKER_TELEMETRY.size
+        if len(packet) != metadata_start + metadata_size:
+            raise ValueError("Invalid macro thread pool response size")
+        body = np.frombuffer(packet, dtype=self.body_dtype, count=1, offset=offset)[0]
+        return (body, json.loads(packet[metadata_start:]) if metadata_size else [],
+                js_ms, WORKER_TELEMETRY.unpack_from(packet, end))
+
+    def record_step(self, i, body, metadata):
+        k = self.envs_per_worker
+        selected = slice(i * k, (i + 1) * k)
+        for dest, key in zip(self.observations, self.obs_keys):
+            dest[selected] = body[key]
+        self.rewards[selected] = body["reward"]
+        self.dones[selected] = body["done"]
+        self.dt[selected] = body["dt"]
+        return [(i * k + item.pop("envIndex"), item) for item in metadata]
+
+    def receive_thread_step(self, i, packet):
+        body, metadata, js_ms, sample = self.decode_packet(packet)
+        self.step_samples[i].append((js_ms, *sample))
+        return self.record_step(i, body, metadata), js_ms
 
     def recv_step(self, workers):
         episodes = []
         ms = 0.
-        k = self.envs_per_worker
         for i in range(workers.start, workers.stop):
-            body, metadata, js_ms = self.receive(self.workers[i])
-            selected = slice(i * k, (i + 1) * k)
-            for dest, key in zip(self.observations, self.obs_keys):
-                dest[selected] = body[key]
-            self.rewards[selected] = body["reward"]
-            self.dones[selected] = body["done"]
-            self.dt[selected] = body["dt"]
-            episodes.extend((i * k + item.pop("envIndex"), item) for item in metadata)
+            body, metadata, js_ms, sample = self.receive_process(self.workers[i])
+            self.step_samples[i].append((js_ms, *sample))
+            episodes.extend(self.record_step(i, body, metadata))
             ms += js_ms
         return episodes, ms
 
@@ -246,6 +542,11 @@ class MacroFrameBatch(SingleFrameBatch):
         for dest, tokens in zip(self.hands, observations[-2:]):
             np.copyto(dest[packed], tokens[envs])
 
+    def load_rollout(self, records):
+        flat = records.reshape(-1)
+        self.load([flat[key] for key in ("self", "env", "selfAct", "oppAct", *(
+            ("selfCards", "oppCards") if self.hands else ()))])
+
 
 class RolloutStaging:
     def __init__(self, meta, num_envs, device):
@@ -269,11 +570,11 @@ class RolloutStaging:
         return slices
 
 
-def stop_worker(worker):
+def stop_worker(worker, close_packet=b"\x03"):
     normal_exit = False
     try:
         if worker.poll() is None:
-            write_binary(worker, b"\x03")
+            write_binary(worker, close_packet)
         worker.stdin.close()
         normal_exit = worker.wait(timeout=5) == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -285,6 +586,16 @@ def stop_worker(worker):
         if not worker.stdin.closed:
             worker.stdin.close()
     return normal_exit
+
+
+def node_worker_command(args):
+    threaded = args.worker_mode == "threads"
+    size = args.node_v8_pool_size
+    if size is None and threaded:
+        size = 0
+    flags = [] if size is None else [f"--v8-pool-size={size}"]
+    entry = "rl-env-worker-pool.mjs" if threaded else "rl-env-worker-macro.mjs"
+    return ["node", *flags, str(ROOT / "ml" / entry)]
 
 
 class CriticMacroGRUNet(MacroEncoder):
@@ -315,14 +626,32 @@ def conditioned(model, hidden, macro, mask, shifts):
     return masked_log_probs(delay_logits(model, hidden, macro), legal), legal.sum(-1) > 1
 
 
-def bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, shifts):
+def sample_rollout_actions(actor, frames, hidden, macro_mask, delay_mask, shifts):
+    sequence = tuple(x.unsqueeze(1) for x in frames)
+    z, h = actor.encode_observations(sequence, hidden)
+    z = z[:, 0]
+    macro_log = masked_log_probs(actor.macro_head(z), macro_mask)
+    macro_p = macro_log.exp()
+    generator = training_rng(z.device)
+    rng = {"generator": generator} if generator is not None else {}
+    runtime = TRAINING_RUNTIME.get()
+    if runtime and runtime.capture_entropy:
+        runtime.entropy = masked_entropy_norm(macro_log, macro_mask, macro_p)
+    macro = torch.multinomial(macro_p, 1, **rng).squeeze(-1)
+    delay_log, multi = conditioned(actor, z, macro, delay_mask, shifts)
+    delay = torch.multinomial(delay_log.exp(), 1, **rng).squeeze(-1)
+    return torch.stack((macro, delay), dim=-1), gather(macro_log, macro) + multi * gather(delay_log, delay), h
+
+
+def bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, shifts, ref_delays=None):
     # KL(ref || actor) of the joint policy. Singleton delay supports contribute zero.
     macro_kl = (ref_macro.exp() * (ref_macro - macro_log)).sum(-1)
     batch, step, macro = (durations.bitwise_and(durations - 1) != 0).nonzero(as_tuple=True)
     legal = ((durations[batch, step, macro, None] >> shifts) & 1).bool()
     log_p = masked_log_probs(delay_logits(actor, active[batch, step], macro), legal)
     with torch.no_grad():
-        log_q = masked_log_probs(delay_logits(ref, frozen[batch, step], macro), legal)
+        log_q = (masked_log_probs(delay_logits(ref, frozen[batch, step], macro), legal)
+                 if ref_delays is None else ref_delays[batch, step, macro])
     delay_kl = (log_q.exp() * (log_q - log_p)).sum(-1)
     return macro_kl.mean() + (ref_macro[batch, step, macro].exp() * delay_kl).sum() / macro_kl.numel()
 
@@ -351,18 +680,51 @@ def check_gae():
     np.testing.assert_allclose(a[:, 0], [2 + .9**2 * .5 - 1 + (.9 * .8)**2 * 2.5, 2.5], rtol=1e-6)
 
 
+def model_character(path):
+    model = json.loads(path.read_bytes())
+    if model.get("arch") == "youmu-2c-jump":
+        return model_character((path.parent / model["base"]).resolve())
+    return model.get("charId", 5)
+
+
+def snapshot_characters(path):
+    pool = json.loads(path.read_bytes())
+    for row in (pool, *pool["snapshots"]):
+        for key in ("targetChar", "opponent", "p1", "p2", "p1Char", "p2Char", "oppCharId"):
+            char = row.get(key)
+            if isinstance(char, dict):
+                char = char.get("charId", char.get("characterId"))
+            if char is not None:
+                if type(char) is not int or char not in range(20):
+                    raise ValueError(f"Invalid {key} character ID {char!r} in {path}")
+                yield char
+    if pool.get("format") == "pressure-training/v1" and pool.get("targetChar") is None:
+        yield 5
+
+
 class Opponents:
     def __init__(self, args, bc_path):
         self.args = args
         self.names, self.weights = zip(*args.lua_difficulties)
         self.bc_path = bc_path
         self.v4 = getattr(args, "macro_v4", False)
-        self.anchor_chars = {}
-        if self.v4 or getattr(args, "p1_char", None) is not None:
-            self.anchor_chars = {path: json.loads(path.read_bytes()).get("charId", 5) for path in args.anchor_models}
+        self.anchor_chars = {path: model_character(path) for path in args.anchor_models}
+        for path, char in self.anchor_chars.items():
+            if type(char) is not int or char not in range(20):
+                raise ValueError(f"Invalid anchor model character ID {char!r}: {path}")
         self.snapshots = deque()
+        if saved := getattr(args, "resume_state", None):
+            original_stem = saved["args"].get("model_stem", args.resume_ckpt.stem.removesuffix("_resume"))
+            original_dir = Path(saved["args"].get("out_dir", args.resume_ckpt.parent)) / f"{original_stem}_pool"
+            for name in saved.get("pool_snapshots", [])[-args.max_snapshots:]:
+                path = original_dir / name
+                if not path.is_file() and not Path(name).is_absolute():
+                    path = args.resume_ckpt.parent / f"{original_stem}_pool" / name
+                if path.is_file():
+                    self.snapshots.append(path)
         self.allowed = args.opp_chars or (tuple(range(20)) if args.all_chars and args.p1_char is None else (5,))
         self.humans = []
+        self.human_chars = set()
         for path in args.human_opp_models:
             model = json.loads(path.read_bytes())
             char = model.get("charId")
@@ -370,6 +732,7 @@ class Opponents:
             generic = layout == ("gru_macro", 2, 77, 91, 0) and model.get("macroMode") == "generic"
             if (not generic and layout != ("gru", 2, 61, 71, 0)) or type(char) is not int or char not in range(20):
                 raise ValueError(f"Invalid human BC model: {path}")
+            self.human_chars.add(char)
             if char in self.allowed:
                 self.humans.append((char, path.resolve()))
         if args.human_opp_prob and not self.humans:
@@ -383,6 +746,35 @@ class Opponents:
             self.snapshot_chars = tuple(c for c in self.allowed if c in present)
             if not self.snapshot_chars:
                 raise ValueError("Snapshot pool contains no requested opponents")
+
+    def worker_chars(self):
+        chars = {5 if self.args.p1_char is None else self.args.p1_char, *self.allowed,
+                 *self.anchor_chars.values(), *self.human_chars}
+        for path in (self.args.snapshot_pool, self.args.combo_pool, self.args.specialist_pool):
+            if path is not None:
+                chars.update(snapshot_characters(path))
+        return tuple(sorted(chars))
+
+    def worker_resources(self):
+        args = self.args
+        models = []
+        if args.human_opp_prob:
+            models.extend(path for _, path in self.humans)
+        if args.lua_prob < 1:
+            models.extend(path for path, char in self.anchor_chars.items() if char in self.allowed)
+            learner = 5 if args.p1_char is None else args.p1_char
+            if learner in self.allowed:
+                models.extend(self.snapshots or [self.bc_path])
+        resources = [("model", str(path.resolve())) for path in dict.fromkeys(models)]
+        for kind, path, ratio in (("specialist", args.specialist_pool, args.specialist_ratio),
+                                  ("combo", args.combo_pool, args.combo_ratio),
+                                  ("pressure", args.snapshot_pool, args.snapshot_ratio)):
+            if ratio:
+                resources.append(("pool", str(path.resolve()), {
+                    "specialist": kind == "specialist", "combo": kind == "combo",
+                    "generic": kind == "combo" and (args.p1_char is not None or self.v4),
+                }))
+        return resources
 
     def choose(self, seed, demonstration=False):
         rng = random.Random((self.args.seed << 32) ^ seed ^ 0x123)
@@ -458,12 +850,195 @@ def episode_config(args, pool, seed, env_dim):
             "winBonus": args.win_bonus, "dmgTakenWeight": args.dmg_taken_weight, "opponent": opponent}
 
 
-def json_atomic(path, payload, compact=False):
+def opponent_cost(config):
+    opponent = config["opponent"]
+    if opponent["type"] == "neural":
+        if opponent.get("pool") == "human-bc":
+            # A fresh human match can span multiple rounds. Most of these
+            # rivals also forecast branches for their generic macro masks.
+            return 16 if opponent.get("oppCharId") == 2 else 20
+        return 4 if opponent.get("oppCharId", 5) == 5 else 6
+    return 1
+
+
+def balance_configs(configs, loads):
+    """Assign each consecutive stratum one per worker, keeping all draws."""
+    count = len(loads)
+    if len(configs) % count:
+        raise ValueError("Expected complete opponent strata")
+    loads = list(loads)
+    batches = [[] for _ in loads]
+    for start in range(0, len(configs), count):
+        stripe = sorted(configs[start:start + count], key=opponent_cost, reverse=True)
+        rotation = (start // count) % count
+        order = sorted(range(count), key=lambda w: (loads[w], (w - rotation) % count))
+        for worker, config in zip(order, stripe):
+            batches[worker].append(config)
+            loads[worker] += opponent_cost(config)
+    return batches, loads
+
+
+class EpisodeQueues:
+    def __init__(self, make_config, worker_count, envs_per_worker, reset_counts, next_seed, prefetch=32):
+        self.make_config = make_config
+        self.k = envs_per_worker
+        self.reset_counts = reset_counts
+        self.next_seed = next_seed
+        self.prefetch = prefetch
+        self.queues = [deque() for _ in range(worker_count)]
+        self.active_cost = np.zeros((worker_count, self.k), dtype=np.int64)
+
+    def sample(self, size):
+        seeds = range(self.next_seed, self.next_seed + size)
+        self.next_seed += size
+        return [self.make_config(seed) for seed in seeds]
+
+    def initial(self, seeds=None):
+        draws = self.sample(self.active_cost.size) if seeds is None else [self.make_config(seed) for seed in seeds]
+        # All initial environments will run. Distribute the heaviest draws
+        # globally, then recover each worker's original seed order.
+        configs, _ = balance_configs(sorted(draws, key=opponent_cost, reverse=True), self.active_cost.sum(axis=1))
+        for w, batch in enumerate(configs):
+            batch.sort(key=lambda config: config["seed"])
+            self.consume(w, batch, range(self.k), initial=True)
+        return [config for batch in configs for config in batch]
+
+    def start_update(self):
+        # Reuse undelivered seeds with the current league and snapshot pool.
+        seeds = sorted(config["seed"] for queue in self.queues for config in queue)
+        count = len(self.queues)
+        size = max(count * self.prefetch, math.ceil(len(seeds) / count) * count)
+        configs = [self.make_config(seed) for seed in seeds] + self.sample(size - len(seeds))
+        batches, self.assigned_cost = balance_configs(configs, self.active_cost.sum(axis=1))
+        self.queues = [deque(batch) for batch in batches]
+
+    def pending(self, worker):
+        if not self.queues[worker]:
+            batches, self.assigned_cost = balance_configs(
+                self.sample(len(self.queues) * self.prefetch), self.assigned_cost)
+            for queue, batch in zip(self.queues, batches):
+                queue.extend(batch)
+        return list(self.queues[worker])[:self.prefetch]
+
+    def consume(self, worker, configs, local_indices, initial=False):
+        for config, index in zip(configs, local_indices):
+            if not initial:
+                if self.queues[worker].popleft() is not config:
+                    raise RuntimeError("Unexpected reset queue order")
+            self.active_cost[worker, index] = opponent_cost(config)
+            self.reset_counts[worker * self.k + index] += 1
+
+    def restart(self, index):
+        worker, local = divmod(index, self.k)
+        configs = self.pending(worker)
+        self.consume(worker, configs, [local])
+        return configs[0]
+
+
+def json_atomic(path, payload, compact=False, encoded=None):
     partial = path.with_suffix(path.suffix + ".partial")
-    with partial.open("w", encoding="utf-8") as stream:
-        json.dump(payload, stream, allow_nan=False, separators=(",", ":") if compact else None,
-                  indent=None if compact else 2)
+    if encoded is None:
+        with partial.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, allow_nan=False, separators=(",", ":") if compact else None,
+                      indent=None if compact else 2)
+    else:
+        partial.write_bytes(encoded)
     partial.replace(path)
+
+
+class TrainingMetrics:
+    disk_field_width = 24
+
+    def __init__(self, path):
+        self.path = path
+        self.journal = path.with_suffix(".jsonl")
+        self.report = None
+        self.dirty = False
+        self.disk_field_offset = None
+
+    def initialize(self, report, resuming, continuing=False):
+        self.report = report
+        if continuing:
+            return
+        # The resume checkpoint owns the history. Discard rows from any abandoned continuation.
+        self.journal.unlink(missing_ok=True)
+        if resuming:
+            self.sync()
+        else:
+            self.path.unlink(missing_ok=True)
+
+    def append(self, stats, selected_update, elapsed):
+        pipeline = stats.get("pipeline")
+        if pipeline is not None:
+            pipeline["resources"]["diskWrittenKb"] = None
+        row = json.dumps(stats, allow_nan=False, separators=(",", ":"))
+        journal_row = row
+        self.disk_field_offset = None
+        if pipeline is not None:
+            prefix, _, suffix = row.rpartition('"diskWrittenKb":null')
+            prefix += '"diskWrittenKb":'
+            size = len((prefix + suffix + "\n").encode("utf-8")) + self.disk_field_width
+            value = str(size / 1024)
+            pipeline["resources"]["diskWrittenKb"] = size / 1024
+            journal_row = prefix + value.ljust(self.disk_field_width) + suffix
+            row = prefix + value + suffix
+        with self.journal.open("ab") as stream:
+            if pipeline is not None:
+                self.disk_field_offset = stream.tell() + len(prefix.encode("utf-8"))
+            stream.write((journal_row + "\n").encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.report["updates"].append(stats)
+        self.report["selectedUpdate"] = selected_update
+        self.report["elapsedSeconds"] = elapsed
+        self.dirty = True
+        return row
+
+    def sync(self, before_write=None):
+        if self.disk_field_offset is None:
+            if before_write:
+                before_write()
+            json_atomic(self.path, self.report)
+        else:
+            resource_metrics = self.report["updates"][-1]["pipeline"]["resources"]
+            # Reserve a fixed-width number in the journal so a later snapshot
+            # can update its byte count without appending a duplicate record.
+            written = resource_metrics["diskWrittenKb"]
+            resource_metrics["diskWrittenKb"] = None
+            try:
+                encoded = json.dumps(self.report, allow_nan=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+            finally:
+                resource_metrics["diskWrittenKb"] = written
+            prefix, _, suffix = encoded.rpartition(b'"diskWrittenKb": null')
+            prefix += b'"diskWrittenKb": '
+            base = round(written * 1024) + self.disk_field_width + len(prefix) + len(suffix)
+            # A change in the value's decimal length can prevent an unpadded
+            # fixed point. JSON whitespace fills any extra bytes in that case.
+            candidates = ((str((base + width) / 1024).encode("ascii"), width)
+                          for width in range(1, self.disk_field_width + 1))
+            value, width = min(((value, width) for value, width in candidates if len(value) <= width),
+                               key=lambda candidate: candidate[1] - len(candidate[0]))
+            resource_metrics["diskWrittenKb"] = float(value)
+            if before_write:
+                try:
+                    before_write()
+                except BaseException:
+                    resource_metrics["diskWrittenKb"] = written
+                    raise
+            with self.journal.open("r+b") as stream:
+                stream.seek(self.disk_field_offset)
+                stream.write(value.ljust(self.disk_field_width))
+                stream.flush()
+                os.fsync(stream.fileno())
+            json_atomic(self.path, self.report, False, prefix + value.ljust(width) + suffix)
+        self.dirty = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.dirty:
+            self.sync()
 
 
 def export_policy(checkpoint, state, path):
@@ -494,18 +1069,110 @@ def recurrent_pass(critic, ref, obs, prev_done, critic_h, ref_h, chunk_len):
     return torch.cat(values), torch.cat(frozen_outputs), torch.stack(initial), critic_h, ref_h
 
 
+class RolloutSequences:
+    """Pack independent episode fragments into a single GRU call per model."""
+
+    def __init__(self, prev_done, last_done, device):
+        horizon, n = prev_done.shape
+        self.horizon = horizon
+        starts = np.vstack((np.ones(n, bool), prev_done[1:], last_done))
+        env, first = starts.T.nonzero()
+        stop = np.r_[np.where(env[1:] == env[:-1], first[1:], horizon + 1), horizon + 1]
+        lengths = stop - first
+        order = np.argsort(-lengths, kind="stable")
+        lengths, first, env = lengths[order], first[order], env[order]
+        step = np.arange(lengths[0])[:, None]
+        valid = step < lengths
+        indices = ((step + first) * n + env)[valid]
+        self.index = torch.from_numpy(indices).to(device)
+        self.inverse = torch.from_numpy(np.argsort(indices)).to(device)
+        self.sizes = torch.from_numpy(valid.sum(axis=1))
+        self.env = torch.from_numpy(env).to(device)
+        self.restart = torch.from_numpy((first != 0) | prev_done[0, env]).to(device)
+        self.last_done = torch.from_numpy(last_done).to(device)
+        self.n = n
+
+    def observations(self, obs, bootstrap):
+        obs = [torch.cat((frames, final.unsqueeze(0))) for frames, final in zip(obs, bootstrap)]
+        return tuple(frames.flatten(0, 1).index_select(0, self.index) for frames in obs)
+
+    def encode(self, model, inputs, hidden):
+        initial = hidden.index_select(1, self.env).masked_fill(self.restart.view(1, -1, 1), 0)
+        packed = nn.utils.rnn.PackedSequence(model.encode_inputs(*inputs), self.sizes)
+        output, _ = model.gru(packed, initial)
+        raw = output.data.index_select(0, self.inverse).reshape(self.horizon + 1, self.n, -1)
+        active = model.out_ln(raw)
+        carry = raw[-2:-1].masked_fill(self.last_done.view(1, -1, 1), 0)
+        return active, raw, carry
+
+
+@torch.inference_mode()
+def post_js_rollout(args, actor, critic, ref, obs, bootstrap, prev_done, last_done, actor_h,
+                    critic_h, ref_h, masks, delay_masks, actions, shifts, entropy=None):
+    sequences = RolloutSequences(prev_done, last_done, actor_h.device)
+    frames = sequences.observations(obs, bootstrap)
+    active, actor_raw, _ = sequences.encode(actor, frames, actor_h)
+    v, critic_raw, critic_carry = sequences.encode(critic, frames, critic_h)
+    frozen, _, ref_h = sequences.encode(ref, frames, ref_h)
+
+    def chunk_initial(raw, initial):
+        hidden = torch.cat((initial, raw[args.chunk_len - 1:-2:args.chunk_len]))
+        restart = torch.from_numpy(prev_done[::args.chunk_len]).to(initial.device)
+        return hidden.masked_fill(restart.unsqueeze(-1), 0)
+
+    macro, delay = actions.unbind(-1)
+    macro_log = masked_log_probs(actor.macro_head(active[:-1]), masks)
+    if entropy is not None:
+        entropy.copy_(masked_entropy_norm(macro_log, masks))
+    delay_log, multi = conditioned(actor, active[:-1], macro, delay_masks, shifts)
+    old_lp = gather(macro_log, macro) + multi * gather(delay_log, delay)
+    frozen = frozen[:-1]
+    ref_macro = masked_log_probs(ref.macro_head(frozen), masks)
+    ref_delay, _ = conditioned(ref, frozen, macro, delay_masks, shifts)
+    ref_all_delays = None
+    if args.bc_aux_coef:
+        time_id, env, macro_id = (delay_masks.bitwise_and(delay_masks - 1) != 0).nonzero(as_tuple=True)
+        legal = ((delay_masks[time_id, env, macro_id, None] >> shifts) & 1).bool()
+        ref_all_delays = frozen.new_zeros((*delay_masks.shape, len(shifts)))
+        ref_all_delays[time_id, env, macro_id] = masked_log_probs(
+            delay_logits(ref, frozen[time_id, env], macro_id), legal)
+    values = critic.value_head(v).squeeze(-1)
+    return (old_lp, values[:-1], values[-1], (ref_macro, ref_delay, ref_all_delays),
+            chunk_initial(actor_raw, actor_h), chunk_initial(critic_raw, critic_h),
+            critic_carry, ref_h)
+
+
+def explained_variance(returns, values):
+    # Population variances also handle a rollout with a single transition.
+    samples = torch.stack((returns.flatten(), (returns - values).flatten()))
+    return_var, residual_var = samples.var(dim=1, unbiased=False).tolist()
+    return None if return_var < 1e-12 else 1 - residual_var / return_var
+
+
+def approximate_kl(log_ratio):
+    return (log_ratio.expm1() - log_ratio).clamp_min(0).mean()
+
+
 def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, delay_masks, actions, old_lp,
-             advantage, target, prev_done, actor_initial, critic_initial, ref_output, shifts, kl_coef):
+             advantage, target, prev_done, actor_initial, critic_initial, ref_output, shifts, kl_coef,
+             ref_log_probs=None):
     def chunks(x):
         return as_chunks(x, args.chunk_len)
 
     obs = tuple(chunks(x) for x in obs)
-    macro_masks, delay_masks, actions, old_lp, advantage, target, prev_done, ref_output = map(
-        chunks, (macro_masks, delay_masks, actions, old_lp, advantage, target, prev_done, ref_output))
+    macro_masks, delay_masks, actions, old_lp, advantage, target, prev_done = map(
+        chunks, (macro_masks, delay_masks, actions, old_lp, advantage, target, prev_done))
+    if ref_log_probs is None:
+        ref_output = chunks(ref_output)
+    else:
+        cached_macro, cached_delay, cached_all = (chunks(x) if x is not None else None for x in ref_log_probs)
     actor_initial, critic_initial = actor_initial.flatten(0, 1), critic_initial.flatten(0, 1)
-    totals = advantage.new_zeros(6)
+    totals = advantage.new_zeros(7)
+    grad_total, grad_max = advantage.new_zeros(()), advantage.new_zeros(())
+    minibatches = 0
+    generator = training_rng(advantage.device)
     for _ in range(args.ppo_epochs):
-        for ids in torch.randperm(len(advantage), device=advantage.device).split(args.minibatch_chunks):
+        for ids in torch.randperm(len(advantage), device=advantage.device, generator=generator).split(args.minibatch_chunks):
             sequence = tuple(x[ids] for x in obs)
             resets = prev_done[ids]
             active, _ = actor.encode_observations(sequence, actor_initial[ids].unsqueeze(0), resets)
@@ -515,11 +1182,18 @@ def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, dela
             macro_log = masked_log_probs(actor.macro_head(active), masks)
             delay_log, multi = conditioned(actor, active, macro, durations, shifts)
             with torch.no_grad():
-                frozen = ref_output[ids]
-                ref_macro = masked_log_probs(ref.macro_head(frozen), masks)
-                ref_delay, _ = conditioned(ref, frozen, macro, durations, shifts)
+                frozen = ref_delays = None
+                if ref_log_probs is None:
+                    frozen = ref_output[ids]
+                    ref_macro = masked_log_probs(ref.macro_head(frozen), masks)
+                    ref_delay, _ = conditioned(ref, frozen, macro, durations, shifts)
+                else:
+                    ref_macro, ref_delay = cached_macro[ids], cached_delay[ids]
+                    if cached_all is not None:
+                        ref_delays = cached_all[ids]
             lp = gather(macro_log, macro) + multi * gather(delay_log, delay)
-            ratio = (lp - old_lp[ids]).exp()
+            log_ratio = lp - old_lp[ids]
+            ratio = log_ratio.exp()
             adv = advantage[ids]
             policy_loss = -torch.minimum(ratio * adv, ratio.clamp(1 - args.clip_eps, 1 + args.clip_eps) * adv).mean()
             value_loss = (v - target[ids]).square().mean()
@@ -529,16 +1203,21 @@ def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, dela
             loss = policy_loss + args.vf_coef * value_loss - args.ent_coef * entropy + kl_coef * kl
             aux = kl.new_zeros(())
             if args.bc_aux_coef:
-                aux = bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, shifts)
+                aux = bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, shifts, ref_delays)
                 loss = loss + args.bc_aux_coef * aux
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_(params, args.max_grad_norm, error_if_nonfinite=True)
+            grad_norm = nn.utils.clip_grad_norm_(params, args.max_grad_norm, error_if_nonfinite=True)
             optimizer.step()
             idle(getattr(args, "minibatch_sleep_ms", 0.) / 1000, advantage.device)
             clipped = ((ratio.detach() - 1).abs() > args.clip_eps).float().mean()
-            totals += torch.stack((policy_loss, value_loss, entropy, kl, clipped, aux)).detach() * len(ids)
-    return (totals / (len(advantage) * args.ppo_epochs)).tolist()
+            approx_kl = approximate_kl(log_ratio.detach())
+            totals += torch.stack((policy_loss, value_loss, entropy, kl, clipped, aux, approx_kl)).detach() * len(ids)
+            grad_total += grad_norm
+            grad_max = torch.maximum(grad_max, grad_norm)
+            minibatches += 1
+    means = totals / (len(advantage) * args.ppo_epochs)
+    return torch.cat((means, torch.stack((grad_total / minibatches, grad_max)))).tolist()
 
 
 def average(episodes, field):
@@ -599,12 +1278,14 @@ def collect_rollout(args, actor, workers, readers, staging, obs, masks, delay_ma
         if resetting:
             timings["resetWorker"] += future.result()
         else:
+            mark = time.perf_counter()
             episodes, js_ms = future.result()
             t, es = depth[w], slice(w * k, (w + 1) * k)
             rewards[t, es], dt[t, es], done[t, es] = workers.rewards[es], workers.dt[es], workers.dones[es]
             total_js += js_ms
             last_done[es] = done[t, es]
             depth[w] += 1
+            timings["scatter"] += time.perf_counter() - mark
             if episodes:
                 completed.extend((t, i, item) for i, item in episodes)
                 mark = time.perf_counter()
@@ -623,52 +1304,57 @@ def collect_rollout(args, actor, workers, readers, staging, obs, masks, delay_ma
             size = len(group) * k
             for i, w in enumerate(group):
                 es, packed = slice(w * k, (w + 1) * k), slice(i * k, (i + 1) * k)
-                staging.batch.load(workers.observations, es, packed)
+                staging.batch.load(workers.frame_observations, es, packed)
                 staging.macro_array[packed] = workers.observations[4][es]
                 staging.delay_array[packed] = workers.observations[5][es]
                 staging.index_array[packed, 0] = depth[w]
                 staging.index_array[packed, 1] = env_ids[w]
                 staging.terminal_array[packed] = last_done[es]
                 prev_done[depth[w], es] = last_done[es]
+                if workers.behavior:
+                    workers.rollout_opponents[depth[w], es] = workers.opponents[es]
             timings["pack"] += time.perf_counter() - mark
             mark = time.perf_counter()
-            *frames, macro_mask, delay_mask, indices, terminals = staging.to_device(size)
-            index = indices.unbind(dim=1)
-            gpu_env = index[1]
-            hidden = actor_h.index_select(1, gpu_env)
-            # Reset immediately before the next observation, including across updates.
-            hidden.masked_fill_(terminals.view(1, -1, 1), 0)
-            for i, w in enumerate(group):
-                t = depth[w]
-                if t % args.chunk_len == 0:
-                    initial[t // args.chunk_len, w * k:(w + 1) * k].copy_(hidden[0, i * k:(i + 1) * k])
-            sequence = tuple(x.unsqueeze(1) for x in frames)
-            z, h = actor.encode_observations(sequence, hidden)
-            actor_h.index_copy_(1, gpu_env, h)
-            z = z[:, 0]
-            macro_log = masked_log_probs(actor.macro_head(z), macro_mask)
-            macro = torch.multinomial(macro_log.exp(), 1).squeeze(-1)
-            delay_log, multi = conditioned(actor, z, macro, delay_mask, shifts)
-            delay = torch.multinomial(delay_log.exp(), 1).squeeze(-1)
-            selected = torch.stack((macro, delay), dim=-1)
-            for destination, source in zip(obs, frames):
-                destination[index] = source
-            masks[index] = macro_mask
-            delay_masks[index] = delay_mask
-            actions[index] = selected
-            old_lp[index] = gather(macro_log, macro) + multi * gather(delay_log, delay)
-            staging.commands[:size].copy_(selected.to(torch.uint8), non_blocking=staging.pinned)
-            if staging.pinned:
-                torch.cuda.current_stream(device).synchronize()
+            with training_guard() if device.type == "cuda" else nullcontext():
+                *frames, macro_mask, delay_mask, indices, terminals = staging.to_device(size)
+                index = indices.unbind(dim=1)
+                env_indices = index[1]
+                hidden = actor_h.index_select(1, env_indices)
+                # Reset immediately before the next observation, including across updates.
+                hidden.masked_fill_(terminals.view(1, -1, 1), 0)
+                for i, w in enumerate(group):
+                    t = depth[w]
+                    if t % args.chunk_len == 0:
+                        initial[t // args.chunk_len, w * k:(w + 1) * k].copy_(hidden[0, i * k:(i + 1) * k])
+                selected, log_prob, h = sample_rollout_actions(actor, frames, hidden, macro_mask, delay_mask, shifts)
+                actor_h.index_copy_(1, env_indices, h)
+                for destination, source in zip(obs, frames):
+                    destination[index] = source
+                masks[index] = macro_mask
+                delay_masks[index] = delay_mask
+                actions[index] = selected
+                old_lp[index] = log_prob
+                if workers.behavior:
+                    workers.rollout_entropy[index] = TRAINING_RUNTIME.get().entropy
+                staging.commands[:size].copy_(selected.to(torch.uint8), non_blocking=staging.pinned)
+                if staging.pinned:
+                    torch.cuda.current_stream(device).synchronize()
             infer_calls += 1
+            workers.batch_sizes.append(size)
             timings["inference"] += time.perf_counter() - mark
             if dispatch_sleep:
+                mark = time.perf_counter()
                 time.sleep(dispatch_sleep)
+                timings["throttle"] += time.perf_counter() - mark
             mark = time.perf_counter()
-            for i, w in enumerate(group):
-                ws = slice(w, w + 1)
-                workers.send_step(ws, staging.command_array[i * k:(i + 1) * k])
-                pending[readers.submit(workers.recv_step, ws)] = (w, False)
+            if workers.thread_pool:
+                futures = workers.thread_pool.send_steps(group, staging.command_array[:size], k, workers.receive_thread_step)
+                pending.update((future, (w, False)) for future, w in zip(futures, group))
+            else:
+                for i, w in enumerate(group):
+                    ws = slice(w, w + 1)
+                    workers.send_step(ws, staging.command_array[i * k:(i + 1) * k])
+                    pending[readers.submit(workers.recv_step, ws)] = (w, False)
             timings["send"] += time.perf_counter() - mark
 
         deadline = time.perf_counter() + coalesce if ready and coalesce else None
@@ -696,88 +1382,192 @@ def collect_rollout(args, actor, workers, readers, staging, obs, masks, delay_ma
     return [item for _, _, item in sorted(completed, key=lambda row: row[:2])], total_js, infer_calls
 
 
-def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop):
-    n, horizon, chunk = args.num_envs, args.rollout_steps, args.chunk_len
-    staging = RolloutStaging(meta, n, device)
-    batch = staging.batch
-    obs = tuple(torch.empty((horizon, *x.shape), dtype=x.dtype, device=device) for x in batch.tensors)
-    masks = torch.empty((horizon, n, MACROS), dtype=torch.bool, device=device)
-    delay_masks = torch.empty_like(masks, dtype=torch.uint8)
-    actions = torch.empty((horizon, n, 2), dtype=torch.long, device=device)
-    old_lp = torch.empty((horizon, n), device=device)
-    rewards = np.empty((horizon, n), np.float32)
-    dt = np.empty((horizon, n), np.uint16)
-    done = np.empty((horizon, n), bool)
-    prev_done = np.empty_like(done)
-    last_done = np.zeros(n, bool)
-    hidden_shape = (1, n, actor.gru.hidden_size)
-    actor_h, critic_h, ref_h = (torch.zeros(hidden_shape, device=device) for _ in range(3))
-    actor_initial = torch.empty((horizon // chunk, n, hidden_shape[-1]), device=device)
-    shifts = torch.arange(len(DELAYS), device=device)
-    params = list(actor.parameters()) + list(critic.parameters())
-    optimizer = torch.optim.Adam(params, lr=args.lr)
-    recent, lua, neural = (deque(maxlen=args.rolling_episodes) for _ in range(3))
-    combo = deque(maxlen=args.rolling_episodes)
-    per_difficulty = {name: deque(maxlen=args.rolling_episodes) for name, _ in args.lua_difficulties}
-    drill_opponents = ("defense-sparring", "always-tech", "tech_reactive", "iron_turtle", "remilia_22b")
-    record_counts = {name: 0 for name in (*per_difficulty, "neural", *drill_opponents)}
-    resets_by_env = np.zeros(n, np.int64)
-    selected_update, best_state, best_score = 0, None, (-1., -math.inf)
-    updates = []
-    start_update = 1
-    windows = {"recent": recent, "lua": lua, "neural": neural, "combo": combo, **per_difficulty}
-    elapsed_before = 0.
-    stem = args.model_stem
-    pool_dir = args.out_dir / f"{stem}_pool"
-    resume_output = args.out_dir / f"{stem}_resume.pt"
-    forked = args.resume_ckpt and resume_output.resolve() != args.resume_ckpt.resolve()
-    if args.resume_ckpt:
-        saved = vars(args).pop("resume_state")
-        if saved["meta"].keys() != meta.keys() or any(not np.array_equal(meta[k], saved["meta"][k]) for k in meta):
-            raise ValueError("Resume metadata differs from the BC checkpoint")
-        start_update = saved["update"] + 1
-        if start_update > args.total_updates:
-            raise ValueError("Set --updates above the last completed update")
-        actor.load_state_dict(saved["actor"])
-        critic.load_state_dict(saved["critic"])
-        optimizer.load_state_dict(saved["optimizer"])
-        selected_update, best_score = saved["selected_update"], saved["best_score"]
-        # Until a Lua evaluation qualifies, the selected export follows the latest actor.
-        best_state = saved["best_state"] if best_score[0] >= 0 else None
-        updates = saved["updates"]
-        record_counts.update(saved["record_counts"])
-        saved_resets = np.asarray(saved["resets_by_env"], dtype=np.int64)
-        shared = min(n, len(saved_resets))
-        resets_by_env[:shared] = saved_resets[:shared]
-        if shared < n and len(saved_resets):
-            resets_by_env[shared:] = int(saved_resets.max()) + 1
-        for key, window in windows.items():
-            window.extend(saved["windows"].get(key, []))
-        original_stem = saved["args"].get("model_stem", args.resume_ckpt.stem.removesuffix("_resume"))
-        original_dir = Path(saved["args"].get("out_dir", args.resume_ckpt.parent)) / f"{original_stem}_pool"
-        for name in saved.get("pool_snapshots", [])[-args.max_snapshots:]:
-            path = original_dir / name
-            if not path.is_file() and not Path(name).is_absolute():
-                path = args.resume_ckpt.parent / f"{original_stem}_pool" / name
-            if path.is_file():
-                pool.snapshots.append(path)
-        torch.set_rng_state(saved["torch_rng"])
-        if device.type == "cuda" and saved["cuda_rng"] is not None:
-            torch.cuda.set_rng_state(saved["cuda_rng"], device)
-        elapsed_before = saved["elapsed_seconds"]
-        del saved
+def collect_js_rollout(args, workers, readers, queues, records, hidden, timings):
+    k, horizon = args.envs_per_worker, args.rollout_steps
+    depths = np.zeros((len(workers.workers), k), dtype=np.intp)
+    pending, completed = {}, []
+    total = 0.
+    refills = 0
 
-    def config(index):
-        seed = int(args.seed + index + resets_by_env[index] * n)
-        resets_by_env[index] += 1
-        return episode_config(args, pool, seed, meta["env_dim"])
+    def dispatch(worker, first):
+        mark = time.perf_counter()
+        configs = queues.pending(worker)
+        timings["reset"] += time.perf_counter() - mark
+        mark = time.perf_counter()
+        workers.request_rollout(worker, (horizon - depths[worker]).tolist(), configs)
+        future = readers.submit(workers.receive_rollout, worker, hidden.shape[1])
+        pending[future] = (worker, configs, first)
+        timings["send"] += time.perf_counter() - mark
 
-    initial_configs = iter(config(i) for i in range(n))
-    workers.reset(range(n), lambda: next(initial_configs))
+    if args.rollout_sleep_ms:
+        mark = time.perf_counter()
+        time.sleep(args.rollout_sleep_ms / 1000)
+        timings["throttle"] += time.perf_counter() - mark
+    for worker in range(len(workers.workers)):
+        dispatch(worker, True)
+
+    while pending:
+        mark = time.perf_counter()
+        finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+        timings["receive"] += time.perf_counter() - mark
+        for future in sorted(finished, key=lambda f: pending[f][0]):
+            mark = time.perf_counter()
+            w, configs, first = pending.pop(future)
+            meta, start, data, elapsed = future.result()
+            total += elapsed
+            timings["resetWorker"] += meta["resetMs"] / 1000
+            if first:
+                hidden[w * k:(w + 1) * k] = start
+            queues.consume(w, configs, meta["resetEnvs"])
+            for item in meta["episodes"]:
+                local = item.pop("envIndex")
+                completed.append((depths[w, local] + item.pop("step"), w * k + local, item))
+            offset = 0
+            for local, count in enumerate(meta["counts"]):
+                depth = depths[w, local]
+                records[w * k + local, depth:depth + count] = data[offset:offset + count]
+                offset += count
+                depths[w, local] += count
+            timings["scatter"] += time.perf_counter() - mark
+            if meta["exhausted"]:
+                if len(meta["resetEnvs"]) != len(configs):
+                    raise RuntimeError("Local rollout reported exhaustion before consuming its queue")
+                refills += 1
+                dispatch(w, False)
+            elif not np.all(depths[w] == horizon):
+                raise RuntimeError("Incomplete local rollout without reset-queue exhaustion")
+    return [item for _, _, item in sorted(completed, key=lambda row: row[:2])], total, refills
+
+
+def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, metrics,
+          end_update=None, force_resume=False, continuing=False):
+    with training_guard():
+        n, horizon, chunk = args.num_envs, args.rollout_steps, args.chunk_len
+        js_rollout = args.rollout_infer_device == "js"
+        rollout_device = torch.device("cpu") if args.rollout_infer_device == "cpu" else device
+        cpu_offload = rollout_device != device
+        staging = RolloutStaging(meta, n, rollout_device)
+        batch = staging.batch
+        rollout_obs = tuple(torch.empty((horizon, *x.shape), dtype=x.dtype, device=rollout_device) for x in batch.tensors)
+        rollout_masks = torch.empty((horizon, n, MACROS), dtype=torch.bool, device=rollout_device)
+        rollout_buffers = (rollout_masks, torch.empty_like(rollout_masks, dtype=torch.uint8),
+                           torch.empty((horizon, n, 2), dtype=torch.long, device=rollout_device),
+                           torch.empty((horizon, n), device=rollout_device),
+                           torch.empty((horizon // chunk, n, actor.gru.hidden_size), device=rollout_device))
+        rollout_masks, rollout_delays, rollout_actions, rollout_lp, rollout_initial = rollout_buffers
+        if js_rollout:
+            records = np.empty((n, horizon), dtype=workers.transition_dtype)
+            initial_hidden = np.empty((n, actor.gru.hidden_size), np.float32)
+            record_batch = MacroFrameBatch(meta, n * horizon, pin_memory=device.type == "cuda")
+        obs = tuple(torch.empty_like(x, device=device) for x in rollout_obs) if cpu_offload else rollout_obs
+        training_buffers = tuple(torch.empty_like(x, device=device) for x in rollout_buffers) if cpu_offload else rollout_buffers
+        masks, delay_masks, actions, old_lp, actor_initial = training_buffers
+        rewards = np.empty((horizon, n), np.float32)
+        dt = np.empty((horizon, n), np.uint16)
+        done = np.empty((horizon, n), bool)
+        if workers.behavior:
+            workers.rollout_entropy = torch.empty((horizon, n), device=rollout_device)
+            workers.rollout_opponents = np.empty((horizon, n), np.uint16) if not js_rollout else None
+        runtime = TRAINING_RUNTIME.get()
+        runtime.capture_entropy = workers.behavior and not js_rollout
+        prev_done = np.empty_like(done)
+        last_done = np.zeros(n, bool)
+        hidden_shape = (1, n, actor.gru.hidden_size)
+        actor_h = torch.zeros(hidden_shape, device=rollout_device)
+        critic_h, ref_h = (torch.zeros(hidden_shape, device=device) for _ in range(2))
+        shifts = torch.arange(len(DELAYS), device=device)
+        rollout_shifts = shifts.to(rollout_device)
+        params = list(actor.parameters()) + list(critic.parameters())
+        optimizer = torch.optim.Adam(params, lr=args.lr)
+        recent, lua, neural = (deque(maxlen=args.rolling_episodes) for _ in range(3))
+        combo = deque(maxlen=args.rolling_episodes)
+        per_difficulty = {name: deque(maxlen=args.rolling_episodes) for name, _ in args.lua_difficulties}
+        drill_opponents = ("defense-sparring", "always-tech", "tech_reactive", "iron_turtle", "remilia_22b")
+        record_counts = {name: 0 for name in (*per_difficulty, "neural", *drill_opponents)}
+        resets_by_env = np.zeros(n, np.int64)
+        selected_update, best_state, best_score = 0, None, (-1., -math.inf)
+        updates = []
+        start_update = 1
+        windows = {"recent": recent, "lua": lua, "neural": neural, "combo": combo, **per_difficulty}
+        elapsed_before = 0.
+        next_episode_seed = args.seed
+        initial_seeds = None
+        stem = args.model_stem
+        pool_dir = args.out_dir / f"{stem}_pool"
+        resume_output = args.out_dir / f"{stem}_resume.pt"
+        forked = args.resume_ckpt and resume_output.resolve() != args.resume_ckpt.resolve()
+        if args.resume_ckpt:
+            saved = vars(args).pop("resume_state")
+            if saved["meta"].keys() != meta.keys() or any(not np.array_equal(meta[k], saved["meta"][k]) for k in meta):
+                raise ValueError("Resume metadata differs from the BC checkpoint")
+            start_update = saved["update"] + 1
+            if start_update > args.total_updates:
+                raise ValueError("Set --updates above the last completed update")
+            actor.load_state_dict(saved["actor"])
+            critic.load_state_dict(saved["critic"])
+            optimizer.load_state_dict(saved["optimizer"])
+            if not args.reset_best_on_resume:
+                selected_update, best_score = saved["selected_update"], saved["best_score"]
+                # Until a Lua evaluation qualifies, the selected export follows the latest actor.
+                best_state = saved["best_state"] if best_score[0] >= 0 else None
+            updates = saved["updates"]
+            record_counts.update(saved["record_counts"])
+            saved_resets = np.asarray(saved["resets_by_env"], dtype=np.int64)
+            shared = min(n, len(saved_resets))
+            resets_by_env[:shared] = saved_resets[:shared]
+            if shared < n and len(saved_resets):
+                resets_by_env[shared:] = int(saved_resets.max()) + 1
+            if "next_episode_seed" in saved:
+                next_episode_seed = saved["next_episode_seed"]
+            else:
+                initial_seeds = [int(args.seed + i + resets_by_env[i] * n) for i in range(n)]
+                next_episode_seed = max(initial_seeds) + 1
+            if not args.reset_best_on_resume:
+                for key, window in windows.items():
+                    window.extend(saved["windows"].get(key, []))
+            if not runtime.rng:
+                torch.set_rng_state(saved["torch_rng"])
+                if device.type == "cuda" and saved["cuda_rng"] is not None:
+                    torch.cuda.set_rng_state(saved["cuda_rng"], device)
+            elapsed_before = saved["elapsed_seconds"]
+            del saved
+
+        rollout_actor = deepcopy(actor).cpu().eval().requires_grad_(False) if cpu_offload else actor
+
     worker_count = len(workers.workers)
+    queues = EpisodeQueues(lambda seed: episode_config(args, pool, seed, meta["env_dim"]),
+                           worker_count, args.envs_per_worker, resets_by_env, next_episode_seed)
+    initial_sync = 0.
+    if js_rollout:
+        mark = time.perf_counter()
+        initial_copy = workers.sync_actor(actor, readers, meta)
+        initial_sync = time.perf_counter() - mark
+    initial_configs = iter(queues.initial(initial_seeds))
+    workers.reset(range(n), lambda: next(initial_configs))
     timed_waits = args.rollout_sleep_ms > 0 or (
         args.pipeline and args.infer_coalesce_ms > 0 and rollout_inference_target(args, worker_count) > 1)
     run_start = time.perf_counter()
+    report = {"arch": "gru_macro", "tag": args.out_tag, "pipeline": args.pipeline, "gamma": args.gamma,
+              "workerMode": args.worker_mode, "rolloutInferDevice": "js" if js_rollout else rollout_device.type,
+              "gaeLambda": args.gae_lambda, "numEnvs": n, "rolloutSteps": horizon, "luaProb": args.lua_prob,
+              "envDim": meta["env_dim"], "anchorModels": [str(path) for path in args.anchor_models],
+              "p1Deck": args.p1_deck,
+              "humanOppProb": args.human_opp_prob, "humanOppModels": [str(p) for p in args.human_opp_models],
+              "selfCrushPenalty": args.self_crush_penalty, "lowSpiritFlightPenalty": args.low_spirit_flight_penalty,
+              "oppChars": pool.allowed, "bcAuxCoef": args.bc_aux_coef, "pressureReward": args.pressure_reward,
+              "sparringRatio": args.sparring_ratio, "snapshotRatio": args.snapshot_ratio,
+              "snapshotPool": str(args.snapshot_pool) if args.snapshot_pool else None, "snapshotHorizon": args.snapshot_horizon,
+              "comboRatio": args.combo_ratio, "comboPool": str(args.combo_pool) if args.combo_pool else None,
+              "specialistRatio": args.specialist_ratio, "specialistPool": str(args.specialist_pool) if args.specialist_pool else None,
+              "specialistHorizon": args.specialist_horizon, "techCatchBonus": args.tech_catch_bonus, "punishBonus": args.punish_bonus,
+              "comboHorizon": args.combo_horizon, "limit100Bonus": args.limit100_bonus, "comboDropPenalty": args.combo_drop_penalty,
+              "luaDifficulties": dict(args.lua_difficulties), "selectedUpdate": selected_update if best_state else start_update - 1,
+              "elapsedSeconds": elapsed_before, "updates": updates}
+    if js_rollout:
+        report["initialWeightSyncMs"] = initial_sync * 1000
+        report["initialWeightCopyMs"] = initial_copy
+    metrics.initialize(report, resuming=args.resume_ckpt is not None, continuing=continuing)
+
     def save_resume():
         partial = resume_output.with_suffix(".pt.partial")
         snapshots = [p.name if p.parent.resolve() == pool_dir.resolve() else str(p.resolve())
@@ -786,87 +1576,158 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop):
                         update=update, selected_update=report["selectedUpdate"], best_score=best_score,
                         best_state=best_state or (actor.state_dict(), critic.state_dict()),
                         updates=updates, resets_by_env=resets_by_env.tolist(), record_counts=record_counts,
+                        next_episode_seed=queues.next_seed,
                         windows={k: list(v) for k, v in windows.items()}, elapsed_seconds=report["elapsedSeconds"],
-                        pool_snapshots=snapshots, torch_rng=torch.get_rng_state(),
-                        cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                        pool_snapshots=snapshots, torch_rng=(runtime.rng["cpu"].get_state() if runtime.rng else torch.get_rng_state()),
+                        cuda_rng=(runtime.rng["cuda"].get_state() if runtime.rng else torch.cuda.get_rng_state(device))
+                        if device.type == "cuda" else None,
                         meta=meta, args=json.loads(json.dumps(vars(args), default=lambda path: str(path.resolve())))), partial)
         partial.replace(resume_output)
 
-    for update in range(start_update, args.total_updates + 1):
+    save_final_resume = False
+    end_update = min(end_update, args.total_updates) if end_update is not None else args.total_updates
+    if end_update < start_update:
+        raise ValueError("A training turn must include at least one new update")
+    for update in range(start_update, end_update + 1):
         start = time.perf_counter()
-        timings = dict.fromkeys(("pack", "inference", "send", "receive", "reset", "ppo", "other", "resetWorker"), 0.)
+        timings = dict.fromkeys(("pack", "inference", "send", "receive", "reset", "ppo", "other", "resetWorker",
+                                 "weightSync", "throttle"), 0.)
+        timings["scatter"] = 0.
+        workers.start_update()
         fraction = (update - 1) / max(1, args.total_updates - 1)
         lr = args.lr + (args.lr_end - args.lr) * fraction
         kl_coef = args.kl_coef + (args.kl_coef_end - args.kl_coef) * fraction
         for group in optimizer.param_groups:
             group["lr"] = lr
 
-        with torch.no_grad():
-            with rollout_timer(timed_waits):
-                completed, total_js_ms, infer_calls = collect_rollout(
-                    args, actor, workers, readers, staging, obs, masks, delay_masks,
-                    actions, old_lp, actor_h, actor_initial, rewards, dt, done, prev_done, last_done, shifts, config, timings)
-            mark = time.perf_counter()
-            resets = torch.from_numpy(prev_done).to(device)
-            values, reference, critic_initial, critic_h, ref_h = recurrent_pass(
-                critic, ref, obs, resets, critic_h, ref_h, chunk)
-            if update == 1 and not args.resume_ckpt:
-                chosen_macro, chosen_delay = actions.unbind(-1)
-                ref_logits = masked_log_probs(ref.macro_head(reference), masks)
-                ref_delay_logits, multiple = conditioned(ref, reference, chosen_macro, delay_masks, shifts)
-                reference_lp = gather(ref_logits, chosen_macro) + multiple * gather(ref_delay_logits, chosen_delay)
-                error = (reference_lp - old_lp).abs().max().item()
-                if not np.isfinite(error) or error > 1e-4:
-                    raise RuntimeError(f"Initial online vs recurrent log-probability mismatch: {error}")
-                print(f"Initial masked joint log-probability parity: {error:.3g}", flush=True)
-            terminal = torch.from_numpy(last_done).to(device).view(1, -1, 1)
-            critic_h.masked_fill_(terminal, 0)
-            ref_h.masked_fill_(terminal, 0)
-            batch.load(workers.observations)
-            bootstrap, _ = critic(tuple(x.to(device).unsqueeze(1) for x in batch.tensors), critic_h)
-            raw_adv = semi_mdp_gae(rewards, dt, done, values.cpu().numpy(), bootstrap[:, 0].cpu().numpy(),
-                                   args.gamma, args.gae_lambda)
-            if not np.isfinite(raw_adv).all() or not np.isfinite(rewards).all() or not np.all(dt):
-                raise RuntimeError("Nonfinite Semi-MDP rollout or zero duration")
-            advantage = torch.from_numpy(raw_adv).to(device)
-            target = advantage + values
-            advantage = (advantage - advantage.mean()) / advantage.std(unbiased=False).clamp_min(1e-8)
-            timings["inference"] += time.perf_counter() - mark
-
-        for item in completed:
-            recent.append(item)
-            if item["opponentType"] == "lua":
-                if not item.get("snapshot"):
-                    lua.append(item)
-                if item.get("difficulty") in per_difficulty:
-                    per_difficulty[item["difficulty"]].append(item)
-                    record_counts[item["difficulty"]] += 1
-            elif item["opponentType"] == "neural":
-                neural.append(item)
-                record_counts["neural"] += 1
-            elif item.get("comboEpisode"):
-                combo.append(item)
-                record_counts["always-tech"] += 1
-            else:
-                record_counts[item["opponentType"]] += 1
-        lua_win = win_rate(lua)
-        if len(lua) >= min(20, args.rolling_episodes):
-            score = lua_win, average(lua, "dmgDealt") - average(lua, "dmgTaken")
-            if score > best_score:
-                best_score, selected_update = score, update - 1
-                best_state = snapshot(actor), snapshot(critic)
-
         mark = time.perf_counter()
-        policy_loss, value_loss, entropy, kl, clip, aux = optimize(
-            args, actor, critic, ref, optimizer, params, obs, masks, delay_masks, actions, old_lp,
-            advantage, target, resets, actor_initial, critic_initial, reference, shifts, kl_coef)
-        timings["ppo"] = time.perf_counter() - mark
+        queues.start_update()
+        timings["reset"] += time.perf_counter() - mark
+        reference = ref_log_probs = None
+        refills = 0
+        with torch.inference_mode():
+            if js_rollout:
+                completed, total_js_ms, refills = collect_js_rollout(
+                    args, workers, readers, queues, records, initial_hidden, timings)
+            else:
+                with rollout_timer(timed_waits):
+                    completed, total_js_ms, infer_calls = collect_rollout(
+                        args, rollout_actor, workers, readers, staging, rollout_obs, rollout_masks, rollout_delays,
+                        rollout_actions, rollout_lp, actor_h, rollout_initial, rewards, dt, done, prev_done,
+                        last_done, rollout_shifts, queues.restart, timings)
+        with training_guard():
+            with torch.inference_mode():
+                if js_rollout:
+                    infer_calls = 0
+                    mark = time.perf_counter()
+                    record_batch.load_rollout(records)
+                    for dest, source in zip(obs, record_batch.tensors):
+                        dest.copy_(source.reshape(n, horizon, *source.shape[1:]).transpose(0, 1),
+                                   non_blocking=source.is_pinned())
+                    for dest, key in ((masks, "macroMask"), (delay_masks, "delayMask"), (actions, "action")):
+                        dest.copy_(torch.from_numpy(np.ascontiguousarray(records[key].swapaxes(0, 1))))
+                    rewards[:], dt[:], done[:] = (records[key].T for key in ("reward", "dt", "done"))
+                    prev_done[0], prev_done[1:] = last_done, done[:-1]
+                    last_done[:] = done[-1]
+                    timings["pack"] += time.perf_counter() - mark
+                mark = time.perf_counter()
+                online = timings["inference"]
+                if cpu_offload:
+                    for target_buffer, rollout_buffer in zip((*obs, *training_buffers), (*rollout_obs, *rollout_buffers)):
+                        target_buffer.copy_(rollout_buffer)
+                resets = torch.from_numpy(prev_done).to(device)
+                batch.load(workers.frame_observations)
+                final_obs = tuple(x.to(device) for x in batch.tensors)
+                if js_rollout:
+                    lp, values, bootstrap, ref_log_probs, initial, critic_initial, critic_h, ref_h = post_js_rollout(
+                        args, actor, critic, ref, obs, final_obs, prev_done, last_done,
+                        torch.from_numpy(initial_hidden).to(device).unsqueeze(0), critic_h, ref_h,
+                        masks, delay_masks, actions, shifts, workers.rollout_entropy if workers.behavior else None)
+                    old_lp.copy_(lp)
+                    actor_initial.copy_(initial)
+                else:
+                    values, reference, critic_initial, critic_h, ref_h = recurrent_pass(
+                        critic, ref, obs, resets, critic_h, ref_h, chunk)
+                    terminal = torch.from_numpy(last_done).to(device).view(1, -1, 1)
+                    critic_h.masked_fill_(terminal, 0)
+                    ref_h.masked_fill_(terminal, 0)
+                    bootstrap, _ = critic(tuple(x.unsqueeze(1) for x in final_obs), critic_h)
+                    bootstrap = bootstrap[:, 0]
+                if update == 1 and not args.resume_ckpt:
+                    chosen_macro, chosen_delay = actions.unbind(-1)
+                    if ref_log_probs is None:
+                        ref_logits = masked_log_probs(ref.macro_head(reference), masks)
+                        ref_delay_logits, _ = conditioned(ref, reference, chosen_macro, delay_masks, shifts)
+                    else:
+                        ref_logits, ref_delay_logits, _ = ref_log_probs
+                    reference_lp = gather(ref_logits, chosen_macro) + gather(ref_delay_logits, chosen_delay)
+                    error = (reference_lp - old_lp).abs().max().item()
+                    if not np.isfinite(error) or error > 1e-4:
+                        raise RuntimeError(f"Initial online vs recurrent log-probability mismatch: {error}")
+                    print(f"Initial masked joint log-probability parity: {error:.3g}", flush=True)
+                values_np = values.cpu().numpy()
+                raw_adv = semi_mdp_gae(rewards, dt, done, values_np, bootstrap.cpu().numpy(),
+                                       args.gamma, args.gae_lambda)
+                if not np.isfinite(raw_adv).all() or not np.isfinite(rewards).all() or not np.all(dt):
+                    raise RuntimeError("Nonfinite Semi-MDP rollout or zero duration")
+                advantage = torch.from_numpy(raw_adv).to(device)
+                target = advantage + values
+                value_explained_variance = explained_variance(target, values)
+                advantage = (advantage - advantage.mean()) / advantage.std(unbiased=False).clamp_min(1e-8)
+                timings["inference"] += time.perf_counter() - mark
+
+            for item in completed:
+                recent.append(item)
+                if item["opponentType"] == "lua":
+                    if not item.get("snapshot"):
+                        lua.append(item)
+                    if item.get("difficulty") in per_difficulty:
+                        per_difficulty[item["difficulty"]].append(item)
+                        record_counts[item["difficulty"]] += 1
+                elif item["opponentType"] == "neural":
+                    neural.append(item)
+                    record_counts["neural"] += 1
+                elif item.get("comboEpisode"):
+                    combo.append(item)
+                    record_counts["always-tech"] += 1
+                else:
+                    record_counts[item["opponentType"]] += 1
+            lua_win = win_rate(lua)
+            new_best = False
+            if len(lua) >= min(20, args.rolling_episodes) and (not args.reset_best_on_resume or update > start_update):
+                score = lua_win, average(lua, "dmgDealt") - average(lua, "dmgTaken")
+                if score > best_score:
+                    best_score, selected_update = score, update - 1
+                    best_state = snapshot(actor), snapshot(critic)
+                    new_best = True
+
+            mark = time.perf_counter()
+            ref_args = {"ref_log_probs": ref_log_probs} if js_rollout else {}
+            policy_loss, value_loss, entropy, kl, clip, aux, approx_kl, grad_norm, max_grad_norm = optimize(
+                args, actor, critic, ref, optimizer, params, obs, masks, delay_masks, actions, old_lp,
+                advantage, target, resets, actor_initial, critic_initial, reference, shifts, kl_coef, **ref_args)
+            if cpu_offload:
+                rollout_actor.load_state_dict(actor.state_dict())
+            timings["ppo"] = time.perf_counter() - mark
+        if js_rollout:
+            mark = time.perf_counter()
+            weight_copy = workers.sync_actor(actor, readers)
+            timings["weightSync"] = time.perf_counter() - mark
         if args.snapshot_interval and update % args.snapshot_interval == 0:
             path = pool_dir / f"snap_u{update:04d}.json"
             path.parent.mkdir(exist_ok=True)
             export_policy(meta, snapshot(actor), path)
             pool.add(path)
+        gc_tail = workers.drain_gc()
+        behavior_stats = None
+        if workers.behavior:
+            opponents = records["opponent"].T if js_rollout else workers.rollout_opponents
+            chosen_macros = records["action"][..., 0].T if js_rollout else rollout_actions[..., 0].cpu().numpy()
+            behavior_stats = summarize_behavior(
+                opponents, chosen_macros, workers.rollout_entropy.cpu().numpy(), values_np + raw_adv, raw_adv,
+                completed, workers.behavior_totals, {"approxKl": approx_kl, "kl": kl, "bcForwardKl": aux})
         elapsed = time.perf_counter() - start
+        scatter = timings.pop("scatter")
         mean_reset_worker = timings.pop("resetWorker") / worker_count
         timings["other"] = max(0, elapsed - sum(timings.values()))
         frames = int(dt.sum())
@@ -881,6 +1742,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop):
                  "rollingLuaDifficultyEpisodes": {d: len(window) for d, window in per_difficulty.items()},
                  "totalOpponentEpisodes": record_counts.copy(), "poolSize": len(pool.snapshots),
                  "policyLoss": policy_loss, "valueLoss": value_loss, "clipFrac": clip, "kl": kl, "entropy": entropy,
+                 "approxKl": approx_kl, "explainedVariance": value_explained_variance,
+                 "gradNorm": grad_norm, "maxGradNorm": max_grad_norm,
                  "bcForwardKl": aux, "snapshotEpisodes": sum(bool(i.get("snapshot")) and not (i.get("comboEpisode") or i.get("specialistEpisode")) for i in completed),
                  "specialistEpisodes": sum(bool(i.get("specialistEpisode")) for i in completed),
                  "techCatches": sum(i.get("techCatches", 0) for i in completed),
@@ -894,7 +1757,7 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop):
                  "macroSteps": horizon * n, "gameFrames": frames, "gameFps": frames / elapsed, "meanDt": frames / (horizon * n),
                  "rolloutMeanStepReward": float(rewards.mean()), "updateSec": elapsed,
                  "rolloutInferSec": timings["inference"] + timings["pack"],
-                 "rolloutInferCalls": infer_calls, "rolloutInferMeanBatch": horizon * n / infer_calls,
+                 "rolloutInferCalls": infer_calls, "rolloutInferMeanBatch": horizon * n / infer_calls if infer_calls else 0.,
                  "rolloutEnvSec": timings["send"] + timings["receive"],
                  "rolloutJsSimSec": total_js_ms / (1000 * worker_count),
                  "resetWorkerMeanSec": mean_reset_worker,
@@ -909,40 +1772,44 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop):
                 breakdown[key] = {"episodes": len(matches), "winRate": win_rate(matches),
                                   "distinctMacros": len({m for item in matches for m in item["actions"]})}
             stats[field] = breakdown
-        updates.append(stats)
-        report = {"arch": "gru_macro", "tag": args.out_tag, "pipeline": args.pipeline, "gamma": args.gamma,
-                  "gaeLambda": args.gae_lambda, "numEnvs": n, "rolloutSteps": horizon, "luaProb": args.lua_prob,
-                  "envDim": meta["env_dim"], "anchorModels": [str(path) for path in args.anchor_models],
-                  "p1Deck": args.p1_deck,
-                  "humanOppProb": args.human_opp_prob, "humanOppModels": [str(p) for p in args.human_opp_models],
-                  "selfCrushPenalty": args.self_crush_penalty, "lowSpiritFlightPenalty": args.low_spirit_flight_penalty,
-                  "oppChars": pool.allowed, "bcAuxCoef": args.bc_aux_coef, "pressureReward": args.pressure_reward,
-                  "sparringRatio": args.sparring_ratio, "snapshotRatio": args.snapshot_ratio,
-                  "snapshotPool": str(args.snapshot_pool) if args.snapshot_pool else None, "snapshotHorizon": args.snapshot_horizon,
-                  "comboRatio": args.combo_ratio, "comboPool": str(args.combo_pool) if args.combo_pool else None,
-                  "specialistRatio": args.specialist_ratio, "specialistPool": str(args.specialist_pool) if args.specialist_pool else None,
-                  "specialistHorizon": args.specialist_horizon, "techCatchBonus": args.tech_catch_bonus, "punishBonus": args.punish_bonus,
-                  "comboHorizon": args.combo_horizon, "limit100Bonus": args.limit100_bonus, "comboDropPenalty": args.combo_drop_penalty,
-                  "luaDifficulties": dict(args.lua_difficulties), "selectedUpdate": selected_update if best_state else update,
-                  "elapsedSeconds": elapsed_before + time.perf_counter() - run_start, "updates": updates}
-        json_atomic(args.out_dir / f"{stem}_metrics.json", report)
-        print(json.dumps(stats, allow_nan=False), flush=True)
-        periodic = args.checkpoint_interval and update % args.checkpoint_interval == 0
-        save_now = periodic or (forked and update == args.total_updates)
-        if save_now:
-            save_resume()
+        stats["pipeline"] = summarize(elapsed * 1000, {
+            **timings, "ipc": timings["send"] + scatter, "online": online, "post": timings["inference"] - online,
+        }, workers.batch_sizes, workers.rollout_samples if js_rollout else workers.step_samples,
+            stats["rolloutJsSimSec"] * 1000, resources(workers.workers, device), gc_tail,
+            step_times=workers.rollout_step_times if js_rollout else None)
+        if js_rollout:
+            stats["pipeline"]["resetQueueRefills"] = refills
+            stats["pipeline"]["weightCopyMs"] = weight_copy
+        if behavior_stats is not None:
+            stats["behavior"] = behavior_stats
+        row = metrics.append(stats, selected_update if best_state else update,
+                             elapsed_before + time.perf_counter() - run_start)
+        print(row, flush=True)
+        periodic = args.checkpoint_interval > 0 and update % args.checkpoint_interval == 0
+        finishing = update == end_update or stop.is_set()
+
+        def publish_checkpoints():
+            if periodic and not finishing:
+                save_resume()
+            if new_best:
+                write_checkpoint(args.out_dir, stem, meta, *best_state)
+
+        if finishing:
+            save_final_resume = force_resume or periodic or bool(forked)
+            publish_checkpoints()
+        elif periodic or new_best:
+            metrics.sync(publish_checkpoints)
         if update < args.total_updates and args.update_sleep:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             stop.wait(args.update_sleep)
         if stop.is_set():
-            if not save_now:
-                save_resume()
+            save_final_resume = True
             break
         if update == 3:
             eta = sum(row["updateSec"] for row in updates) / 3 * args.total_updates / 60
             print(f"Projected full run from updates 1–3: {eta:.1f} min", flush=True)
-    return best_state, report
+    return best_state, save_resume if save_final_resume else None
 
 
 def parity_sample(meta, folder=None):
@@ -963,13 +1830,7 @@ def parity_sample(meta, folder=None):
     return SimpleNamespace(metadata=meta, parity_sample=(own, env, acts, macro, *cards))
 
 
-def main():
-    args = args_for_run()
-    check_gae()
-    torch.manual_seed(args.seed)
-    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    configure_gru_precision(device)
-    apply_limits(args, device)
+def prepare_training(args, device):
     ckpt = torch.load(args.bc_ckpt, map_location="cpu", weights_only=False)
     if ckpt.get("macro_mode") == "generic":
         char = ckpt.get("char_id")
@@ -1015,46 +1876,129 @@ def main():
     args.out_tag = args.out_tag or default_tags.get(meta["env_dim"], "ppo_macro_v1")
     args.model_stem = args.out_tag if args.p1_char is not None or args.out_tag.startswith("youmu_") else f"youmu_{args.out_tag}"
     pool = Opponents(args, bc_json)
+    return meta, actor, critic, ref, pool
+
+
+def run_training(args, device, stop, *, compute_lock=None, end_update=None,
+                 force_resume=False, continuing=False, behavior=True):
+    runtime = TrainingRuntime(compute_lock)
+    token = TRAINING_RUNTIME.set(runtime)
+    try:
+        with training_guard():
+            torch.manual_seed(args.seed)
+            prepared = prepare_training(args, device)
+            runtime.initialize_rng(args, device)
+        return run_workers(args, device, stop, *prepared, end_update, force_resume, continuing, behavior)
+    finally:
+        TRAINING_RUNTIME.reset(token)
+
+
+def run_workers(args, device, stop, meta, actor, critic, ref, pool, end_update, force_resume, continuing, behavior):
+    worker_chars = ",".join(map(str, pool.worker_chars()))
     worker_count = args.num_envs // args.envs_per_worker
+    threaded = args.worker_mode == "threads"
     processes = []
-    stop = Event()
-    handlers = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+    thread_pool = None
     print(f"Macro PPO on {device} with {worker_count} workers × {args.envs_per_worker}", flush=True)
     creationflags = subprocess_priority_flags(args)
     if os.name == "nt":
         creationflags |= subprocess.CREATE_NEW_PROCESS_GROUP
+    stem = args.model_stem
+    with TrainingMetrics(args.out_dir / f"{stem}_metrics.json") as metrics:
+        try:
+            worker_args = [str(args.envs_per_worker), str(meta["env_dim"]),
+                           str(meta.get("myon_delivery_gate", meta["env_dim"] in (102, MACRO_V4_ENV_DIM))).lower(),
+                           "--chars", worker_chars, "--pipeline-telemetry",
+                           *(["--behavior-telemetry"] if behavior else []),
+                           *(["--p1-char", str(args.p1_char)] if args.p1_char is not None else [])]
+            if threaded:
+                worker_args = [str(worker_count), *worker_args, "--preload", json.dumps(pool.worker_resources())]
+            command = node_worker_command(args)
+            for _ in range(1 if threaded else worker_count):
+                processes.append(subprocess.Popen(
+                    [*command, *worker_args],
+                    cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                    start_new_session=os.name != "nt",
+                    creationflags=creationflags,
+                ))
+            thread_pool = MacroThreadPool(processes[0], worker_count) if threaded else None
+            endpoints = thread_pool.workers if threaded else processes
+            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="macro-ipc") as readers:
+                workers = MacroWorkers(endpoints, args.envs_per_worker, meta["env_dim"], meta["self_dim"], behavior)
+                try:
+                    chosen, save_resume = train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, metrics,
+                                                end_update, force_resume, continuing)
+                except BaseException:
+                    for process in processes:
+                        if process.poll() is None:
+                            process.kill()
+                    raise
+        finally:
+            closed = [stop_worker(worker, POOL_CLOSE if threaded else b"\x03") for worker in processes]
+            if thread_pool is not None:
+                thread_pool.reader.join()
+        report = metrics.report
+        report["cleanWorkerShutdown"] = worker_count if threaded and all(closed) else sum(closed)
+        if not all(closed):
+            raise RuntimeError("One or more macro environment workers failed to exit cleanly")
+        if report["updates"][-1]["update"] != args.total_updates and not stop.is_set():
+            metrics.sync()
+            save_resume()
+            return report
+        with training_guard():
+            final = snapshot(actor), snapshot(critic)
+        try:
+            write_checkpoint(args.out_dir, f"{stem}_final", meta, *final)
+            write_checkpoint(args.out_dir, stem, meta, *(chosen or final))
+            if args.verify_parity:
+                sample = parity_sample(meta, args.parity_data)
+                report["parity"] = {}
+                for name, states in ((f"{stem}_final", final), (stem, chosen or final)):
+                    actor.load_state_dict(states[0])
+                    report["parity"][name] = verify_js(actor, sample, args.out_dir / f"{name}.json", device)
+                    if args.rollout_infer_device == "js":
+                        report["parity"][name]["binary"] = verify_js(
+                            actor, sample, args.out_dir / f"{name}.json", device, pack_actor(actor, meta))
+                print("JS parity", json.dumps(report["parity"]), flush=True)
+            metrics.sync()
+        finally:
+            if save_resume:
+                if args.verify_parity:
+                    actor.load_state_dict(final[0])
+                save_resume()
+        print(f"Saved best and final checkpoint. Selected update {report['selectedUpdate']}. Clean workers {report['cleanWorkerShutdown']}/{worker_count}.", flush=True)
+        return report
+
+
+def training_device(args):
+    return torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+
+
+def configure_training(args, device):
+    configure_gru_precision(device)
+    apply_limits(args, device)
+    if device.type == "cuda" and args.rollout_infer_device == "cpu" and args.torch_threads is None:
+        torch.set_num_threads(1)
+
+
+@contextmanager
+def training_signals(stop):
+    handlers = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        for _ in range(worker_count):
-            processes.append(subprocess.Popen(
-                ["node", str(ROOT / "ml/rl-env-worker-macro.mjs"), str(args.envs_per_worker), str(meta["env_dim"]),
-                 str(meta.get("myon_delivery_gate", meta["env_dim"] in (102, MACRO_V4_ENV_DIM))).lower(),
-                 *(["--p1-char", str(args.p1_char)] if args.p1_char is not None else [])],
-                cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-                start_new_session=os.name != "nt",
-                creationflags=creationflags,
-            ))
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="macro-ipc") as readers:
-            chosen, report = train(args, meta, actor, critic, ref, MacroWorkers(processes, args.envs_per_worker, meta["env_dim"], meta["self_dim"]), device, pool, readers, stop)
+        yield
     finally:
-        closed = [stop_worker(worker) for worker in processes]
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
-    report["cleanWorkerShutdown"] = sum(closed)
-    if not all(closed):
-        raise RuntimeError("One or more macro environment workers failed to exit cleanly")
-    stem = args.model_stem
-    final = snapshot(actor), snapshot(critic)
-    write_checkpoint(args.out_dir, f"{stem}_final", meta, *final)
-    write_checkpoint(args.out_dir, stem, meta, *(chosen or final))
-    if args.verify_parity:
-        sample = parity_sample(meta, args.parity_data)
-        report["parity"] = {}
-        for name, states in ((f"{stem}_final", final), (stem, chosen or final)):
-            actor.load_state_dict(states[0])
-            report["parity"][name] = verify_js(actor, sample, args.out_dir / f"{name}.json", device)
-        print("JS parity", json.dumps(report["parity"]), flush=True)
-    json_atomic(args.out_dir / f"{stem}_metrics.json", report)
-    print(f"Saved best and final checkpoint. Selected update {report['selectedUpdate']}. Clean workers {sum(closed)}/{worker_count}.", flush=True)
+
+
+def main():
+    args = args_for_run()
+    check_gae()
+    device = training_device(args)
+    configure_training(args, device)
+    stop = Event()
+    with training_signals(stop):
+        run_training(args, device, stop)
 
 
 if __name__ == "__main__":

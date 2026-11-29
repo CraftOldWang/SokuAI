@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { spiritObserver } from './spirit-economy.mjs';
 import { auditStep, newAudit } from '../analysis/combat-audit.mjs';
 import { advance, loadMatchData } from '../battle/engine.mjs';
+import { replayStepper } from '../battle/advance-frame.mjs';
 import { Bb as matchFinished, Ha as fighting, Ma as initializeReplay, Pa as fingerprint } from '../battle/game-rules.mjs';
 import { loadGodDriver, godOpponent } from '../battle/god-ai.mjs';
 import { loadYoumuDriver } from '../battle/youmu-ai.mjs';
@@ -131,30 +132,41 @@ export async function simulate(args, replay, data, policy, opponentPolicy) {
     if (e.side === 1 && e.kind === 'blockedContact') activity.blocks++;
     if (e.side === 1 && e.kind === 'hit') activity.hits++;
   }}} : {};
+  if (args.ownedPlayback && args.onFrame) throw Error('Owned playback requires exclusive state access');
+  const advanceOwned = args.ownedPlayback ? replayStepper(state,data,options.stats) : null;
   // Lua includes the BGM ID in its RNG. Empty single rounds reproduce eval-bot's
   // default music ID while replay metadata still selects the playback track.
   const useEvalMusic = !fullMatch && replay.player1.deck.length === 0 && replay.player2.deck.length === 0;
   let stop = 'safety-cap';
 
-  function step(p1Word = 0, p2Word = 0) {
+  function step(p1Word = 0, p2Word = 0, observation) {
+    const inputIndex = state.inputIndex;
+    const wasFighting = state.matchState === fighting;
+    // Agents keep the previous observation to detect action and hitstop changes.
+    // Copy its player fields before stepping the owned engine state.
+    if (observation) observation.players = state.players.map(p=>({
+      ...p,mem:p.mem.slice(),hand:{...p.hand,cards:p.hand.cards.map(c=>({...c})),used:p.hand.used.slice()},
+      inputData:{...p.inputData,keyInput:{...p.inputData.keyInput}},
+    }));
+    const before = observation?.players ?? state.players;
     if (economy) {
       economy.before(state);
       p2Economy.before(state);
     }
-    const next = advance(state, p1Word, p2Word, data, options);
+    const next = advanceOwned ? advanceOwned(p1Word,p2Word) : advance(state, p1Word, p2Word, data, options);
     if (economy) {
       economy.after(next);
       p2Economy.after(next);
-      if (state.matchState === fighting) {
-        if (combatAudit) auditStep(combatAudit, state.players[0], next.players[0]);
-        const prev = state.players[1], p2 = next.players[1], id = p2.actionId;
+      if (wasFighting) {
+        if (combatAudit) auditStep(combatAudit, before[0], next.players[0]);
+        const prev = before[1], p2 = next.players[1], id = p2.actionId;
         if ((id < 50 || id >= 200 && id <= 215) &&
             (prev.positionX !== p2.positionX || prev.positionY !== p2.positionY)) activity.movementFrames++;
         if (prev.actionId !== id && id >= 400 && id < 500) activity.shotStarts++;
         if (prev.actionId !== id && id >= 300 && id < 400) activity.meleeStarts++;
       }
     }
-    if (next.inputIndex > state.inputIndex) inputPairs.push([p1Word & 0xffff, p2Word & 0xffff]);
+    if (next.inputIndex > inputIndex) inputPairs.push([p1Word & 0xffff, p2Word & 0xffff]);
     args.onFrame?.(state, next);
     state = next;
     if (hashes) hashes.push(fingerprint(state, true));
@@ -177,11 +189,12 @@ export async function simulate(args, replay, data, policy, opponentPolicy) {
 
     let frames = 0;
     while (state.matchState === fighting && frames < args.maxFrames && state.frame < frameLimit) {
-      const p1Word = p1.word(state, frames);
+      const observation = advanceOwned ? {...state} : state;
+      const p1Word = p1.word(observation, frames);
       const p2Word = opponentPolicy
-        ? p2.word(state, frames)
-        : p2.word(useEvalMusic ? { ...state, musicId: 0 } : state);
-      step(p1Word, p2Word);
+        ? p2.word(observation, frames)
+        : p2.word(useEvalMusic ? { ...observation, musicId: 0 } : observation);
+      step(p1Word, p2Word, advanceOwned ? observation : undefined);
       frames++;
     }
     const [p1Hp, p2Hp] = state.players.map(player => player.hp);

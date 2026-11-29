@@ -8,6 +8,7 @@ import {
 } from './game-rules.mjs';
 import {
   g as parsePattern,
+  indexSharedPattern,
   p as parseCardTable,
   d as decrypt,
   n as createData,
@@ -16,9 +17,9 @@ import {
 export const battleRoot = new URL('.', import.meta.url);
 export const assetsGameRoot = new URL('../vendor/cleista-web/2026-11-16/archive/assets/game/', import.meta.url);
 
-async function loadPatternFile(baseUrl, relativePath, expectedPayload, virtualPath) {
+async function loadPatternFile(baseUrl, relativePath, expectedPayload, virtualPath, legacy) {
   const bytes = await readFile(new URL(relativePath, baseUrl));
-  const pattern = parsePattern(bytes, { path: virtualPath });
+  const pattern = (legacy ? parsePattern : indexSharedPattern)(bytes, { path: virtualPath });
   if (pattern.payload !== expectedPayload) {
     throw new Error(`Expected ${expectedPayload} data in ${relativePath}, got ${pattern.payload}`);
   }
@@ -32,6 +33,10 @@ async function loadCardTable(baseUrl, relativePath) {
 }
 
 export async function loadMatchData(character1 = 5, character2 = 5, options = {}) {
+  return attachMatchData(await loadMatchAssets(character1, character2, options));
+}
+
+export async function loadMatchAssets(character1 = 5, character2 = 5, options = {}) {
   let ids;
   let opts = options;
   if (Array.isArray(character1)) {
@@ -55,19 +60,19 @@ export async function loadMatchData(character1 = 5, character2 = 5, options = {}
   const movePatterns = new Map();
   movePatterns.set(
     -1,
-    await loadPatternFile(baseUrl, 'character/common/common.pat', 'move', 'data/character/common/common.pat'),
+    await loadPatternFile(baseUrl, 'character/common/common.pat', 'move', 'data/character/common/common.pat', opts.legacy),
   );
   for (const id of uniqueIds) {
     const key = characterKey(id);
     movePatterns.set(
       id,
-      await loadPatternFile(baseUrl, `character/${key}/${key}.pat`, 'move', `data/character/${key}/${key}.pat`),
+      await loadPatternFile(baseUrl, `character/${key}/${key}.pat`, 'move', `data/character/${key}/${key}.pat`, opts.legacy),
     );
   }
 
   const [effectPattern, weatherPattern, commonCards] = await Promise.all([
-    loadPatternFile(baseUrl, 'effect/effect.pat', 'anim', 'data/effect/effect.pat'),
-    loadPatternFile(baseUrl, 'weather/effect/effect.pat', 'anim', 'data/weather/effect/effect.pat'),
+    loadPatternFile(baseUrl, 'effect/effect.pat', 'anim', 'data/effect/effect.pat', opts.legacy),
+    loadPatternFile(baseUrl, 'weather/effect/effect.pat', 'anim', 'data/weather/effect/effect.pat', opts.legacy),
     loadCardTable(baseUrl, 'csv/common/spellcard.cv1'),
   ]);
 
@@ -77,13 +82,15 @@ export async function loadMatchData(character1 = 5, character2 = 5, options = {}
     byCharacter.set(id, await loadCardTable(baseUrl, `csv/${key}/spellcard.cv1`));
   }
 
-  return createData({
+  return {
     movePatterns,
     effectPattern,
     weatherPattern,
     cardTables: { common: commonCards, byCharacter },
-  });
+  };
 }
+
+export const attachMatchData = createData;
 
 export function startMatch(data, character1 = 5, seed = 7, stageId = 14, character2 = 5) {
   let start = initialize({ character1, character2, seed, stageId }, data, {});

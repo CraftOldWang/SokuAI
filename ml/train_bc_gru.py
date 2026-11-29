@@ -37,10 +37,15 @@ class RecurrentEncoder(nn.Module):
         self.gru = nn.GRU(192, hidden_dim, batch_first=True)
         self.out_ln = nn.LayerNorm(hidden_dim)
 
-    def encode(self, self_x, env_x, self_act, opp_act, h, done_mask):
-        z = self.enc(torch.cat((
+    def encode_inputs(self, self_x, env_x, self_act, opp_act):
+        return self.enc(torch.cat((
             self_x, env_x, self.self_act_emb(self_act), self.opp_act_emb(opp_act),
         ), dim=-1))
+
+    def encode(self, self_x, env_x, self_act, opp_act, h, done_mask):
+        return self.encode_recurrent(self.encode_inputs(self_x, env_x, self_act, opp_act), h, done_mask)
+
+    def encode_recurrent(self, z, h, done_mask):
         reset_steps = [] if done_mask is None else done_mask.any(dim=0).nonzero(as_tuple=False).squeeze(-1).tolist()
         if not reset_steps:
             out, h = self.gru(z, h)

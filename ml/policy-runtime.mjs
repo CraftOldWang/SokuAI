@@ -12,6 +12,7 @@ import {
   MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM, CARD_EMBED_VOCAB, HAND_SLOTS, extractHandCardTokens,
   extractSelfFeatures,
   extractSelfFeaturesV2,
+  writeSelfFeaturesV2,
   encodeEgoAction,
   toEgoWord,
 } from './features.mjs';
@@ -78,20 +79,100 @@ function linearFlat(x, flatW, bias, out = new Float32Array(bias.length)) {
   return out;
 }
 
-function packVector(values) {
-  const packed = Float32Array.from(values);
-  // Checkpoint exports already store float32 values. Preserve the precision of
-  // hand-authored JSON weights that the original runtime evaluated as doubles.
-  return values.every((v, i) => Object.is(v, packed[i])) ? packed : Float64Array.from(values);
+// Hand-authored JSON can contain coefficients that cannot round-trip through
+// float32. Keep that rare path out of the optimized float32 kernel.
+function linearJson(x, flatW, bias, out = new Float32Array(bias.length)) {
+  for (let r = 0; r < bias.length; r++) {
+    let sum = bias[r];
+    const offset = r * x.length;
+    for (let c = 0; c < x.length; c++) sum += flatW[offset + c] * x[c];
+    out[r] = sum;
+  }
+  return out;
 }
 
-function packWeights(weights) {
-  const packed = {};
-  for (const [key, values] of Object.entries(weights)) {
-    packed[key] = key.endsWith('_emb.weight') ? values.map(row => Float32Array.from(row)) :
-      packVector(Array.isArray(values[0]) ? values.flat() : values);
+function linearKernel(weights) {
+  return Object.values(weights).some(value => value instanceof Float64Array) ? linearJson : linearFlat;
+}
+
+function packRows(rows, ArrayType, width, shared) {
+  const packed = shared
+    ? new ArrayType(new SharedArrayBuffer(width * ArrayType.BYTES_PER_ELEMENT))
+    : new ArrayType(width);
+  let offset = 0;
+  for (const row of rows) {
+    packed.set(row, offset);
+    offset += row.length;
   }
   return packed;
+}
+
+function packTensor(rows, embedding, shared) {
+  const width = rows.reduce((length, row) => length + row.length, 0);
+  const packed = packRows(rows, Float32Array, width, shared);
+  let offset = 0;
+  if (embedding) {
+    return rows.map(row => {
+      const view = packed.subarray(offset, offset + row.length);
+      offset += row.length;
+      return view;
+    });
+  }
+  // Checkpoint exports already store float32 values. Preserve the precision of
+  // hand-authored JSON weights that the original runtime evaluated as doubles.
+  for (const row of rows) {
+    if (!row.every((value, i) => Object.is(value, packed[offset + i]))) {
+      return packRows(rows, Float64Array, width, shared);
+    }
+    offset += row.length;
+  }
+  return packed;
+}
+
+function packWeights(weights, shared = false) {
+  const packed = {};
+  for (const [key, values] of Object.entries(weights)) {
+    const embedding = key.endsWith('_emb.weight');
+    packed[key] = packTensor(embedding || Array.isArray(values[0]) ? values : [values], embedding, shared);
+  }
+  return packed;
+}
+
+// The first weight packet carries the model metadata and ordered tensor shapes.
+// Subsequent packets contain only the Float32 data in the same order.
+export function readPolicyWeights(packet) {
+  const metadataEnd = 4 + packet.readUInt32LE(0);
+  if (metadataEnd > packet.length) throw Error('Truncated actor weight metadata');
+  return {
+    model: metadataEnd === 4 ? null : JSON.parse(packet.toString('utf8', 4, metadataEnd)),
+    bytes: packet.subarray(metadataEnd),
+  };
+}
+
+export function loadFlatGRUPolicy({tensors, ...metadata}, buffer) {
+  const floats = new Float32Array(buffer);
+  const packedWeights = {};
+  let offset = 0;
+  for (const [key, shape] of tensors) {
+    const count = shape.reduce((a, b) => a * b, 1);
+    if (offset + count > floats.length) throw Error(`Truncated actor tensor ${key}`);
+    if (key.endsWith('_emb.weight')) {
+      const [rows, width] = shape;
+      packedWeights[key] = Array.from({length: rows}, (_, i) =>
+        floats.subarray(offset + i * width, offset + (i + 1) * width));
+    } else {
+      packedWeights[key] = floats.subarray(offset, offset + count);
+    }
+    offset += count;
+  }
+  if (offset !== floats.length) throw Error('Unexpected trailing actor weights');
+  for (const key of normalizationKeys) metadata[key] = Float32Array.from(metadata[key]);
+  return loadGRUPolicy({...metadata, packedWeights});
+}
+
+const normalizationKeys = ['selfMean', 'selfStd', 'envMean', 'envStd'];
+function normalization(model) {
+  return normalizationKeys.map(key => model.packedWeights ? model[key] : Float32Array.from(model[key]));
 }
 
 function layerNorm(x, weight, bias, out = new Float32Array(x.length)) {
@@ -146,11 +227,9 @@ export function sampleDir(logits, temp, rng) {
 }
 
 export function loadPolicy(modelJson) {
-  const w = packWeights(modelJson.weights);
-  const selfMean = Float32Array.from(modelJson.selfMean);
-  const selfStd = Float32Array.from(modelJson.selfStd);
-  const envMean = Float32Array.from(modelJson.envMean);
-  const envStd = Float32Array.from(modelJson.envStd);
+  const w = modelJson.packedWeights ?? packWeights(modelJson.weights);
+  const linear = linearKernel(w);
+  const [selfMean, selfStd, envMean, envStd] = normalization(modelJson);
   const offsets = modelJson.historyOffsets;
   const delay = modelJson.delay;
   const maskPrevInput = Boolean(modelJson.maskPrevInput);
@@ -197,14 +276,14 @@ export function loadPolicy(modelJson) {
       for (let j = 0; j < 16; j++) inputBuf[pos++] = emb[j];
     }
 
-    linearFlat(inputBuf, w['fc1.weight'], w['fc1.bias'], fc1);
+    linear(inputBuf, w['fc1.weight'], w['fc1.bias'], fc1);
     siluInPlace(layerNorm(fc1, w['ln1.weight'], w['ln1.bias'], fc1));
-    linearFlat(fc1, w['fc2.weight'], w['fc2.bias'], fc2);
+    linear(fc1, w['fc2.weight'], w['fc2.bias'], fc2);
     siluInPlace(layerNorm(fc2, w['ln2.weight'], w['ln2.bias'], fc2));
-    siluInPlace(linearFlat(fc2, w['fc3.weight'], w['fc3.bias'], fc3));
+    siluInPlace(linear(fc2, w['fc3.weight'], w['fc3.bias'], fc3));
     return {
-      dirLogits: linearFlat(fc3, w['dir_head.weight'], w['dir_head.bias']),
-      btnLogits: linearFlat(fc3, w['btn_head.weight'], w['btn_head.bias']),
+      dirLogits: linear(fc3, w['dir_head.weight'], w['dir_head.bias']),
+      btnLogits: linear(fc3, w['btn_head.weight'], w['btn_head.bias']),
     };
   }
 
@@ -212,7 +291,7 @@ export function loadPolicy(modelJson) {
 }
 
 export function loadGRUPolicy(modelJson) {
-  const raw = modelJson.weights;
+  const raw = modelJson.packedWeights ?? modelJson.weights;
   const { hiddenDim, delay, selfDim, envDim, selfVocab, oppVocab } = modelJson;
   const macro = modelJson.arch === 'gru_macro';
   const featureVersion = modelJson.featureVersion ?? 1;
@@ -231,20 +310,19 @@ export function loadGRUPolicy(modelJson) {
   }
   const useActionMask = Boolean(modelJson.useActionMask);
   const maskPrevInput = featureVersion === 1 && Boolean(modelJson.maskPrevInput);
-  const selfMean = Float32Array.from(modelJson.selfMean);
-  const selfStd = Float32Array.from(modelJson.selfStd);
-  const envMean = Float32Array.from(modelJson.envMean);
-  const envStd = Float32Array.from(modelJson.envStd);
+  const [selfMean, selfStd, envMean, envStd] = normalization(modelJson);
   const cardEmbedDim = 8;
   const cardWidth = v4 ? HAND_SLOTS * cardEmbedDim : 0;
   if (v4 && (featureVersion !== 4 || modelJson.cardVocabSize !== CARD_EMBED_VOCAB || modelJson.handSlots !== HAND_SLOTS ||
       (modelJson.cardEmbedDim ?? cardEmbedDim) !== cardEmbedDim ||
       ![raw['self_card_emb.weight'], raw['opp_card_emb.weight']].every(table => table?.length === CARD_EMBED_VOCAB &&
         table.every(row => row?.length === cardEmbedDim)) ||
-      raw['enc.0.weight'][0]?.length !== selfDim + envDim + 48 + 2 * cardWidth)) {
+      (modelJson.packedWeights ? raw['enc.0.weight'].length / raw['enc.0.bias'].length :
+        raw['enc.0.weight'][0]?.length) !== selfDim + envDim + 48 + 2 * cardWidth)) {
     throw new Error('Invalid V4 card embedding layout');
   }
-  const w = packWeights(raw);
+  const w = modelJson.packedWeights ?? packWeights(raw);
+  const linear = linearKernel(w);
   const selfCardWeights = w['self_card_emb.weight'], oppCardWeights = w['opp_card_emb.weight'];
   const input = new Float32Array(selfDim + envDim + 48 + 2 * cardWidth);
   const encoded = new Float32Array(w['enc.0.bias'].length);
@@ -260,6 +338,7 @@ export function loadGRUPolicy(modelJson) {
   }
 
   function forward(self, env, selfAct, oppAct, h, selfCards, oppCards) {
+    if (!(h instanceof Float32Array)) h = Float32Array.from(h);
     for (let i = 0; i < selfDim; i++) {
       input[i] = maskPrevInput && i >= 19 && i < 29 ? 0 : normalize(self[i], selfMean[i], selfStd[i]);
     }
@@ -278,10 +357,10 @@ export function loadGRUPolicy(modelJson) {
       (oppVocab[oppAct] ?? 0);
     input.set(w['opp_act_emb.weight'][oppToken], offset + 24);
 
-    linearFlat(input, w['enc.0.weight'], w['enc.0.bias'], encoded);
+    linear(input, w['enc.0.weight'], w['enc.0.bias'], encoded);
     siluInPlace(layerNorm(encoded, w['enc.1.weight'], w['enc.1.bias'], encoded));
-    linearFlat(encoded, w['gru.weight_ih_l0'], w['gru.bias_ih_l0'], xGates);
-    linearFlat(h, w['gru.weight_hh_l0'], w['gru.bias_hh_l0'], hGates);
+    linear(encoded, w['gru.weight_ih_l0'], w['gru.bias_ih_l0'], xGates);
+    linear(h, w['gru.weight_hh_l0'], w['gru.bias_hh_l0'], hGates);
     const hNext = new Float32Array(hiddenDim);
     for (let i = 0; i < hiddenDim; i++) {
       const z = i + hiddenDim;
@@ -292,10 +371,10 @@ export function loadGRUPolicy(modelJson) {
       hNext[i] = (1 - update) * candidate + update * h[i];
     }
     const output = layerNorm(hNext, w['out_ln.weight'], w['out_ln.bias'], frameOutput);
-    if (macro) return { macroLogits: linearFlat(output, w['macro_head.weight'], w['macro_head.bias']), output, hNext };
+    if (macro) return { macroLogits: linear(output, w['macro_head.weight'], w['macro_head.bias']), output, hNext };
     return {
-      dirLogits: linearFlat(output, w['dir_head.weight'], w['dir_head.bias']),
-      btnLogits: linearFlat(output, w['btn_head.weight'], w['btn_head.bias']),
+      dirLogits: linear(output, w['dir_head.weight'], w['dir_head.bias']),
+      btnLogits: linear(output, w['btn_head.weight'], w['btn_head.bias']),
       hNext,
     };
   }
@@ -311,14 +390,18 @@ export function loadGRUPolicy(modelJson) {
   if (!macro) return result;
   const delayInput = new Float32Array(hiddenDim + 32);
   const delayHidden = new Float32Array(w['delay_head.0.bias'].length);
+  // This schema's observation is built from fighter, environment and action
+  // features before applying the legality mask to the output heads.
+  const macroMaskIndependent = schema === 'generic-macro-v2' && modelJson.macroMode === 'generic';
   return { ...result, arch: 'gru_macro', selfDim, envDim, v3, ...(v4 ? {v4, cardVocabSize: CARD_EMBED_VOCAB, handSlots: HAND_SLOTS} : {}),
     macroMode:modelJson.macroMode, macroSchema:v4 ? MACRO_V4_SCHEMA : v3 ? MACRO_V3_SCHEMA : schema, myonDeliveryGate: modelJson.myonDeliveryGate ?? (v3 || v4),
+    macroMaskIndependent,
     delayLogits(output, macroId) {
       delayInput.set(output);
       delayInput.set(w['macro_emb.weight'][macroId], hiddenDim);
-      const z = linearFlat(delayInput, w['delay_head.0.weight'], w['delay_head.0.bias'], delayHidden);
+      const z = linear(delayInput, w['delay_head.0.weight'], w['delay_head.0.bias'], delayHidden);
       for (let i = 0; i < z.length; i++) z[i] = z[i] * 0.5 * (1 + erf(z[i] / Math.SQRT2));
-      return linearFlat(z, w['delay_head.2.weight'], w['delay_head.2.bias']);
+      return linear(z, w['delay_head.2.weight'], w['delay_head.2.bias']);
     },
   };
 }
@@ -330,27 +413,47 @@ function erf(x) {
   return Math.sign(x) * (1 - polynomial * Math.exp(-x * x));
 }
 
-export async function loadModel(path) {
+async function readModelSource(path) {
   const { readFile } = await import('node:fs/promises');
-  const model = JSON.parse(await readFile(path, 'utf8'));
+  return JSON.parse(await readFile(path, 'utf8'));
+}
+
+export async function loadSharedModelSource(path) {
+  const {weights, ...model} = await readModelSource(path);
+  if (model.arch === 'youmu-2c-jump') return model;
+  for (const key of normalizationKeys) {
+    const values = model[key];
+    model[key] = packRows([values], Float32Array, values.length, true);
+  }
+  return {...model, packedWeights: packWeights(weights, true)};
+}
+
+export async function loadModel(path, readSource = readModelSource) {
+  const model = await readSource(path);
   return decodeModel(model, async base => {
     const { dirname, resolve } = await import('node:path');
-    return loadModel(resolve(dirname(path), base));
+    return loadModel(resolve(dirname(path), base), readSource);
   });
+}
+
+async function attachMacroRuntime(policy) {
+  policy.macroRuntime = await import(policy.macroMode === 'generic' ? './generic-macros.mjs' : './macros.mjs');
+  return policy;
 }
 
 export async function decodeModel(model, loadBase) {
   if (model.arch === 'gru_macro') {
     if ((model.actionRepeat ?? 1) !== 1 || (model.delay ?? 0) !== 0) throw new Error('Macro policies require one engine tick per word and causal observations');
     const policy = loadGRUPolicy(model);
-    return { ...policy, actionRepeat: 1, actionableDecisions: model.actionableDecisions ?? (policy.v3 || policy.v4 || policy.macroMode==='generic'),
-      holdCadence: model.holdCadence, skipForcedObservation: Boolean(model.skipForcedObservation),
-      macroRuntime: await import(policy.macroMode==='generic'?'./generic-macros.mjs':'./macros.mjs') };
+    return attachMacroRuntime({ ...policy, actionRepeat: 1,
+      actionableDecisions: model.actionableDecisions ?? (policy.v3 || policy.v4 || policy.macroMode==='generic'),
+      holdCadence: model.holdCadence, skipForcedObservation: Boolean(model.skipForcedObservation) });
   }
   if (model.arch === 'youmu-2c-jump') {
-    const base = await loadBase(model.base);
+    const {weights, ...controller} = model;
+    const base = await loadBase(controller.base);
     if (base.featureVersion !== 2 || base.actionRepeat !== 1) throw new Error('2C controller requires a 60 Hz V2 policy');
-    return { ...base, version: model.version, twoCJump: model };
+    return { ...base, version: controller.version, twoCJump: controller };
   }
   const policy = model.arch === 'gru' ? loadGRUPolicy(model) : loadPolicy(model);
   return { ...policy, actionRepeat: model.actionRepeat ?? 1 };
@@ -359,14 +462,18 @@ export async function decodeModel(model, loadBase) {
 export function createAgent(policy, {
   side, rng, actionRepeat = policy.actionRepeat ?? 1, temp, btnTemp,
   delayTemp, sampleBtns = true, btnThresh = 0.5, data, advanceOptions,
+  profiler, lazyMask = false,
 }) {
   if (!Number.isSafeInteger(actionRepeat) || actionRepeat < 1) {
     throw new Error('actionRepeat must be a positive integer');
   }
+  if (lazyMask && (policy.arch !== 'gru_macro' || policy.macroMode !== 'generic' || !policy.macroMaskIndependent)) {
+    throw new Error('Lazy macro masks require a generic policy with mask-independent observations');
+  }
   if (policy.arch === 'gru_macro') {
     if (actionRepeat !== 1) throw new Error('Macro policies require actionRepeat=1');
     return createMacroAgent(policy, { side, rng, temp: temp ?? 0.5, delayTemp: delayTemp ?? temp ?? btnTemp ?? 0.5,
-      data, advanceOptions });
+      data, advanceOptions, profiler, lazyMask });
   }
   const chooseExit = policy.twoCJump ? createTwoCController(policy.twoCJump, rng) : null;
   const selfHist = [];
@@ -391,9 +498,11 @@ export function createAgent(policy, {
 
       if (frame % actionRepeat === 0) {
         const envFrame = Math.max(0, frame - policy.delay);
+        const started = profiler && performance.now();
         const result = h === null
           ? policy.forward(selfHist, envHist, selfActHist, oppActHist)
           : policy.forward(selfHist[frame], envHist[envFrame], selfAct, oppActHist[envFrame], h);
+        if (profiler) profiler.p2NnMs += performance.now() - started;
         if (h !== null) h = result.hNext;
         const { dirLogits, btnLogits } = result;
         if (frame === 0 && (!Number.isFinite(dirLogits[0]) || !Number.isFinite(btnLogits[0]))) {
@@ -417,7 +526,7 @@ export function createAgent(policy, {
   return agent;
 }
 
-function sampleMasked(logits, allowed, temp, rng) {
+export function sampleMasked(logits, allowed, temp, rng) {
   let best = -1, count = 0;
   for (let i = 0; i < logits.length; i++) {
     if (!allowed(i)) continue;
@@ -440,9 +549,34 @@ function sampleMasked(logits, allowed, temp, rng) {
   return best;
 }
 
-function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOptions }) {
+export function createMacroRanking(count, temp, rng) {
+  const order = Array.from({ length: count }, (_, i) => i);
+  const scores = new Float64Array(count);
+  const noise = new Float64Array(count);
+  let logits;
+  const compare = (a, b) => {
+    if (scores[a] !== scores[b]) return scores[b] - scores[a];
+    // Equal scores can also arise from overflow at very low temperatures.
+    return logits[b] - logits[a] || noise[b] - noise[a] || a - b;
+  };
+  return values => {
+    logits = values;
+    for (let i = 0; i < count; i++) {
+      const logit = logits[i];
+      if (!Number.isFinite(logit)) throw new Error('Non-finite macro policy logits');
+      if (temp > 0) {
+        const u = Math.max(Number.EPSILON, Math.min(1 - Number.EPSILON, rng()));
+        noise[i] = -Math.log(-Math.log(u));
+        scores[i] = logit / temp + noise[i];
+      } else scores[i] = logit;
+    }
+    return order.sort(compare);
+  };
+}
+
+function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOptions, profiler, lazyMask }) {
   const { createCancelClock, createMacroExecutor, extractMacroMasks, extractMacroExtraFeatures, hasMacroDecision, MACRO_COUNT,
-    MACRO_EXTRA_DIM, DELAY_BUCKETS } = policy.macroRuntime;
+    MACRO_EXTRA_DIM, DELAY_BUCKETS, isKnownForcedTick, createLazyPlanSession } = policy.macroRuntime;
   const actionable = policy.actionableDecisions;
   const v3 = policy.v3 || !!policy.v4;
   const options = { data, charId:policy.charId, actionable, advanceOptions, v3, v4:policy.v4, myonDeliveryGate: policy.myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
@@ -451,6 +585,9 @@ function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOpt
   const clock = v3 && createCancelClock();
   let hidden = new Float32Array(policy.hiddenDim);
   const self = new Float32Array(policy.selfDim ?? SELF_DIM_V2 + MACRO_EXTRA_DIM);
+  const selfBase = self.subarray(0, SELF_DIM_V2);
+  const selfExtra = self.subarray(SELF_DIM_V2);
+  const rankMacros = lazyMask && createMacroRanking(MACRO_COUNT, temp, rng);
   let previous, previousWord, observingForced = false;
   const agent = { dir9: 0, buttons6: 0, selfAction: 0, macroDecisions: 0, macroCounts: new Uint32Array(MACRO_COUNT),
     attackCardChoices: 0, cancelDelayCounts: new Uint32Array(DELAY_BUCKETS.length), multiCancelDelayCounts: new Uint32Array(DELAY_BUCKETS.length),
@@ -465,26 +602,48 @@ function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOpt
       agent.selfAction = player.actionId;
       if (clock) options.cancelContactAge = clock(state, side);
       if (executor.needsDecision(state)) {
-        const masks = extractMacroMasks(state, side, options);
-        const { macroMask, delayMask } = masks;
-        const forced = actionable && !hasMacroDecision(state, side, masks);
-        if (!forced || !observingForced && !policy.skipForcedObservation) {
-          self.set(extractSelfFeaturesV2(state, side));
-          self.set(extractMacroExtraFeatures(state, side, options), SELF_DIM_V2);
+        let maskStart = profiler && performance.now();
+        const knownForced = actionable && isKnownForcedTick?.(state, side, policy.charId, data);
+        const masks = knownForced || lazyMask ? null : extractMacroMasks(state, side, options);
+        let forced = knownForced || (!lazyMask && actionable && !hasMacroDecision(state, side, masks));
+        const observeForced = !observingForced && !policy.skipForcedObservation;
+        if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
+        if (!forced || observeForced) {
+          writeSelfFeaturesV2(state, side, selfBase);
+          extractMacroExtraFeatures(state, side, options, selfExtra);
           const cards = policy.v4 ? extractHandCardTokens(state, side) : null;
-          const result = policy.forward(self, macroEnvFeatures(state, side, policy.envDim ?? ENV_DIM_V2, data),
+          const features = macroEnvFeatures(state, side, policy.envDim ?? ENV_DIM_V2, data);
+          let nnStart = profiler && performance.now();
+          const result = policy.forward(self, features,
             player.actionId, state.players[1 - side].actionId, hidden, cards?.selfCards, cards?.oppCards);
-          hidden = result.hNext;
+          if (profiler) profiler.p2NnMs += performance.now() - nnStart;
+          let macroId, bits, cancel;
+          if (lazyMask && !knownForced) {
+            const candidates = rankMacros(result.macroLogits);
+            maskStart = profiler && performance.now();
+            const session = createLazyPlanSession(state, side, options);
+            macroId = candidates.find(session.planSingleMacro);
+            forced = actionable && !session.hasDecision(macroId);
+            if (!forced) ({ bits, cancel } = session.completeMacro(macroId));
+            if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
+          }
+          if (!forced || observeForced) hidden = result.hNext;
           if (!forced) {
-            const macroId = sampleMasked(result.macroLogits, i => macroMask[i] !== 0, temp, rng);
-            const bits = delayMask[macroId];
-            const index = bits === 1 ? 0 : sampleMasked(policy.delayLogits(result.output, macroId),
+            if (!lazyMask) {
+              macroId = sampleMasked(result.macroLogits, i => masks.macroMask[i] !== 0, temp, rng);
+              bits = masks.delayMask[macroId];
+              cancel = masks.isCancelContext;
+            }
+            nnStart = profiler && bits !== 1 && performance.now();
+            const logits = bits === 1 ? null : policy.delayLogits(result.output, macroId);
+            if (profiler && bits !== 1) profiler.p2NnMs += performance.now() - nnStart;
+            const index = bits === 1 ? 0 : sampleMasked(logits,
               i => (bits & (1 << i)) !== 0, delayTemp, rng);
             executor.startMacro(state, macroId, DELAY_BUCKETS[index]);
             agent.macroDecisions++;
             agent.macroCounts[macroId]++;
             if (macroId === 51 && player.hand.cards[0]?.id >= 100) agent.attackCardChoices++;
-            if (masks.isCancelContext && macroId >= 5 && macroId !== 52 && macroId !== 53) {
+            if (cancel && macroId >= 5 && macroId !== 52 && macroId !== 53) {
               agent.cancelDelayCounts[index]++;
               if (bits & (bits - 1)) agent.multiCancelDelayCounts[index]++;
             }

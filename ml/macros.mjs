@@ -1,13 +1,15 @@
 import { deliveryAllowed, MYON_FEATURES, writeMyonFeatures } from './myon.mjs';
-import { loadMacroMatchData } from './macro-match-data.mjs';
+import { loadDefaultMacroMatchData } from './macro-match-data.mjs';
 import { canCycleCardNow, canScheduleCardCycle, MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './features.mjs';
 import { advance } from '../battle/engine.mjs';
+import { cloneYoumuTrainingFrame } from '../battle/advance-frame.mjs';
+import { cloneForecastFrame, forecastTimeline } from './generic-macro-timeline.mjs';
 import { Ca as onGround, Ha as fighting, W as timeStop, ba as weatherOffset } from '../battle/game-rules.mjs';
 
-import { MACRO_NAMES, MACRO_COUNT, DELAY_BUCKETS, DELAY_COUNT, DEFAULT_HOLD_CADENCE, MACRO_EXTRA_DIM, CARD_ONLY_CADENCE } from './macro-vocabulary.mjs';
+import { MACRO_NAMES, MACRO_COUNT, MACRO_OUTCOME, DELAY_BUCKETS, DELAY_COUNT, DEFAULT_HOLD_CADENCE, MACRO_EXTRA_DIM, CARD_ONLY_CADENCE } from './macro-vocabulary.mjs';
 export { MACRO_NAMES, MACRO_COUNT, DELAY_BUCKETS, DELAY_COUNT, DEFAULT_HOLD_CADENCE, MACRO_EXTRA_DIM, CARD_ONLY_CADENCE };
 
-const defaultData = await loadMacroMatchData();
+const defaultData = await loadDefaultMacroMatchData();
 const DOWN = 2, BACK = 4, FORWARD = 8, A = 16, B = 32, C = 64, D = 128, AB = 256, BC = 512;
 const PAD = [0, 6, 2, 10, 4, 0, 8, 5, 1, 9];
 const FLY = [6, 2, 10, 4, 8, 5, 1, 9];
@@ -123,10 +125,11 @@ export function createCancelClock() {
   };
 }
 
-export function extractMacroExtraFeatures(state, side, { v4 = false, v3 = v4, actionable = v3, data = defaultData, cancelContactAge = 0 } = {}) {
+export function extractMacroExtraFeatures(state, side, { v4 = false, v3 = v4, actionable = v3, data = defaultData, cancelContactAge = 0 } = {}, out) {
   const p = state.players[side];
   const legacyDim = MACRO_EXTRA_DIM + (v3 ? MYON_FEATURES : 0);
-  const result = new Float32Array(legacyDim + (v4 ? MACRO_V4_CARD_DIM : 0));
+  const result = out ?? new Float32Array(legacyDim + (v4 ? MACRO_V4_CARD_DIM : 0));
+  if (out && v3) out.fill(0, MACRO_EXTRA_DIM, legacyDim);
   for (let slot = 0; slot < 4; slot++) {
     const variant = skillVariant(p, slot);
     result[slot] = variant / 2;
@@ -605,18 +608,29 @@ function compileForecast(ctx, macro) {
 }
 
 const oneTickCache = new WeakMap();
+const probeOptions = { cloneFrame: cloneForecastFrame };
 
 function nextPlayer(ctx, word) {
   let cached = oneTickCache.get(ctx.state);
-  if (!cached || cached.data !== ctx.data) {
-    cached = { data: ctx.data, sides: [new Map(), new Map()] };
+  if (!cached || cached.data !== ctx.data || cached.frame !== ctx.state.frame) {
+    cached = { data: ctx.data, frame: ctx.state.frame, sides: [new Map(), new Map()], timelines: [] };
     oneTickCache.set(ctx.state, cached);
   }
-  const words = cached.sides[ctx.side];
+  const cache = cached.sides[ctx.side];
+  const options = ctx.advanceOptions;
+  const key = options && Object.keys(options).some(name => name !== 'cloneFrame' ||
+    options.cloneFrame !== cloneYoumuTrainingFrame && options.cloneFrame !== cloneForecastFrame) ? options : probeOptions;
+  let words = cache.get(key);
+  if (!words) cache.set(key, words = new Map());
   if (!words.has(word)) {
-    const next = ctx.side === 0 ? advance(ctx.state, word, 0, ctx.data, ctx.advanceOptions) :
-      advance(ctx.state, 0, word, ctx.data, ctx.advanceOptions);
-    // Cache only the receipt needed for masks, not the cloned battle state.
+    let next;
+    if (key === probeOptions) {
+      const timeline = cached.timelines[ctx.side] ??= forecastTimeline(ctx.state, ctx.side, ctx.data);
+      // Card cycling reads the resulting key state as well as the action.
+      next = word & AB ? timeline.child(timeline.root, word).state : timeline.receipt(timeline.root, word);
+    } else next = ctx.side === 0 ? advance(ctx.state, word, 0, ctx.data, key) :
+      advance(ctx.state, 0, word, ctx.data, key);
+    // Keep a compact receipt for subsequent lookups.
     const p = next.players[ctx.side];
     words.set(word, { id: p.actionId, sequence: p.sequenceId, frame: p.currentFrame,
       pose: p.poseId, poseFrame: p.poseFrame, airDashCount: p.airDashCount,
@@ -981,6 +995,12 @@ export function createMacroExecutor({ side, holdCadence = DEFAULT_HOLD_CADENCE, 
     needsDecision(state) { sync(state); return plan === null && state.matchState === fighting; },
     startMacro,
     nextWord,
+    outcomeCode() {
+      if (plan) return MACRO_OUTCOME.pending;
+      const reason = outcome.interruptReason;
+      if (reason === 'hitstun' || reason === 'guardstun' || reason === 'round-change') return MACRO_OUTCOME.interrupted;
+      return outcome.committed ? MACRO_OUTCOME.completed : MACRO_OUTCOME.invalid;
+    },
     status() {
       return plan ? { active: true, macroId: plan.macro, delayBucket: plan.delay,
         elapsedFrames: plan.elapsed, committed: plan.committed, interrupted: false, interruptReason: null } : { ...outcome };

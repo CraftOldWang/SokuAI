@@ -37,16 +37,20 @@ class MacroEncoder(RecurrentEncoder):
             self.self_card_emb = nn.Embedding(CARD_EMBED_VOCAB, CARD_EMBED_DIM, padding_idx=0)
             self.opp_card_emb = nn.Embedding(CARD_EMBED_VOCAB, CARD_EMBED_DIM, padding_idx=0)
 
-    def encode(self, self_x, env_x, self_act, opp_act, h, done_mask, self_cards=None, opp_cards=None):
+    def encode_inputs(self, self_x, env_x, self_act, opp_act, self_cards=None, opp_cards=None):
         if self.has_card_embeddings:
             if self_cards is None or opp_cards is None:
                 raise ValueError("Macro V4 requires both hands of card tokens")
             env_x = torch.cat((env_x, self.self_card_emb(self_cards).flatten(-2),
                                self.opp_card_emb(opp_cards).flatten(-2)), dim=-1)
-        return super().encode(self_x, env_x, self_act, opp_act, h, done_mask)
+        return super().encode_inputs(self_x, env_x, self_act, opp_act)
 
     def encode_observations(self, obs, hidden, resets=None):
         return self.encode(*obs[:4], hidden, resets, *obs[4:])
+
+    def encode(self, self_x, env_x, self_act, opp_act, h, done_mask, self_cards=None, opp_cards=None):
+        z = self.encode_inputs(self_x, env_x, self_act, opp_act, self_cards, opp_cards)
+        return self.encode_recurrent(z, h, done_mask)
 
 
 class MacroGRU(MacroEncoder):
@@ -262,7 +266,9 @@ class Dataset:
         views = [tuple(tensor.numpy() for tensor in unpack(slot)) for slot in host]
         indices_buffer = np.empty(shape, dtype=np.intp)
         last_position_buffer = np.empty((batch_size, 1), dtype=np.intp)
-        copy_stream = torch.cuda.Stream(device=device)
+        if not hasattr(self, "copy_stream") or self.copy_stream.device != device:
+            self.copy_stream = torch.cuda.Stream(device=device)
+        copy_stream = self.copy_stream
         h2d_done = [torch.cuda.Event(), torch.cuda.Event()]
         compute_done = [torch.cuda.Event(), torch.cuda.Event()]
 
@@ -329,7 +335,7 @@ def combined_loss(totals, weight):
     return totals[0] / totals[1].clamp_min(1) + weight * totals[2] / totals[3].clamp_min(1)
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def evaluate(model, data, args, device, shifts):
     model.eval()
     totals = torch.zeros(4, device=device)
@@ -365,8 +371,8 @@ def evaluate(model, data, args, device, shifts):
             "valid_tokens": int(n_macro), "cancel_tokens": n_cancel, "delay_tokens": int(n_delay)}
 
 
-@torch.no_grad()
-def verify_js(model, dataset, model_path, device):
+@torch.inference_mode()
+def verify_js(model, dataset, model_path, device, packed_actor=None):
     own, env, actions, macro, *cards = dataset.parity_sample
     meta = dataset.metadata
     normalized = ((own - meta["self_mean"]) / meta["self_std"], (env - meta["env_mean"]) / meta["env_std"],
@@ -376,9 +382,19 @@ def verify_js(model, dataset, model_path, device):
     expected = model(*(torch.as_tensor(array, device=device).unsqueeze(0) for array in normalized))[:2]
     script = """
         import { readFileSync } from 'node:fs';
-        import { loadModel } from './ml/policy-runtime.mjs';
-        const policy = await loadModel(process.argv[1]);
-        const { own, env, actions, macro, cards } = JSON.parse(readFileSync(0, 'utf8'));
+        import { loadFlatGRUPolicy, loadModel, readPolicyWeights } from './ml/policy-runtime.mjs';
+        const input = readFileSync(0);
+        const end = 4 + input.readUInt32LE(0);
+        const { own, env, actions, macro, cards } = JSON.parse(input.subarray(4, end));
+        let policy;
+        if (end < input.length) {
+          const { model, bytes } = readPolicyWeights(input.subarray(end));
+          const buffer = new SharedArrayBuffer(bytes.length);
+          new Uint8Array(buffer).set(bytes);
+          policy = loadFlatGRUPolicy(model, buffer);
+        } else {
+          policy = await loadModel(process.argv[1]);
+        }
         let h = new Float32Array(policy.hiddenDim);
         const main = [], delays = [];
         for (let i = 0; i < macro.length; i++) {
@@ -390,14 +406,15 @@ def verify_js(model, dataset, model_path, device):
         }
         console.log(JSON.stringify([main, delays]));
     """
+    payload = json.dumps({"own": own.tolist(), "env": env.tolist(), "actions": actions.tolist(),
+                          "macro": macro.tolist(), "cards": [ids.tolist() for ids in cards]}).encode()
     node = subprocess.run(["node", "--input-type=module", "-e", script, str(model_path.resolve())], cwd=ROOT,
-                          input=json.dumps({"own": own.tolist(), "env": env.tolist(), "actions": actions.tolist(),
-                                            "macro": macro.tolist(), "cards": [ids.tolist() for ids in cards]}),
-                          text=True, capture_output=True, check=True)
+                          input=len(payload).to_bytes(4, "little") + payload + (packed_actor or b""),
+                          capture_output=True, check=True)
     exported = json.loads(node.stdout)
     errors = [float(np.abs(torch_logits.squeeze(0).cpu().numpy() - js_logits).max())
               for torch_logits, js_logits in zip(expected, exported, strict=True)]
-    tolerance = 1e-5 if meta.get("feature_version", 2) >= 3 else 1e-4
+    tolerance = 1e-5 if packed_actor or meta.get("feature_version", 2) >= 3 else 1e-4
     if not all(np.isfinite(error) and error <= tolerance for error in errors):
         raise RuntimeError(f"JS parity failed: {errors}")
     return {"steps": len(macro), "macroMaxAbsDiff": errors[0], "delayMaxAbsDiff": errors[1]}
@@ -545,7 +562,10 @@ def main():
         stem = f"youmu_bc_{args.tag}"
     args.out_dir.mkdir(parents=True, exist_ok=True)
     pt, model_path, metrics = (args.out_dir / f"{stem}{suffix}" for suffix in (".pt", ".json", "_metrics.json"))
-    torch.save({**dataset.metadata, "model_state": best_state}, pt)
+    runtime_meta = dict(dataset.metadata)
+    if init is not None and runtime_meta["feature_version"] == 4:
+        runtime_meta["skip_forced_observation"] = True
+    torch.save({**runtime_meta, "model_state": best_state}, pt)
     metadata = macro_json_metadata(dataset.metadata, stem)
     with model_path.open("w", encoding="utf-8") as file:
         json.dump({**metadata, "weights": {key: value.numpy().tolist() for key, value in best_state.items()}},

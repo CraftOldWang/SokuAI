@@ -16,8 +16,10 @@ import { replaySpecialistProfiles, specialistProfiles } from './specialist-drill
 import { getMainstreamOpponentDeck } from './opponent-decks.mjs';
 import { spiritPenalty } from './spirit-economy.mjs';
 import { pressureReward } from './pressure-reward.mjs';
+import { BehaviorObserver, behaviorTotals, counterKeys, opponentCode, rewardIndex, rewardKeys } from './behavior-telemetry.mjs';
 import { episodeRng } from './pressure-episodes.mjs';
 import { trainingDecks } from './youmu-decks.mjs';
+import { loadMacroMatchData } from './macro-match-data.mjs';
 
 test('generic rival samples each mainstream deck for both seats', () => {
   for (const char of [0, 2, 6, 7, 13]) for (const i of [0, 1, 2]) {
@@ -53,6 +55,137 @@ function resetPacket(config) {
   return Buffer.concat([header,msg]);
 }
 
+test('behavior counters follow actual charge, spell contacts, guard exits and receipts', () => {
+  const totals = behaviorTotals(), observer = new BehaviorObserver(totals, 0, true);
+  const counts = key => totals[counterKeys.indexOf(key)];
+  const player = (actionId, sequenceId = 0, spirit = 500) =>
+    ({actionId, sequenceId, currentFrame:0, positionX:0, spirit, characterId:5});
+  const state = (own, opp, slots = []) => ({players:[own, opp], objectManagers:[{slots}]});
+  const cover = {actionId:801, sequenceId:0, customData:[0,0,0,8], collisionLimit:1, collisionType:0};
+  const frame = (from, to, oppFrom, oppTo = oppFrom, slots) =>
+    observer.frame(state(from,player(oppFrom)), state(to,player(oppTo),slots), false);
+  observer.begin();
+  observer.discount = 1;
+  for (const shots of [[], [cover]]) {
+    frame(player(0),player(304),0,0,shots);
+    frame(player(304),player(304,1),0);
+  }
+  assert.equal(counts('charged3ATotal'), 2);
+  assert.equal(counts('uncoveredCharged3A'), 1);
+  for (const id of [603, 604]) {
+    frame(player(0),player(id),0);
+    observer.event({kind:'chip',side:0,actionId:id,amount:9,victimActionId:150});
+    if (id === 604) observer.event({kind:'comboHit',side:0,actionId:id,amount:60});
+    frame(player(id),player(id),150,id === 604 ? 51 : 150);
+    frame(player(id),player(0),0);
+  }
+  assert.equal(counts('spell603_604Total'), 2);
+  assert.equal(counts('spell603_604ChipOnly'), 1);
+  for (const [id, previous, expected] of [[510, 304, 'b236GapCount'], [511, 304, 'c236GapCount'], [415, 307, 'airJ6cGapCount']]) {
+    observer.event({kind:'blockedContact',side:1,actionId:previous});
+    frame(player(previous),player(previous),150);
+    frame(player(previous),player(id),150,150);
+    if (id === 415) {
+      observer.event({kind:'spiritSpent',side:0,actionId:415});
+      observer.event({kind:'spawn',side:0,spawner:{manager:0,handle:1},object:{manager:0,handle:2}},
+        state(player(415),player(150),[{actionId:899, sequenceId:3, customData:[0,0,0], handle:1}]));
+    }
+    frame(player(id),player(id),150,0);
+    observer.event({kind:'blockedContact',side:1,actionId:id === 415 ? 801 : id});
+    if (id === 415) observer.event({kind:'projectileBlocked',side:1,object:{manager:0,handle:2}});
+    frame(player(id),player(id),0,150);
+    assert.equal(counts(expected), 1);
+  }
+  frame(player(214,0,200),player(214),0);
+  frame(player(214,0,199),player(0),0);
+  assert.equal(counts('lowSpiritFlightFrames'), 1);
+  observer.event({kind:'guardCrush',side:0});
+  assert.equal(counts('selfGuardCrushCount'), 1);
+  observer.finish(1, false);
+  observer.begin();
+  observer.finish(2, false);
+  observer.begin();
+  observer.finish(3, false);
+  assert.deepEqual([...totals.slice(0,4)], [3,1,1,1]);
+});
+
+test('behavior wire totals add up to unchanged step reward and drain once', () => {
+  const config = {seed:7, gamma:.997, maxFrames:1, opponent:{type:'lua',difficulty:'normal'}};
+  function run(enabled) {
+    const flags = ['--pipeline-telemetry', ...(enabled ? ['--behavior-telemetry'] : [])];
+    const result = spawnSync(process.execPath,[worker,'1','71',...flags],{
+      input: Buffer.concat([resetPacket(config), Buffer.from([2,0,0,4,4,3])]),
+    });
+    assert.equal(result.status,0,result.stderr.toString());
+    const base = 12 + (77+71+3)*4 + 114;
+    const packet = base + 80 + (enabled ? 2 : 0);
+    const metadata = result.stdout.readUInt32LE(packet + 8);
+    const reward = result.stdout.readFloatLE(packet + 12 + (77+71+2)*4);
+    if (enabled) {
+      const tail = 3 * packet + metadata;
+      const signed = rewardKeys.map((_, i) => result.stdout.readDoubleLE(tail + (counterKeys.length + i) * 8));
+      const wire = (counterKeys.length + 2 * rewardKeys.length) * 8;
+      assert.equal(result.stdout.readUInt16LE(base), opponentCode(5,'lua','normal'));
+      assert.ok(Math.abs(signed.reduce((a,b) => a+b,0) - reward) < 1e-5);
+      const nextTail = tail + wire + packet;
+      assert.equal(nextTail + wire, result.stdout.length);
+      assert.ok(result.stdout.subarray(nextTail).every(x => x === 0));
+    }
+    return {reward, episode:JSON.parse(result.stdout.toString('utf8',2 * packet,2 * packet + metadata))};
+  }
+  assert.deepEqual(run(true), run(false));
+
+  const totals = behaviorTotals(), observer = new BehaviorObserver(totals,0,true);
+  const shaping = pressureReward(0,{guardCrush:.25},undefined,observer);
+  observer.begin();
+  observer.discount = .5;
+  shaping.event({kind:'guardCrush',side:1});
+  assert.equal(shaping.take(),.25);
+  observer.finish(1,false);
+  assert.equal(totals[counterKeys.length + rewardIndex.guardCrush],.125);
+});
+
+test('selective macro match data loads just the requested characters', async () => {
+  const selective = await loadMacroMatchData(new Set([5, 2]));
+  assert.ok(selective.cardTable(2));
+  assert.ok(selective.cardTable(5));
+  assert.equal(selective.cardTable(6), undefined);
+  const duplicate = await loadMacroMatchData([5, 2, 2]);
+  assert.deepEqual(duplicate.actionData(2, 0), selective.actionData(2, 0));
+
+  const all = await loadMacroMatchData(true);
+  assert.ok(Array.from({length:20}, (_, id) => all.cardTable(id)).every(Boolean));
+  const mirror = await loadMacroMatchData(false);
+  assert.ok(mirror.cardTable(5));
+  assert.equal(mirror.cardTable(2), undefined);
+});
+
+test('selective V4 worker produces identical observations and episodes for a seeded matchup', () => {
+  const config = {seed:7, gamma:.997, maxFrames:1, oppChars:[2], opponent:{type:'lua',oppCharId:2}};
+  const input = Buffer.concat([resetPacket(config), Buffer.from([2,0,0,3])]);
+  const payloadBytes = 16 + (MACRO_V4_SELF_DIM + MACRO_V4_ENV_DIM + 3)*4 + 114 + HAND_SLOTS*4;
+  function run(flags) {
+    const result = spawnSync(process.execPath, [worker, '1', String(MACRO_V4_ENV_DIM), ...flags], {input});
+    assert.equal(result.status, 0, result.stderr.toString());
+    assert.equal(result.stdout.subarray(0,4).toString(), 'MCV4');
+    result.stdout.fill(0, payloadBytes + 4, payloadBytes + 12); // Omit step wall time.
+    return result.stdout;
+  }
+  assert.deepEqual(run(['--chars','5,2,5']), run([]));
+});
+
+test('selective worker rejects malformed lists and unloaded character requests', () => {
+  for (const csv of ['', '2,,5', '2,20']) {
+    const result = spawnSync(process.execPath, [worker, '1', '190', '--chars', csv], {input:Buffer.from([3])});
+    assert.equal(result.status, 1);
+    assert.match(result.stderr.toString(), /Invalid --chars/);
+  }
+  const missing = {seed:7, gamma:.997, maxFrames:1, opponent:{type:'lua',oppCharId:6}};
+  const result = spawnSync(process.execPath, [worker, '1', '190', '--chars', '2,5'], {input:resetPacket(missing)});
+  assert.equal(result.status, 1);
+  assert.match(result.stderr.toString(), /Character ID 6 is not loaded in this worker \(loaded: 2,5\)/);
+});
+
 for (const [width,tag,char] of [[71,''],[91,'MCV2'],[91,'MCV2',13]]) test(
   `macro IPC round trip at env width ${width}${char === undefined ? '' : ` for character ${char}`}`, () => {
   const packet = resetPacket({seed:7, gamma:.997, maxFrames:1, opponent:{type:'lua',difficulty:'normal'}});
@@ -70,6 +203,27 @@ for (const [width,tag,char] of [[71,''],[91,'MCV2'],[91,'MCV2',13]]) test(
   assert.equal(episode.p1Char,char);
   assert.equal(episode.snapshot,undefined);
 });
+
+for (const [width,header,self] of [[91,16,77],[102,16,100],[190,16,MACRO_V4_SELF_DIM]]) {
+  test(`opponent character dropout changes only env[71:91] at width ${width}`, () => {
+    const packet = maskOppChar => resetPacket({seed:7, gamma:.997, maxFrames:12, maskOppChar,
+      opponent:{type:'lua',difficulty:'normal',oppCharId:5}});
+    const step = Buffer.from([2,0,0]);
+    const run = spawnSync(process.execPath,[worker,'1',String(width),...(width===91?[]:['true'])],
+      {input:Buffer.concat([packet(false),step,packet(true),step,packet(false),step,Buffer.from([3])])});
+    assert.equal(run.status,0,run.stderr.toString());
+    const bytes = header + (self+width+3)*4 + 114 + (width===190 ? HAND_SLOTS*4 : 0);
+    const start = header + (self+71)*4, end = start+20*4;
+    for (let observation=0; observation<2; observation++) {
+      const original = run.stdout.subarray(observation*bytes,(observation+1)*bytes);
+      const masked = Buffer.from(original);
+      assert.equal(original.readFloatLE(start+5*4),1);
+      masked.fill(0,start,end);
+      assert.deepEqual(run.stdout.subarray((2+observation)*bytes+header,(3+observation)*bytes),masked.subarray(header));
+      assert.deepEqual(run.stdout.subarray((4+observation)*bytes+header,(5+observation)*bytes),original.subarray(header));
+    }
+  });
+}
 
 function openWorker(t, flags = [], width = 102) {
   const child = spawn(process.execPath,[worker,'1',String(width),'true',...flags],{stdio:['pipe','pipe','inherit']});
@@ -107,7 +261,7 @@ test('human BC worker selects the model character and equips its observed deck',
   const model = JSON.parse(await readFile(new URL('../output/ml-models/youmu_bc_gru_v2.json',import.meta.url),'utf8'));
   const path = join(dir,'sakuya.json');
   await writeFile(path, JSON.stringify({...model, charId:2, delay:0}));
-  const {child,response} = openWorker(t,['--human-opp-models',path,'--human-opp-prob','1']);
+  const {child,response} = openWorker(t,['--chars','2,5','--human-opp-models',path,'--human-opp-prob','1']);
   child.stdin.write(resetPacket({seed:3, gamma:1, maxFrames:1, oppChars:[2]}));
   await response();
   child.stdin.write(Buffer.from([2,0,0]));
@@ -160,7 +314,7 @@ test('specialist resets use the matching defender and their own frame horizon', 
 });
 
 test('V4.3 worker starts Iku sparring and restores all three new drill categories', async t => {
-  const {child,response,maskOffset}=openWorker(t,[],MACRO_V4_ENV_DIM);
+  const {child,response,maskOffset}=openWorker(t,['--chars','5,6,13'],MACRO_V4_ENV_DIM);
   async function play(config) {
     child.stdin.write(resetPacket({gamma:1,maxFrames:1,...config}));
     const {body}=await response();

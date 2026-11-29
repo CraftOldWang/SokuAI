@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from render_dashboard import (
-    benchmark_table, chart_data_json, make_page, read_json, summary_cards, timing_labels, training_timing,
+    benchmark_table, chart_data_json, make_page, read_json, read_metrics, summary_cards, timing_labels, training_timing,
 )
 
 
@@ -193,18 +193,28 @@ refresh();
 """
 
 
-def read_snapshot(path):
+def read_snapshot(path, journal=None):
+    sources = (path,) if journal is None else (path, journal)
+
+    def signature():
+        revisions = []
+        for source in sources:
+            try:
+                stat = source.stat()
+            except FileNotFoundError:
+                continue
+            revisions.append((source, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        return revisions
+
     for attempt in range(2):
         try:
-            if path.is_symlink():
+            if any(source.is_symlink() for source in sources):
                 return None
-            before = path.stat()
-            data = read_json(path)
-            after = path.stat()
-            if (before.st_ino, before.st_mtime_ns, before.st_size) == (
-                after.st_ino, after.st_mtime_ns, after.st_size,
-            ):
-                return data, after.st_mtime
+            before = signature()
+            data = read_json(path) if journal is None else read_metrics(path)
+            after = signature()
+            if after and before == after:
+                return data, max(revision[2] for revision in after) / 1e9
         except (OSError, ValueError):
             pass
         if attempt == 0:
@@ -215,14 +225,16 @@ def read_snapshot(path):
 def discover_runs(models_dir, tag=None):
     now = time.time()
     runs = []
-    for path in models_dir.glob(f"*{RUN_SUFFIX}"):
+    paths = {*models_dir.glob(f"*{RUN_SUFFIX}"),
+             *(path.with_suffix(".json") for path in models_dir.glob(f"*{RUN_SUFFIX}l"))}
+    for path in paths:
         # Keep the established short tag if a custom run uses the same name.
-        if not path.name.startswith(RUN_PREFIX) and (models_dir / (RUN_PREFIX + path.name)).is_file():
+        if not path.name.startswith(RUN_PREFIX) and models_dir / (RUN_PREFIX + path.name) in paths:
             continue
         name = path.name.removeprefix(RUN_PREFIX).removesuffix(RUN_SUFFIX)
         if not valid_tag(name) or (tag is not None and name != tag):
             continue
-        snapshot = read_snapshot(path)
+        snapshot = read_snapshot(path, path.with_suffix(".jsonl"))
         if snapshot is None:
             continue
         metrics, mtime = snapshot

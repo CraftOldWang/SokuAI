@@ -27,7 +27,7 @@ function bulletVisible(state, data, side) {
   });
 }
 
-export function measureForensics(replay, data, sides = [0], finalFrame) {
+export function measureForensics(replay, data, sides = [0], finalFrame, observe) {
   const state = initialize(replay,data,{});
   const logs = [0,1].map(() => ({
     counts:counters(), spells:[], strings:[], links:[], origins:new Map(), grazed:new Set(), blocked:new Set(), attack:null,
@@ -63,6 +63,7 @@ export function measureForensics(replay, data, sides = [0], finalFrame) {
     action(n, p, id) {
       if (!active) return;
       const log = logs[p.id], foeLog = logs[1-p.id], foe = state.players[1-p.id];
+      observe?.action(p,id,foe,log.attack,frame,round);
       if (guard(p.actionId) && !guard(id)) {
         clearString(foeLog);
         if (foeLog.link) foeLog.link.guardExit ??= frame;
@@ -105,6 +106,7 @@ export function measureForensics(replay, data, sides = [0], finalFrame) {
       const spirit = victim.pendingSpirit, orbs = victim.pendingOrbs;
       victim.pendingSpirit = victim.pendingOrbs = 0;
       const source = attacker.handle === undefined ? log.attack : log.origins.get(attacker.handle);
+      observe?.block(attacker,target,source,frame,round);
       contact(side,source,true);
       if (attacker.handle === undefined && attacker.actionId === 307 && source && log.link?.start !== source) {
         closeLink(log);
@@ -123,6 +125,11 @@ export function measureForensics(replay, data, sides = [0], finalFrame) {
   const step = stepper(state,data,{event(e) {
     if (!active) return;
     const log = logs[e.side];
+    if (observe) {
+      const sourceLog = logs[e.kind === 'projectileGrazed' ? 1-e.side : e.side];
+      const source = e.object ? sourceLog.origins.get(e.object.handle) : sourceLog.attack;
+      observe.event(e,source,frame,round,state.players);
+    }
     if (e.kind === 'projectileBlocked' && e.object?.manager === 1-e.side) {
       log.counts.bulletBlocks++;
       log.blocked.add(e.object.handle);
@@ -178,6 +185,7 @@ export function measureForensics(replay, data, sides = [0], finalFrame) {
           if (bulletVisible(state,data,1-side)) continue;
           c.farNoBulletFrames++;
           const word = (side === 0 ? replay.player1 : replay.player2).inputWords[index];
+          observe?.farInput(side,word,p.positionX < q.positionX ? 4 : 8);
           const back = p.positionX < q.positionX ? 1 : 2;
           if ((word & 3) === back) {
             c.farNoBulletBack++;

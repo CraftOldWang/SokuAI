@@ -8,10 +8,16 @@ export function persistentMyon(state, side) {
   return state.objectManagers[side].slots.find(o => o?.actionId === 899 && o.customData?.[2] === 0) ?? null;
 }
 
+// 899/5 spawns 801 with parameter 8. 899/2 shares the sprite but uses 15.
+const coverShot = o => o?.actionId === 801 && o.sequenceId === 0 &&
+  o.customData?.[3] === 8 && o.collisionLimit > 0 && o.collisionType === 0;
+
 export function coverShots(state, side) {
-  // 899/5 spawns 801 with parameter 8. 899/2 shares the sprite but uses 15.
-  return state.objectManagers[side].slots.filter(o => o?.actionId === 801 && o.sequenceId === 0 &&
-    o.customData?.[3] === 8 && o.collisionLimit > 0 && o.collisionType === 0);
+  return state.objectManagers[side].slots.filter(coverShot);
+}
+
+export function hasCoverShot(state, side) {
+  return state.objectManagers[side].slots.some(coverShot);
 }
 
 const forecastCache = new WeakMap();

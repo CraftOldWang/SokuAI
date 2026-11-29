@@ -11,6 +11,45 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=lambda _: None)
 
 
+def read_metrics(path):
+    if path.suffix == ".jsonl":
+        path = path.with_suffix(".json")
+    journal = path.with_suffix(".jsonl")
+    try:
+        metrics = read_json(path)
+    except FileNotFoundError:
+        if not journal.is_file():
+            raise
+        metrics = {"arch": "gru_macro", "updates": []}
+    if not journal.is_file():
+        return metrics
+
+    latest = max((row["update"] for row in metrics["updates"]
+                  if isinstance(row, dict) and type(row.get("update")) is int), default=-math.inf)
+    newer = {}
+    try:
+        with journal.open("rb") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line, parse_constant=lambda _: None)
+                except ValueError:
+                    if not line.endswith(b"\n"):
+                        break  # An append may still be in progress.
+                    raise
+                if isinstance(row, dict) and type(row.get("update")) is int and row["update"] > latest:
+                    newer[row["update"]] = row
+    except FileNotFoundError:
+        return metrics  # The trainer may reset the journal when resuming.
+    if newer:
+        rows = [newer[update] for update in sorted(newer)]
+        metrics["updates"].extend(rows)
+        elapsed = metrics.get("elapsedSeconds")
+        if isinstance(elapsed, (float, int)) and math.isfinite(elapsed) and elapsed >= 0:
+            _, _, extra = training_timing({"updates": rows})
+            metrics["elapsedSeconds"] += extra or 0
+    return metrics
+
+
 def display(value, percent=False):
     if value is None:
         return "—"
@@ -82,6 +121,10 @@ def summary_cards(metrics):
         ("Final KL vs BC", display(latest.get("kl")), "Last recorded update"),
         ("Mean macro steps/s" if macro else "Mean FPS", display(sum(fps) / len(fps) if fps else None), "Across recorded updates"),
     ))
+    for label, key in (("Approximate PPO KL", "approxKl"), ("Explained variance", "explainedVariance"),
+                       ("Mean gradient norm", "gradNorm")):
+        if any(row.get(key) is not None for row in updates):
+            cards.append((label, display(latest.get(key)), "Last recorded update"))
     if macro:
         frames = sum(row.get("gameFrames", 0) for row in updates)
         cards.append(("Game frames/s", display(frames / update_total if update_total else None),
@@ -232,6 +275,14 @@ tbody th { font-weight: 500; }
 @@BO3_BENCHMARK@@
 <section id="kpis" class="kpis" aria-label="Training summary">@@CARDS@@</section>
 <section id="charts" class="charts" aria-label="Training charts"></section>
+<section id="pipeline" aria-labelledby="pipeline-title" hidden>
+  <h2 id="pipeline-title">Pipeline Telemetry</h2>
+  <div id="pipeline-charts" class="charts"></div>
+</section>
+<section id="behavior" aria-labelledby="behavior-title" hidden>
+  <h2 id="behavior-title">Policy &amp; Behavior Telemetry</h2>
+  <div id="behavior-charts" class="charts"></div>
+</section>
 <section class="panel benchmark">
   <h2>Arena benchmark vs Lua</h2>
   <div id="benchmark-data">@@BENCHMARK@@</div>
@@ -249,6 +300,9 @@ tbody th { font-weight: 500; }
     <dt>Policy Loss</dt><dd>PPO 裁剪目标的负值，用于更新动作策略。</dd>
     <dt>Value Loss</dt><dd>价值网络预测值与回报目标之间的均方误差。</dd>
     <dt>Clip Fraction</dt><dd>新旧策略的动作概率比超出裁剪区间的样本比例，读右轴。</dd>
+    <dt>Approximate PPO KL</dt><dd>从采样动作估计当前策略相对采样策略的 KL 散度。</dd>
+    <dt>Explained Variance</dt><dd>价值网络对 GAE 回报目标方差的解释比例。目标近乎恒定时留空。</dd>
+    <dt>Gradient Norm</dt><dd>梯度裁剪前的全局 L2 范数，按每次更新显示小批次的均值与最大值。</dd>
     <dt>Performance breakdown &amp; FPS</dt><dd>左轴显示每次更新各环节的耗时（秒）。逐帧模型的 FPS 为环境步数/秒；宏模型分别显示宏决策步/秒与游戏帧/秒。</dd>
     <dt>宏版专项指标</dt><dd>Limit 100 按滚动连段回合计算出圈率。破防、抓逃、反击、抓受身与确反按每次更新的次数统计，削灵读右轴的灵力点数。</dd>
     <dt>宏版 KL</dt><dd>KL(BC || policy) 从 BC 动作分布衡量策略偏移，与 KL(pi || pi_bc) 共用左轴。</dd>
@@ -256,7 +310,7 @@ tbody th { font-weight: 500; }
     <dt>IPC 通信耗时</dt><dd>步进请求到响应的总耗时减去 JS 模拟耗时，最低计为零。JSONL 模式以 Env/IPC 耗时显示两者合计。</dd>
     <dt>推理+GAE耗时</dt><dd>加载观测、运行网络、采样和打包动作、计算 GAE 的耗时。</dd>
     <dt>PPO 更新耗时</dt><dd>PPO 优化的耗时，包含损失计算、反向传播和参数更新。</dd>
-    <dt>更新、重置与其他耗时</dt><dd>更新耗时涵盖采样和优化，截止于优化结束。重置耗时只统计采样期间已结束环境的重置。其他耗时为扣除推理、步进、重置和优化后的剩余时间。</dd>
+    <dt>更新、重置与其他耗时</dt><dd>更新耗时涵盖采样、优化和 JS 权重同步。重置耗时统计采样期间已结束环境的重置。其他耗时为扣除已记录阶段后的剩余时间。</dd>
   </dl>
 </section>
 </main>
@@ -264,11 +318,13 @@ tbody th { font-weight: 500; }
 <script>
 "use strict";
 const charts = document.getElementById("charts");
-const palette = ["#64dcf4", "#fbb979", "#c5a7ff", "#8ae8a9", "#f47c9e", "#f5e38d", "#82a6fc"];
+const pipelineCharts = document.getElementById("pipeline-charts");
+const behaviorCharts = document.getElementById("behavior-charts");
+const palette = ["#64dcf4", "#fbb979", "#c5a7ff", "#8ae8a9", "#f47c9e", "#f5e38d", "#82a6fc", "#e0e5ed", "#ffa87e", "#83bd97"];
 const axes = {left: 98, right: 606, top: 38, bottom: 238};
 
 function series(key, label, color, side = "left", percent = false) {
-  return {key, label, color: palette[color], side, percent};
+  return {key, label, color: palette[color] ?? `hsl(${color * 137.5 % 360} 82% 70%)`, side, percent};
 }
 
 function chartConfigs(updates, baseline, arch) {
@@ -313,6 +369,16 @@ function chartConfigs(updates, baseline, arch) {
       ],
     },
   ];
+  const diagnostics = [
+    {title: "Approximate PPO KL", left: "KL", floor: 0, series: [series("approxKl", "Approximate KL", 0)]},
+    {title: "Explained variance", left: "Explained variance", series: [series("explainedVariance", "Explained variance", 2)]},
+    {title: "Gradient norm before clipping", left: "L2 norm", floor: 0,
+     series: [series("gradNorm", "Mean norm", 0), series("maxGradNorm", "Maximum norm", 1)]},
+  ];
+  for (const config of diagnostics) {
+    config.series = config.series.filter(line => updates.some(row => Number.isFinite(row[line.key])));
+    if (config.series.length) configs.push(config);
+  }
   if (macro || updates.some(row => Number.isFinite(row.rolloutEnvSec) || Number.isFinite(row.ppoUpdateSec))) {
     const envSeries = macro ? [series("rolloutJsSimSec", "Mean worker simulation", 0),
                                series("rolloutEnvSec", "Parent send and receive", 1)]
@@ -399,8 +465,83 @@ function axisLabel(value) {
   return String(Number(value.toPrecision(3)));
 }
 
-function drawChart(config, updates, chartIndex) {
-  const panel = element(charts, "article", "panel");
+function pipelineConfigs(updates) {
+  const lines = (path, fields, start = 0, side = "left") => fields.map(([key, label], i) =>
+    series("pipeline." + path + "." + key, label, i + start, side));
+  const configs = [
+    {title: "Python Update Phase Breakdown", left: "ms per update", floor: 0,
+     series: lines("pythonBreakdownMs", [["ipcMs", "IPC"], ["packMs", "Pack observations"],
+       ["onlineInferMs", "Online inference"], ["postRolloutMs", "Post rollout"], ["waitWorkerMs", "Wait for workers"],
+       ["resetMs", "Reset"], ["ppoUpdateMs", "PPO update"], ["otherMs", "Other"],
+       ["weightSyncMs", "Weight sync"], ["rolloutSleepMs", "Rollout sleep"]])},
+    {title: "Worker Internal Breakdown", left: "ms per worker per update", floor: 0,
+     series: lines("workerBreakdownMs", [["simStepMs", "Simulation"], ["p1MaskMs", "P1 mask"], ["p2MaskMs", "P2 mask"],
+       ["p2NnMs", "P2 neural forward"], ["p2OtherMs", "P2 other"], ["obsRewardMs", "Observation and reward"],
+       ["workerOtherMs", "Worker other"], ["p1NnMs", "P1 neural inference and sampling"]])},
+    {title: "Worker Step Tail Latency", left: "ms", right: "Rows per inference call", floor: 0, series: [
+      ...lines("workerStepTailMs", [["p50", "p50"], ["p95", "p95"], ["p99", "p99"], ["max", "Max"]]),
+      ...lines("stragglerMs", [["gapMs", "Straggler gap"]], 4),
+      ...lines("inferBatch", [["mean", "Mean inference batch"]], 5, "right")
+        .filter(line => updates.some(row => valueAt(row, line) > 0)),
+    ]},
+    {title: "System Resources", left: "MiB", right: "GC pause (ms) / write (KiB)", floor: 0, series: [
+      ...lines("resources", [["nodeRssMb", "Node RSS"], ["pythonRssMb", "Python RSS"],
+        ["sysAvailRamMb", "Available RAM"], ["cudaReservedMb", "CUDA reserved"]]),
+      ...lines("nodeGc", [["pauseMs", "Node GC pause"]], 4, "right"),
+      ...lines("resources", [["diskWrittenKb", "Metrics written"]], 5, "right"),
+    ]},
+  ];
+  for (const config of configs) {
+    config.series = config.series.filter(line => updates.some(row => valueAt(row, line) !== null));
+    if (!config.series.some(line => line.side === "right")) delete config.right;
+  }
+  return configs.filter(config => config.series.length);
+}
+
+function behaviorConfigs(updates) {
+  const keys = path => [...new Set(updates.flatMap(row => Object.keys(row.behavior?.[path] ?? {})))].sort();
+  const opponents = keys("byOpponent");
+  const opponentsChart = (field, title) => ({title, left: "%", leftRange: [0, 100],
+    series: opponents.map((key, i) => ({
+      ...series(`behavior.byOpponent.${key}.${field}`, key, i, "left", true),
+      macroKey: field === "top2ActionShare" ? key : undefined,
+    })),
+  });
+  const habits = (key, label, i, side = "left", percent = false) =>
+    series(`behavior.badHabits.${key}`, label, i, side, percent);
+  const configs = [
+    opponentsChart("winRate", "Per-Opponent Win Rate"),
+    opponentsChart("maskedEntropyNorm", "Per-Opponent Masked Entropy"),
+    opponentsChart("top2ActionShare", "Per-Opponent Top-2 Action Share"),
+    {title: "Live Bad-Habit Guardrails", left: "Count per update", right: "Ratio (%)", floor: 0, series: [
+      habits("uncoveredCharged3A", "Uncovered charged 3A", 0),
+      habits("spell603_604ChipOnly", "603/604 chip only", 1),
+      habits("airJ6cGapCount", "j.6A → j.6C gaps", 2),
+      habits("selfGuardCrushCount", "Self guard crush", 3),
+      habits("c236ToB236Ratio", "236C as % of 236B starts", 4, "right", true),
+      habits("lowSpiritFlightFrameFrac", "Low-spirit flight frames", 5, "right", true),
+    ]},
+    {title: "Macro Execution Health", left: "%", leftRange: [0, 100],
+      series: [["completed", "Completed"], ["interrupted", "Interrupted"], ["invalidCancel", "Invalid cancel"]]
+        .map(([key, label], i) => series(`behavior.macroHealth.${key}Rate`, label, i, "left", true))},
+    {title: "PPO & BC KL", left: "Approximate PPO KL", right: "BC KL", floor: 0, series: [
+      series("behavior.global.ppoApproxKl", "PPO", 0),
+      series("behavior.global.bcPriorKl", "Policy → BC", 1, "right"),
+      series("behavior.global.bcForwardKl", "BC → policy", 2, "right"),
+    ]},
+    {title: "Reward Component Absolute Shares", left: "%", leftRange: [0, 100],
+      series: keys("rewardShares").filter(key => updates.some(row => row.behavior?.rewardShares?.[key]?.absoluteShare > 0))
+        .map((key, i) => series(`behavior.rewardShares.${key}.absoluteShare`, key, i, "left", true))},
+  ];
+  for (const config of configs) {
+    config.series = config.series.filter(line => updates.some(row => valueAt(row, line) !== null));
+    if (!config.series.some(line => line.side === "right")) delete config.right;
+  }
+  return configs.filter(config => config.series.length);
+}
+
+function drawChart(config, updates, chartIndex, container = charts) {
+  const panel = element(container, "article", "panel");
   element(panel, "h2", "", config.title);
   const keys = element(panel, "div", "chart-keys");
   const baselines = config.baselines ?? [];
@@ -515,6 +656,8 @@ function drawChart(config, updates, chartIndex) {
       let label = "—";
       if (value !== null) {
         label = line.percent ? Number(value.toPrecision(15)) + "%" : String(value);
+        const macros = row.behavior?.byOpponent?.[line.macroKey]?.top2Macros;
+        if (line.macroKey && macros?.length) label += " (macro IDs " + macros.join(", ") + ")";
       }
       element(tooltip, "div", "", line.label + ": " + label);
     }
@@ -558,15 +701,26 @@ function drawChart(config, updates, chartIndex) {
 }
 
 function renderCharts(updates, baseline, arch, preserve = false) {
-  const previous = preserve ? [...charts.querySelectorAll("svg")] : [];
+  const containers = [charts, pipelineCharts, behaviorCharts];
+  const previous = preserve ? containers.flatMap(container => [...container.querySelectorAll("svg")]) : [];
   const focused = previous.indexOf(document.activeElement);
   const active = previous.map(svg => svg.dataset.activeUpdate);
-  charts.replaceChildren();
-  chartConfigs(updates, baseline, arch).forEach((config, index) => {
-    const chart = drawChart(config, updates, index);
+  for (const container of containers) container.replaceChildren();
+  const normal = chartConfigs(updates, baseline, arch);
+  const pipelineRows = updates.filter(row => row.pipeline);
+  const pipeline = pipelineConfigs(pipelineRows);
+  const behaviorRows = updates.filter(row => row.behavior);
+  const behavior = behaviorConfigs(behaviorRows);
+  document.getElementById("pipeline").hidden = !pipeline.length;
+  document.getElementById("behavior").hidden = !behavior.length;
+  const groups = [[normal, updates, charts], [pipeline, pipelineRows, pipelineCharts],
+    [behavior, behaviorRows, behaviorCharts]];
+  groups.flatMap(([configs, rows, container]) => configs.map(config => ({config, rows, container})))
+    .forEach(({config, rows, container}, index) => {
+    const chart = drawChart(config, rows, index, container);
     if (!chart) return;
     if (index === focused) chart.svg.focus({preventScroll: true});
-    const selected = updates.findIndex(row => String(row.update) === active[index]);
+    const selected = rows.findIndex(row => String(row.update) === active[index]);
     if (selected >= 0) chart.show(selected);
     else if (index === focused) chart.hide();
   });
@@ -592,7 +746,7 @@ def chart_data_json(chart_data):
 
 
 def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None):
-    metrics = read_json(metrics_path if metrics_path is not None else models_dir / f"youmu_{tag}_metrics.json")
+    metrics = read_metrics(metrics_path if metrics_path is not None else models_dir / f"youmu_{tag}_metrics.json")
     evaluations = {}
     for name in dict.fromkeys(("v0", "v01", "ppo_v1")):
         path = models_dir / f"eval_vs_lua_{name}.json"

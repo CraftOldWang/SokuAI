@@ -1,3 +1,5 @@
+import { rewardIndex } from './behavior-telemetry.mjs';
+
 export const remiliaCategories = Object.freeze(['remilia_22b_defense', 'remilia_564_punish']);
 export const replaySpecialistProfiles = Object.freeze({
   tech_catch:'tech_reactive', guard_crush:'iron_turtle', whiff_punish:'defense-sparring'
@@ -45,7 +47,7 @@ export function techDefense({rng, response, forward}) {
 
 // One bonus per actual tech, or per original whiff. Trading, blocking or
 // leaving the original recovery closes the clean punish opportunity.
-export function specialistDrill(initial,side,category,{techCatchBonus=0,punishBonus=0}) {
+export function specialistDrill(initial,side,category,{techCatchBonus=0,punishBonus=0}, observer) {
   if (![techCatchBonus,punishBonus].every(n=>Number.isFinite(n) && n>=0)) throw Error('Invalid specialist bonus');
   const start=initial.frame, original=initial.players[1-side].actionId;
   const rebound=remiliaCategories.includes(category);
@@ -66,6 +68,7 @@ export function specialistDrill(initial,side,category,{techCatchBonus=0,punishBo
     if (category==='tech_catch' && techCandidate(p) && inAirTech(q)) tech=after.frame;
     if (hit && after.frame>tech && after.frame-tech<=45) {
       stats.techCatches++; tech=-Infinity; reward+=techCatchBonus;
+      if (observer?.active) observer.reward(rewardIndex.techCatch, techCatchBonus);
     }
     if (rebound && category===remiliaCategories[0] && p.actionId===560 && q.actionId===564) {
       punishOpen=blocked22b && !taken;
@@ -73,6 +76,7 @@ export function specialistDrill(initial,side,category,{techCatchBonus=0,punishBo
     const target=rebound ? 564 : original;
     if (punishOpen && !taken && hit && victim===target && (rebound || !blocked && after.frame-start<=35)) {
       stats.cleanPunishes++; reward+=punishBonus;
+      if (observer?.active) observer.reward(rewardIndex.punish, punishBonus);
     }
     if (taken || !rebound && blocked || hit || q.actionId!==target ||
         !rebound && p.actionId===target && q.currentFrame<p.currentFrame) punishOpen=false;

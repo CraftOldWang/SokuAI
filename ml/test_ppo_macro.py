@@ -12,9 +12,51 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
+import numpy as np
 
-from train_ppo_macro import (Opponents, YoumuMacroGRUNet, args_for_run, bc_forward_kl, delay_logits,
-                             episode_config, masked_log_probs)
+from behavior_telemetry import COUNTER_KEYS, REWARD_KEYS, WIRE, masked_entropy_norm, summarize_behavior
+from pipeline_telemetry import summarize
+from train_ppo_macro import (Opponents, TrainingMetrics, YoumuMacroGRUNet, approximate_kl, args_for_run, bc_forward_kl,
+                             delay_logits, episode_config, explained_variance, masked_log_probs,
+                             node_worker_command)
+
+
+class BehaviorTelemetryTest(unittest.TestCase):
+    def test_normalized_entropy_masks_singletons_and_illegal_logits(self):
+        logits = torch.tensor([[99., 0., 0.], [99., 99., 0.], [99., math.log(3), 0.]])
+        legal = torch.tensor([[False, True, True], [False, False, True], [False, True, True]])
+        result = masked_entropy_norm(masked_log_probs(logits, legal), legal)
+        self.assertAlmostEqual(result[0].item(), 1.)
+        self.assertTrue(math.isnan(result[1]))
+        self.assertAlmostEqual(result[2].item(), -(.75 * math.log(.75) + .25 * math.log(.25)) / math.log(2), places=6)
+
+    def test_opponents_top_two_and_absolute_reward_shares(self):
+        totals = np.zeros(WIRE.size // 8)
+        totals[:4] = [8, 6, 1, 1]
+        totals[len(COUNTER_KEYS):len(COUNTER_KEYS) + 2] = [8, -4]
+        totals[len(COUNTER_KEYS) + len(REWARD_KEYS):][:2] = [8, 12]
+        masks = np.array([np.nan, 1., .5, .5, np.nan, .4, .8, .6])
+        opponents = np.array([25, 25, 25, 25, 45, 45, 45, 45])
+        actions = np.array([0, 4, 4, 6, 0, 7, 8, 9])
+        episodes = [dict(oppCharId=5, pool="lua", winner="neural_p1", dmgDealt=95, dmgTaken=20)]
+        behavior = summarize_behavior(opponents, actions, masks, np.arange(8), np.arange(8)/2, episodes,
+                                      totals, {"approxKl": .01, "kl": .1, "bcForwardKl": .2})
+        lua = behavior["byOpponent"]["5:lua"]
+        self.assertEqual((lua["episodes"], lua["winRate"], lua["meanDmgDiff"], lua["steps"]), (1, 1., 75., 4))
+        self.assertEqual(lua["top2Macros"], [4, 6])
+        self.assertEqual(lua["top2ActionShare"], 1.)
+        self.assertAlmostEqual(lua["maskedEntropyNorm"], 2/3, places=6)
+        self.assertEqual(lua["explainedVariance"], .75)
+        anchor = behavior["byOpponent"]["5:anchor"]
+        self.assertIsNone(anchor["winRate"])
+        self.assertEqual(anchor["top2Macros"], [7, 8])
+        self.assertAlmostEqual(anchor["top2ActionShare"], 2/3, places=6)
+        self.assertEqual(behavior["global"]["top2ActionShare"], .5)
+        self.assertEqual(behavior["macroHealth"]["invalidCancelRate"], .125)
+        shares = behavior["rewardShares"]
+        self.assertEqual(shares["damageTaken"], {"signedMean": -.5, "absoluteShare": .6})
+        self.assertAlmostEqual(sum(part["absoluteShare"] for part in shares.values()), 1.)
+        self.assertAlmostEqual(sum(part["signedMean"] for part in shares.values()), .5)
 
 
 class ForwardKLTest(unittest.TestCase):
@@ -50,6 +92,35 @@ class EpisodeConfigTest(unittest.TestCase):
             args.all_chars = True
             return args
 
+    def test_node_v8_pool_size_is_a_node_cli_flag(self):
+        for flags, expected, entry in (
+            ((), [], "rl-env-worker-macro.mjs"),
+            (("--worker-mode", "threads"), ["--v8-pool-size=0"], "rl-env-worker-pool.mjs"),
+            (("--worker-mode", "threads", "--node-v8-pool-size", "8"), ["--v8-pool-size=8"], "rl-env-worker-pool.mjs"),
+            (("--node-v8-pool-size", "2"), ["--v8-pool-size=2"], "rl-env-worker-macro.mjs"),
+        ):
+            with self.subTest(flags=flags):
+                command = node_worker_command(self.args(*flags))
+                self.assertEqual(command[:-1], ["node", *expected])
+                self.assertEqual(Path(command[-1]).name, entry)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.args("--node-v8-pool-size", "-1")
+        with patch("train_ppo_macro.torch.load", return_value={"args": {"worker_mode": "threads"}}):
+            self.assertEqual(node_worker_command(self.args("--resume-ckpt", "old.pt"))[1], "--v8-pool-size=0")
+            command = node_worker_command(self.args("--resume-ckpt", "old.pt", "--worker-mode", "processes"))
+            self.assertEqual(len(command), 2)
+
+    def test_dropout_resume_override_and_episode_draw(self):
+        with patch("train_ppo_macro.torch.load", return_value={"args": {"opp_char_dropout": .75}}):
+            self.assertEqual(self.args("--resume-ckpt", "old.pt").opp_char_dropout, .75)
+            args = self.args("--resume-ckpt", "old.pt", "--opp-char-dropout", ".25")
+        self.assertEqual(args.opp_char_dropout, .25)
+        pool = Opponents(args, Path("selfplay.json"))
+        masks = [episode_config(args, pool, seed, 190)["maskOppChar"] for seed in range(256)]
+        self.assertTrue(45 <= sum(masks) <= 85)
+        args.opp_char_dropout = 0
+        self.assertNotIn("maskOppChar", episode_config(args, pool, 7, 190))
+
     def test_defense_sparring_samples_every_requested_character(self):
         chars = (0, 2, 3, 5, 6, 7, 9, 13, 14, 17, 18)
         for allowed in ((13,), chars):
@@ -58,6 +129,38 @@ class EpisodeConfigTest(unittest.TestCase):
             sampled = [episode_config(args, pool, seed, 102)['opponent'] for seed in range(128)]
             self.assertEqual({row['type'] for row in sampled}, {'defense-sparring'})
             self.assertEqual({row['oppCharId'] for row in sampled}, set(allowed))
+
+    def test_worker_character_union_includes_all_pool_and_model_characters(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fixtures = {
+                "pressure": {"snapshots": [{"opponent": 2}, {"opponent": 3, "p1": 4, "p2": 2}]},
+                "combo": {"targetChar": 0, "snapshots": [{"opponent": 7, "p2": {"characterId": 8}}]},
+                "specialist": {"snapshots": [{"opponent": 6, "p1": {"charId": 9}}]},
+                "anchor": {"charId": 13},
+                "human": {"arch": "gru", "featureVersion": 2, "selfDim": 61, "envDim": 71, "delay": 0, "charId": 18},
+            }
+            paths = {name: root / f"{name}.json" for name in fixtures}
+            for name, content in fixtures.items():
+                paths[name].write_text(json.dumps(content))
+            args = self.args("--p1-char", "0", "--opp-chars", "2,11", "--snapshot-ratio", ".2",
+                             "--snapshot-pool", str(paths["pressure"]), "--combo-pool", str(paths["combo"]),
+                             "--specialist-pool", str(paths["specialist"]), "--anchor-models", str(paths["anchor"]),
+                             "--human-opp-models", str(paths["human"]))
+            pool = Opponents(args, Path("selfplay.json"))
+            self.assertEqual(pool.snapshot_chars, (2,))
+            self.assertEqual(pool.worker_chars(), (0, 2, 3, 4, 6, 7, 8, 9, 11, 13, 18))
+
+    def test_worker_character_defaults_and_invalid_snapshot_id(self):
+        args = self.args()
+        args.all_chars = False
+        pool = Opponents(args, Path("selfplay.json"))
+        self.assertEqual(pool.worker_chars(), (5,))
+        with tempfile.TemporaryDirectory() as folder:
+            args.specialist_pool = Path(folder) / "specialist.json"
+            args.specialist_pool.write_text('{"snapshots":[{"opponent":20}]}')
+            with self.assertRaisesRegex(ValueError, "Invalid opponent character ID 20"):
+                pool.worker_chars()
 
     def test_legacy_seeds_and_v3_deck_overrides(self):
         args = self.args("--lua-prob", "0")
@@ -169,6 +272,7 @@ ppo.main()
                 self.assertEqual({int(v["step"]) for v in ckpt["optimizer"]["state"].values()}, {1})
                 report = json.loads((out / "youmu_signal_metrics.json").read_bytes())
                 self.assertEqual((len(report["updates"]), report["cleanWorkerShutdown"]), (1, 1))
+                self.assertEqual(json.loads((out / "youmu_signal_metrics.jsonl").read_bytes()), report["updates"][0])
 
     def test_resume_with_changed_workers_and_output_tag(self):
         root = Path(__file__).resolve().parents[1]
@@ -200,7 +304,7 @@ print(json.dumps([sleeps, timers]))
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-1200:])
                 return json.loads(result.stdout.splitlines()[-1])
 
-            suffixes = (".pt", ".json", "_resume.pt", "_metrics.json")
+            suffixes = (".pt", ".json", "_resume.pt", "_metrics.json", "_metrics.jsonl")
             run("--out-dir", out, "--out-tag", "original", "--device", "cpu", "--torch-threads", "1",
                 "--gpu-mem-fraction", ".40", "--num-envs", "6", "--envs-per-worker", "3", "--rollout-steps", "1",
                 "--chunk-len", "1", "--max-frames", "1", "--ppo-epochs", "1", "--minibatch-chunks", "16",
@@ -226,6 +330,8 @@ print(json.dumps([sleeps, timers]))
             report = json.loads((fork / "youmu_quieter_metrics.json").read_bytes())
             self.assertEqual((report["tag"], report["numEnvs"], report["cleanWorkerShutdown"]), ("quieter", 3, 1))
             latest = report["updates"][-1]
+            self.assertEqual([row["update"] for row in report["updates"]], [1, 2])
+            self.assertEqual(json.loads((fork / "youmu_quieter_metrics.jsonl").read_bytes()), latest)
             self.assertEqual((latest["poolSize"], latest["macroSteps"]), (1, 3))
             self.assertEqual(sleeps, [.002] * latest["rolloutInferCalls"])
             self.assertEqual(timers, [True])
@@ -267,6 +373,9 @@ print(json.dumps([sleeps, timers]))
             resume = out / "youmu_specialist_smoke_resume.pt"
             first = torch.load(resume, map_location="cpu", weights_only=False)
             self.assertEqual(first["update"], 2)
+            journal = out / "youmu_specialist_smoke_metrics.jsonl"
+            with journal.open("ab") as stream:
+                stream.write(b'{"update":3,"abandoned":true}\n{"update":4')
             run = subprocess.run([*cmd[:2], "--resume-ckpt", str(resume), "--updates", "4"], cwd=root,
                                  env={**os.environ, "PYTHONIOENCODING": "utf-8", "OMP_NUM_THREADS": "1",
                                       "MKL_NUM_THREADS": "1"}, capture_output=True, encoding="utf-8", timeout=240)
@@ -280,6 +389,7 @@ print(json.dumps([sleeps, timers]))
             report = json.loads((out / "youmu_specialist_smoke_metrics.json").read_text())
             self.assertEqual(report["updates"], json.loads(json.dumps(saved["updates"])))
             self.assertEqual([u["update"] for u in report["updates"]], [1, 2, 3, 4])
+            self.assertEqual([json.loads(line) for line in journal.read_bytes().splitlines()], report["updates"][2:])
             for row in report["updates"]:
                 self.assertTrue(all(math.isfinite(row[k]) for k in ("policyLoss", "valueLoss", "kl", "bcForwardKl")))
             for suffix in ("", "_final"):
@@ -287,6 +397,243 @@ print(json.dumps([sleeps, timers]))
                 subprocess.run(["node", "--input-type=module", "-e",
                                 "import {loadModel} from './ml/policy-runtime.mjs'; await loadModel(process.argv[1]);",
                                 str(path)], cwd=root, check=True, timeout=30)
+
+
+class TrainingMetricsTest(unittest.TestCase):
+    def test_pipeline_metrics_count_append_and_all_snapshot_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "metrics.json"
+            report = {"updates": [{"update": 1, "name": "試合"}]}
+            with TrainingMetrics(path) as metrics:
+                metrics.initialize(report, resuming=True)
+                previous = {"update": 2, "pipeline": {"resources": {"diskWrittenKb": 0.}}}
+                latest = {"update": 3, "pipeline": {"resources": {"diskWrittenKb": 0.}}}
+                metrics.append(previous, 2, 3)
+                first_line = metrics.journal.read_bytes()
+                self.assertEqual(previous["pipeline"]["resources"]["diskWrittenKb"] * 1024, len(first_line))
+                metrics.append(latest, 3, 4)
+                journal_size = metrics.journal.stat().st_size - len(first_line)
+                metrics.sync()
+                first_sync_size = path.stat().st_size
+                report["cleanWorkerShutdown"] = 2
+                metrics.sync()
+                expected = journal_size + first_sync_size + path.stat().st_size + 2 * metrics.disk_field_width
+                self.assertEqual(latest["pipeline"]["resources"]["diskWrittenKb"] * 1024, expected)
+                lines = metrics.journal.read_bytes().splitlines()
+                self.assertEqual(list(map(json.loads, lines)), json.loads(path.read_bytes())["updates"][1:])
+
+    def test_pipeline_phase_totals_batch_quantiles_worker_tail_and_gc(self):
+        timing = dict.fromkeys(("ipc", "pack", "online", "post", "receive", "reset", "ppo"), .125)
+        samples = [
+            [(8., 1., 1., 0., 1., 1., 1., 1., 2., 1., .25), (12., 2., 2., 0., 2., 2., 2., 1., 1., 0., 0.)],
+            [(4., 1., 0., 0., 0., 0., 0., 1., 2., 0., 0.), (8., 1., 1., 0., 1., 1., 1., 1., 2., 2., .75)],
+        ]
+        row = summarize(1000, timing, [6, 12, 6, 18], samples, 16, {}, (2, .5))
+        self.assertEqual(sum(row["pythonBreakdownMs"].values()), 1000)
+        self.assertEqual(row["pythonBreakdownMs"]["otherMs"], 125)
+        self.assertEqual(sum(row["workerBreakdownMs"].values()), 16)
+        self.assertEqual(row["workerBreakdownMs"]["workerOtherMs"], 3.5)
+        self.assertAlmostEqual(row["inferBatch"]["p95"], 17.1)
+        self.assertEqual({key: value for key, value in row["inferBatch"].items() if key != "p95"},
+                         {"calls": 4, "mean": 10.5, "p50": 9., "max": 18})
+        self.assertEqual(row["workerStepTailMs"]["p50"], 8.)
+        self.assertEqual(row["workerStepTailMs"]["count"], 4)
+        self.assertAlmostEqual(row["workerStepTailMs"]["p99"], 11.88)
+        self.assertEqual(row["stragglerMs"], {"gapMs": 4., "spreadMs": 8., "minWorkerMs": 12.,
+                                             "meanWorkerMs": 16., "maxWorkerMs": 20.})
+        self.assertEqual(row["nodeGc"], {"count": 5, "pauseMs": 1.5})
+
+    def test_steady_append_writes_exactly_one_line_and_interrupt_syncs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run_metrics.json"
+            journal = path.with_suffix(".jsonl")
+            matchup = dict.fromkeys(range(20), {"episodes": 35, "winRate": 0.641025641, "distinctMacros": 12})
+            timings = dict.fromkeys(("pack", "inference", "send", "receive", "reset", "ppo", "other"), 1.12345678)
+            events = dict.fromkeys(("guardCrush", "spiritDamage", "techCatches", "cleanPunishes", "lowSpiritFlight",
+                                    "pressureReset", "selfCrush", "cornerPressure", "specialistEpisode"), 123)
+            history = [{"update": i, "oppCharId": matchup, "pool": matchup, "timingBreakdown": timings,
+                        "pressureEvents": events} for i in range(1, 361)]
+            report = {"arch": "gru_macro", "updates": history, "selectedUpdate": 360, "elapsedSeconds": 6800}
+            stats = {**history[-1], "update": 361, "updateSec": 19}
+            expected = (json.dumps(stats, separators=(",", ":")) + "\n").encode()
+
+            with self.assertRaises(KeyboardInterrupt), TrainingMetrics(path) as metrics:
+                metrics.initialize(report, resuming=True)
+                before = path.read_bytes(), path.stat().st_mtime_ns
+                with patch("train_ppo_macro.json_atomic") as atomic:
+                    metrics.append(stats, 361, 6819)
+                    atomic.assert_not_called()
+                self.assertEqual(journal.read_bytes(), expected)
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+                self.assertLess(len(expected), 4096)
+                self.assertGreater(len(before[0]), 1_500_000)
+                raise KeyboardInterrupt
+            self.assertEqual(path.read_bytes(), json.dumps(report, indent=2).replace("\n", os.linesep).encode())
+            self.assertEqual(len(json.loads(path.read_bytes())["updates"]), 361)
+
+    def test_training_syncs_on_best_periodic_and_final_exports(self):
+        root = Path(__file__).resolve().parents[1]
+        script = """
+import json, os, sys, torch
+sys.path.insert(0, 'ml')
+import train_ppo_macro as ppo
+from pathlib import Path
+out = Path(sys.argv[1])
+path = out / 'youmu_sync_metrics.json'
+journal = path.with_suffix('.jsonl')
+collect, atomic, checkpoint = ppo.collect_rollout, ppo.json_atomic, ppo.write_checkpoint
+rollouts, events = 0, []
+def rows():
+    return [json.loads(line) for line in journal.read_bytes().splitlines()]
+def rollout(*args):
+    global rollouts
+    rollouts += 1
+    if rollouts == 2:
+        assert not path.exists()
+        assert len(rows()) == 1
+    if rollouts == 4:
+        assert json.loads(path.read_bytes())['updates'] == rows()
+    episodes, elapsed, calls = collect(*args)
+    if rollouts == 2:
+        episodes += [dict(episodes[0], opponentType='lua', snapshot=False)] * 20
+    return episodes, elapsed, calls
+def export(directory, name, *args):
+    checkpoint(directory, name, *args)
+    events.append((name, len(rows())))
+def sync(target, payload, *args):
+    atomic(target, payload, *args)
+    if target == path:
+        update = len(payload['updates'])
+        assert json.loads(path.read_bytes())['updates'] == rows()
+        assert json.loads(path.read_bytes()) == json.loads(json.dumps(payload))
+        if update == 3:
+            saved = torch.load(out / 'youmu_sync_resume.pt', weights_only=False)
+            assert saved['update'] == 3
+            assert json.loads(json.dumps(saved['updates'])) == rows()
+        events.append(('metrics', update))
+ppo.collect_rollout, ppo.json_atomic, ppo.write_checkpoint = rollout, sync, export
+sys.argv = ['train_ppo_macro.py', '--out-dir', str(out), '--out-tag', 'sync', '--device', 'cpu',
+            '--torch-threads', '1', '--num-envs', '1', '--envs-per-worker', '1',
+            '--rollout-steps', '1', '--chunk-len', '1', '--max-frames', '1', '--updates', '4',
+            '--checkpoint-interval', '3', '--ppo-epochs', '1']
+ppo.main()
+assert events == [('youmu_sync', 2), ('metrics', 2), ('metrics', 3),
+                  ('youmu_sync_final', 4), ('youmu_sync', 4), ('metrics', 4)], events
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            run = subprocess.run([sys.executable, "-c", script, directory], cwd=root,
+                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"}, capture_output=True,
+                                 encoding="utf-8", timeout=90)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout[-1500:])
+
+
+class PPOHealthTest(unittest.TestCase):
+    def test_approximate_kl_is_the_schulman_estimator(self):
+        ratios = torch.tensor([.5, 1., 2.])
+        expected = ((ratios - 1) - ratios.log()).mean()
+        torch.testing.assert_close(approximate_kl(ratios.log()), expected)
+        self.assertEqual(approximate_kl(torch.zeros(4)).item(), 0)
+        self.assertGreaterEqual(approximate_kl(torch.tensor([-1e-7, 1e-7])).item(), 0)
+
+    def test_explained_variance_handles_constant_and_negative_cases(self):
+        returns = torch.tensor([[0., 1.], [2., 3.]])
+        self.assertEqual(explained_variance(returns, returns + 1), 1)
+        self.assertEqual(explained_variance(returns, torch.zeros_like(returns)), 0)
+        self.assertEqual(explained_variance(returns, -returns), -3)
+        self.assertIsNone(explained_variance(torch.tensor([1.]), torch.tensor([2.])))
+        self.assertIsNone(explained_variance(torch.tensor([0., 1e-7]), torch.zeros(2)))
+
+    def test_cpu_rollout_matches_training_device_and_preserves_ppo_updates(self):
+        self.assertEqual(EpisodeConfigTest.args().rollout_infer_device, "same")
+        self.assertEqual(EpisodeConfigTest.args("--rollout-infer-device", "cpu").rollout_infer_device, "cpu")
+        root = Path(__file__).resolve().parents[1]
+        script = """
+import json, math, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, 'ml')
+import torch
+import train_ppo_macro as ppo
+
+out = Path(sys.argv[1])
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+torch.set_num_threads(2)
+sample, masked, clip, optimize = (ppo.sample_rollout_actions, ppo.masked_log_probs,
+                                  torch.nn.utils.clip_grad_norm_, ppo.optimize)
+
+def shared_draw(probs, count):
+    assert count == 1
+    # Feed both devices the same uniform draw for a masked categorical sample.
+    draws = torch.linspace(.23, .85, len(probs), device=probs.device).unsqueeze(-1)
+    return (probs.cumsum(-1) < draws).sum(-1, keepdim=True)
+
+def sample_and_record(actor, frames, hidden, macro_mask, delay_mask, shifts):
+    assert hidden.device.type == expected_infer
+    if device == 'cuda' and expected_infer == 'cpu':
+        assert torch.get_num_threads() == 1
+    logs = []
+    def record_logs(logits, mask):
+        result = masked(logits, mask)
+        logs.append(result.cpu())
+        return result
+    with patch.object(torch, 'multinomial', shared_draw), patch.object(ppo, 'masked_log_probs', record_logs):
+        result = sample(actor, frames, hidden, macro_mask, delay_mask, shifts)
+    traces.append((*logs, *(t.cpu() for t in result)))
+    return result
+
+def optimize_and_record(*args):
+    norms = []
+    def record_norm(*clip_args, **kwargs):
+        norm = clip(*clip_args, **kwargs)
+        norms.append(float(norm))
+        return norm
+    assert args[6][0].device.type == device
+    with patch.object(torch.nn.utils, 'clip_grad_norm_', record_norm):
+        result = optimize(*args)
+    norms_per_update.append(norms)
+    return result
+
+ppo.sample_rollout_actions = sample_and_record
+ppo.optimize = optimize_and_record
+run_traces, checkpoints = [], []
+for mode in ('same', 'cpu'):
+    expected_infer = device if mode == 'same' else 'cpu'
+    traces, norms_per_update = [], []
+    sys.argv = ['train_ppo_macro.py', '--device', device, '--rollout-infer-device', mode,
+                '--worker-mode', 'threads', '--num-envs', '3', '--envs-per-worker', '3',
+                '--rollout-steps', '2', '--chunk-len', '2', '--max-frames', '60', '--max-grad-norm', '.01',
+                '--updates', '2', '--ppo-epochs', '2', '--minibatch-chunks', '2', '--no-pipeline',
+                '--out-dir', str(out), '--out-tag', mode, '--checkpoint-interval', '2']
+    ppo.main()
+    report = json.loads((out / f'youmu_{mode}_metrics.json').read_bytes())
+    assert report['rolloutInferDevice'] == expected_infer
+    assert report['cleanWorkerShutdown'] == 1
+    assert len(report['updates']) == len(norms_per_update) == 2
+    assert max(map(max, norms_per_update)) > .01, norms_per_update
+    for stats, norms in zip(report['updates'], norms_per_update):
+        assert len(norms) == 4
+        assert math.isclose(stats['gradNorm'], sum(norms) / len(norms), rel_tol=1e-6)
+        assert math.isclose(stats['maxGradNorm'], max(norms), rel_tol=1e-6)
+        assert math.isfinite(stats['approxKl']) and stats['approxKl'] >= 0
+        assert stats['explainedVariance'] is None or math.isfinite(stats['explainedVariance'])
+    run_traces.append(traces)
+    ckpt = torch.load(out / f'youmu_{mode}_resume.pt', map_location='cpu', weights_only=False)
+    assert {int(state['step']) for state in ckpt['optimizer']['state'].values()} == {8}
+    checkpoints.append(ckpt)
+
+assert len(run_traces[0]) == len(run_traces[1]) == 4
+for same, cpu in zip(*run_traces):
+    for a, b in zip(same, cpu):
+        assert torch.isfinite(a).all() and torch.isfinite(b).all()
+        torch.testing.assert_close(a, b, rtol=0, atol=0 if a.dtype == torch.long else 1e-4)
+for model in ('actor', 'critic'):
+    torch.testing.assert_close(checkpoints[0][model], checkpoints[1][model], rtol=0, atol=1e-4)
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            run = subprocess.run([sys.executable, "-c", script, folder], cwd=root,
+                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                                 capture_output=True, encoding="utf-8", timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout[-2000:])
 
 
 if __name__ == "__main__":

@@ -91,13 +91,20 @@ export function decodeEgoAction(dir9, buttons6, direction) {
 }
 
 export function extractSelfFeatures(state, side, prevEgoWord = 0) {
-  const self = state.players[side];
+  const out = new Float32Array(SELF_DIM);
+  writeSelfFeatures(state.players[side], out);
+  for (let bit = 0; bit < 10; bit++) {
+    out[19 + bit] = (prevEgoWord & (1 << bit)) !== 0 ? 1 : 0;
+  }
+  return out;
+}
+
+function writeSelfFeatures(self, out) {
   const dir = self.direction === -1 ? -1 : 1;
   const distFrontWall = dir === 1 ? STAGE_MAX_X - self.positionX : self.positionX - STAGE_MIN_X;
   const distBackWall = dir === 1 ? self.positionX - STAGE_MIN_X : STAGE_MAX_X - self.positionX;
   const handCards = self.hand?.cards ?? [];
 
-  const out = new Float32Array(SELF_DIM);
   out[0] = self.positionY / 600;
   out[1] = (self.speedX * dir) / 20;
   out[2] = self.speedY / 20;
@@ -117,10 +124,6 @@ export function extractSelfFeatures(state, side, prevEgoWord = 0) {
   out[16] = self.currentFrame / 60;
   out[17] = handCards.length / 5;
   out[18] = (handCards[0]?.cost ?? 0) / 5;
-  for (let bit = 0; bit < 10; bit++) {
-    out[19 + bit] = (prevEgoWord & (1 << bit)) !== 0 ? 1 : 0;
-  }
-  return out;
 }
 
 export function extractEnvFeatures(state, side) {
@@ -280,12 +283,12 @@ function writeHandAndCombat(out, offset, player) {
   const cards = player.hand?.cards ?? [];
   for (let slot = 0; slot < 5; slot++) {
     const card = cards[slot];
+    const base = offset + slot * 3;
     if (card) {
-      const base = offset + slot * 3;
       out[base] = 1;
       out[base + 1] = card.id / 255;
       out[base + 2] = card.cost / 5;
-    }
+    } else out[base] = out[base + 1] = out[base + 2] = 0;
   }
 
   const base = offset + 15;
@@ -310,11 +313,14 @@ function topCardUsableV2(player, state) {
 }
 
 export function extractSelfFeaturesV2(state, side) {
+  return writeSelfFeaturesV2(state, side, new Float32Array(SELF_DIM_V2));
+}
+
+export function writeSelfFeaturesV2(state, side, out) {
   const self = state.players[side];
   const cards = self.hand?.cards ?? [];
   const topCardId = cards[0]?.id;
-  const out = new Float32Array(SELF_DIM_V2);
-  out.set(extractSelfFeatures(state, side).subarray(0, 19));
+  writeSelfFeatures(self, out);
   out[19] = self.poseCancellable ? 1 : 0;
   out[20] = self.poseHighJumpCancellable ? 1 : 0;
   out[21] = self.collisionType === 1 || self.collisionType === 7 ? 1 : 0;

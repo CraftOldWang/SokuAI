@@ -6,12 +6,14 @@ import { spawnSync } from 'node:child_process';
 
 const topPath = 'output/external-replays/soku-top10-high/manifest.json';
 const ikuPath = 'output/external-replays/soku-iku-high/manifest.json';
+const originalPath = 'output/external-replays/soku-cleista/manifest.json';
 const report = 'output/analysis/pressure-benchmark-baseline.json';
 const basePath = 'output/ml-data/youmu-top10-high1500-macro-v4/meta.json';
 const out = 'output/ml-data/youmu-iku-high100-macro-v4';
 const json = async path => JSON.parse(await readFile(path,'utf8'));
 const absoluteFiles = (manifest, path) => manifest.replays.map(row => ({...row, file:resolve(dirname(path),row.file)}));
 const top = absoluteFiles(await json(topPath),topPath);
+const original = absoluteFiles(await json(originalPath),originalPath);
 const selected = absoluteFiles(await json(ikuPath),ikuPath).filter(row => row.bucket === 'vs_youmu');
 const {snapshots} = await json(report);
 const held = new Set(snapshots.map(row => String(row.set)));
@@ -31,6 +33,7 @@ for (const row of top) {
   topHashes.add(digest);
   if (held.has(String(row.set))) heldHashes.add(digest);
 }
+for (const row of original) if (held.has(String(row.set))) heldHashes.add(await hash(row));
 for (const id of replayIds) assert.ok(!heldHashes.has(await hash(topById.get(id))),id);
 const ikuHashes = new Set();
 for (const row of selected) {
@@ -43,6 +46,7 @@ for (const row of selected) {
 const sharedSets = new Set(top.map(row => String(row.set)));
 console.log(JSON.stringify({selected:selected.length, heldSets:held.size, heldOverlap:0, topReplayOverlap:0,
   topSharedSetRows:selected.filter(row => sharedSets.has(String(row.set))).length}));
+if (process.argv.includes('--audit-only')) process.exit(0);
 const manifest = resolve(dirname(ikuPath),'youmu-bc-reference-selection.json');
 await writeFile(manifest, JSON.stringify({replays:[...selected,...top.filter(row => held.has(String(row.set)))]}));
 const run = spawnSync(process.execPath,['ml/export-macro-dataset.mjs','--replays',manifest,'--schema','v4',

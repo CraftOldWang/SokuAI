@@ -53,6 +53,7 @@ function parseArgs(argv) {
     else if (t === '--neutral') args.neutral = true;
     else if (t === '--record-inputs') args.recordInputs = true;
     else if (t === '--projectile-neutral') args.projectileNeutral = true;
+    else if (t === '--owned-playback') args.ownedPlayback = true;
     else if (t === '--temp') args.temp = Number(argv[++i]);
     else if (t === '--btn-thresh') args.btnThresh = Number(argv[++i]);
     else if (t === '--sample-btns') args.sampleBtns = true;
