@@ -30,8 +30,9 @@ from lua_difficulties import DEFAULT_MIX, parse_mix
 from pipeline_telemetry import WORKER_TELEMETRY, resources, summarize
 from training_throttle import add_limits, apply_limits, idle, nonnegative, subprocess_priority_flags
 from train_bc_macro import (CARD_EMBED_DIM, CARD_EMBED_VOCAB, DELAYS, ENV_DIM, HAND_SLOTS, MACROS,
+                            GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM,
                             MACRO_V4_ENV_DIM, MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, ROOT, SELF_DIM,
-                            MacroEncoder, MacroGRU as YoumuMacroGRUNet, macro_json_metadata, verify_js)
+                            MacroEncoder, MacroGRU as YoumuMacroGRUNet, has_card_tokens, macro_json_metadata, verify_js)
 from train_ppo_gru import BINARY_HEADER, BinaryWorkerGroup, SingleFrameBatch, as_chunks, map_actions, read_exact, snapshot, write_binary
 
 MODEL_DIR = ROOT / "output/ml-models"
@@ -99,6 +100,15 @@ def args_for_run(argv=None):
     p.add_argument("--wasted-spell-penalty", type=nonnegative, default=0.,
                    help="Cost-scaled penalty for each of the first 6 whiffed or ineffectively blocked spells per episode")
     p.add_argument("--counter-taken-penalty", type=nonnegative, default=0., help="Penalty for each of the first 5 counter-hits taken per episode")
+    p.add_argument("--uncovered-charge-penalty", type=nonnegative, default=0.)
+    p.add_argument("--gapless-236b-bonus", type=nonnegative, default=0.)
+    p.add_argument("--gapped-236-penalty", type=nonnegative, default=0.)
+    p.add_argument("--grpo-pool", type=Path)
+    p.add_argument("--grpo-ratio", type=probability, default=0., help="Additional grouped macro steps relative to the ordinary rollout, rounded up to complete groups")
+    p.add_argument("--grpo-group-size", type=int, choices=range(4, 9), default=6)
+    p.add_argument("--grpo-horizon", type=positive_int, default=180)
+    p.add_argument("--grpo-coef", type=nonnegative, default=1.)
+    p.add_argument("--grpo-adv-clip", type=nonnegative, default=3.)
     p.add_argument("--out-dir", type=Path, default=MODEL_DIR)
     p.add_argument("--out-tag")
     p.add_argument("--p1-char", type=int, choices=range(20), help="Character in the generic macro BC checkpoint")
@@ -139,6 +149,7 @@ def args_for_run(argv=None):
                    help="Maximum milliseconds to wait for more step results (0 disables waiting)")
     p.add_argument("--parity-data", type=Path)
     p.add_argument("--verify-parity", action="store_true")
+    p.add_argument("--behavior-telemetry", action=argparse.BooleanOptionalAction, default=True)
     for name, default in {"num_envs": 48, "envs_per_worker": 3, "rollout_steps": 256, "chunk_len": 64,
                           "total_updates": 160, "max_frames": 3600, "ppo_epochs": 4, "minibatch_chunks": 16,
                           "max_snapshots": 6, "rolling_episodes": 100}.items():
@@ -214,6 +225,9 @@ def args_for_run(argv=None):
         p.error("--combo-ratio requires --combo-pool")
     if args.combo_horizon > 65535 or any(not math.isfinite(v) or v < 0 for v in (args.limit100_bonus, args.combo_drop_penalty)):
         p.error("Invalid combo horizon or reward coefficients")
+    if (args.grpo_ratio and not args.grpo_pool or args.grpo_horizon > 65535 or
+            not all(math.isfinite(v) and v >= 0 for v in (args.grpo_coef, args.grpo_adv_clip))):
+        p.error("Invalid GRPO pool, horizon or coefficient")
     args.pressure_reward = {"guardCrush": args.guard_crush_bonus, "spiritDamage": args.spirit_dmg_coef,
                             "counterHit": args.counter_hit_bonus, "escapeCatch": args.escape_catch_bonus,
                             "graze": args.graze_bonus, "wastedSpell": args.wasted_spell_penalty}
@@ -221,6 +235,9 @@ def args_for_run(argv=None):
         args.pressure_reward["block"] = args.block_bonus
     if args.counter_taken_penalty:
         args.pressure_reward["counterTaken"] = args.counter_taken_penalty
+    new_shaping = {"uncoveredCharge": args.uncovered_charge_penalty, "gapless236b": args.gapless_236b_bonus,
+                   "gapped236": args.gapped_236_penalty}
+    args.pressure_reward.update({key: value for key, value in new_shaping.items() if value})
     if any(not math.isfinite(v) or v < 0 for v in (*args.pressure_reward.values(), args.bc_aux_coef)):
         p.error("Pressure and BC auxiliary coefficients must be finite and nonnegative")
     return args
@@ -334,10 +351,12 @@ class MacroThreadWorker:
 
 
 class MacroWorkers(BinaryWorkerGroup):
-    def __init__(self, workers, envs_per_worker, env_dim, self_dim=SELF_DIM, behavior=False):
+    def __init__(self, workers, envs_per_worker, env_dim, self_dim=SELF_DIM, behavior=False, *, macro_schema=None):
         super().__init__(workers, envs_per_worker, self_dim, env_dim)
         self.env_dim = env_dim
-        self.tag = {91: b"MCV2", 102: b"MCV3", MACRO_V4_ENV_DIM: b"MCV4"}.get(env_dim, b"")
+        generic_v3 = macro_schema == GENERIC_MACRO_V3_SCHEMA
+        card_tokens = generic_v3 or env_dim == MACRO_V4_ENV_DIM
+        self.tag = b"MGV3" if generic_v3 else {91: b"MCV2", 102: b"MCV3", MACRO_V4_ENV_DIM: b"MCV4"}.get(env_dim, b"")
         self.thread_pool = workers[0].pool if isinstance(workers[0], MacroThreadWorker) else None
         k = envs_per_worker
         fields = [
@@ -349,7 +368,7 @@ class MacroWorkers(BinaryWorkerGroup):
         n = len(workers) * k
         self.obs_keys += ("macroMask", "delayMask", "isCancel")
         self.observations += (np.empty((n, MACROS), np.uint8), np.empty((n, MACROS), np.uint8), np.empty(n, np.uint8))
-        if env_dim == MACRO_V4_ENV_DIM:
+        if card_tokens:
             for key in ("selfCards", "oppCards"):
                 fields.append((key, "<u2", (k, HAND_SLOTS)))
                 self.obs_keys += (key,)
@@ -363,7 +382,7 @@ class MacroWorkers(BinaryWorkerGroup):
         self.body_dtype = np.dtype(fields)
         local = {name: (dtype, shape[1:]) for name, dtype, shape in fields}
         transition_fields = ["self", "env", "selfAct", "oppAct", "macroMask", "delayMask"]
-        if env_dim == MACRO_V4_ENV_DIM:
+        if card_tokens:
             transition_fields += ["selfCards", "oppCards"]
         if behavior:
             transition_fields.append("opponent")
@@ -404,8 +423,11 @@ class MacroWorkers(BinaryWorkerGroup):
             raise ValueError("Invalid macro actor sync acknowledgement")
         return max(ms for _, ms in acknowledgements)
 
-    def request_rollout(self, index, steps, configs):
-        body = json.dumps(dict(steps=steps, configs=configs), separators=(",", ":")).encode()
+    def request_rollout(self, index, steps, configs, grouped=False):
+        request = dict(steps=steps, configs=configs)
+        if grouped:
+            request["grouped"] = True
+        body = json.dumps(request, separators=(",", ":")).encode()
         write_binary(self.workers[index], struct.pack("<BI", ROLLOUT, len(body)) + body)
 
     def receive_rollout(self, index, hidden_dim):
@@ -521,7 +543,7 @@ class MacroFrameBatch(SingleFrameBatch):
     def __init__(self, checkpoint, num_envs, pin_memory=False):
         super().__init__({**checkpoint, "use_action_mask": False}, num_envs, pin_memory)
         self.hands = ()
-        if checkpoint.get("feature_version") == 4:
+        if has_card_tokens(checkpoint):
             cards = tuple(torch.empty((num_envs, HAND_SLOTS), dtype=torch.int32, pin_memory=pin_memory)
                           for _ in range(2))
             self.hands = tuple(hand.numpy() for hand in cards)
@@ -599,8 +621,8 @@ def node_worker_command(args):
 
 
 class CriticMacroGRUNet(MacroEncoder):
-    def __init__(self, *dims, feature_version=2):
-        super().__init__(*dims, feature_version=feature_version)
+    def __init__(self, *dims, **schema):
+        super().__init__(*dims, **schema)
         self.value_head = nn.Linear(self.gru.hidden_size, 1)
 
     def forward(self, obs, hidden, resets=None):
@@ -626,7 +648,7 @@ def conditioned(model, hidden, macro, mask, shifts):
     return masked_log_probs(delay_logits(model, hidden, macro), legal), legal.sum(-1) > 1
 
 
-def sample_rollout_actions(actor, frames, hidden, macro_mask, delay_mask, shifts):
+def sample_rollout_actions(actor, frames, hidden, macro_mask, delay_mask, shifts, generators=None):
     sequence = tuple(x.unsqueeze(1) for x in frames)
     z, h = actor.encode_observations(sequence, hidden)
     z = z[:, 0]
@@ -637,13 +659,18 @@ def sample_rollout_actions(actor, frames, hidden, macro_mask, delay_mask, shifts
     runtime = TRAINING_RUNTIME.get()
     if runtime and runtime.capture_entropy:
         runtime.entropy = masked_entropy_norm(macro_log, macro_mask, macro_p)
-    macro = torch.multinomial(macro_p, 1, **rng).squeeze(-1)
+    def sample(probabilities):
+        if generators is None:
+            return torch.multinomial(probabilities, 1, **rng).squeeze(-1)
+        return torch.cat([torch.multinomial(row, 1, generator=g) for row, g in zip(probabilities, generators)])
+
+    macro = sample(macro_p)
     delay_log, multi = conditioned(actor, z, macro, delay_mask, shifts)
-    delay = torch.multinomial(delay_log.exp(), 1, **rng).squeeze(-1)
+    delay = sample(delay_log.exp())
     return torch.stack((macro, delay), dim=-1), gather(macro_log, macro) + multi * gather(delay_log, delay), h
 
 
-def bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, shifts, ref_delays=None):
+def bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, shifts, ref_delays=None, valid=None):
     # KL(ref || actor) of the joint policy. Singleton delay supports contribute zero.
     macro_kl = (ref_macro.exp() * (ref_macro - macro_log)).sum(-1)
     batch, step, macro = (durations.bitwise_and(durations - 1) != 0).nonzero(as_tuple=True)
@@ -653,6 +680,8 @@ def bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, s
         log_q = (masked_log_probs(delay_logits(ref, frozen[batch, step], macro), legal)
                  if ref_delays is None else ref_delays[batch, step, macro])
     delay_kl = (log_q.exp() * (log_q - log_p)).sum(-1)
+    if valid is not None:
+        return macro_kl[valid].mean() + (ref_macro[batch, step, macro].exp() * delay_kl).sum() / valid.sum()
     return macro_kl.mean() + (ref_macro[batch, step, macro].exp() * delay_kl).sum() / macro_kl.numel()
 
 
@@ -729,7 +758,10 @@ class Opponents:
             model = json.loads(path.read_bytes())
             char = model.get("charId")
             layout = (model.get("arch"), model.get("featureVersion"), model.get("selfDim"), model.get("envDim"), model.get("delay"))
-            generic = layout == ("gru_macro", 2, 77, 91, 0) and model.get("macroMode") == "generic"
+            generic_v3 = model.get("macroSchema", model.get("schema")) == GENERIC_MACRO_V3_SCHEMA
+            generic_layout = ("gru_macro", 3 if generic_v3 else 2,
+                              GENERIC_MACRO_V3_SELF_DIM if generic_v3 else SELF_DIM, GENERIC_MACRO_ENV_DIM, 0)
+            generic = layout == generic_layout and model.get("macroMode") == "generic"
             if (not generic and layout != ("gru", 2, 61, 71, 0)) or type(char) is not int or char not in range(20):
                 raise ValueError(f"Invalid human BC model: {path}")
             self.human_chars.add(char)
@@ -782,7 +814,7 @@ class Opponents:
         if not demonstration and self.args.human_opp_prob and rng.random() < self.args.human_opp_prob:
             char, path = rng.choice(self.humans)
             return {"type": "neural", "pool": "human-bc", "oppCharId": char, "modelPath": str(path),
-                    "temp": self.args.opp_temp, "btnTemp": self.args.opp_temp}
+                    "name": path.stem, "temp": self.args.opp_temp, "btnTemp": self.args.opp_temp}
         if self.args.sparring_ratio and rng.random() < self.args.sparring_ratio:
             return {"type": "defense-sparring", "oppCharId": rng.choice(chars)}
         own_char = getattr(self.args, "p1_char", None)
@@ -1153,9 +1185,56 @@ def approximate_kl(log_ratio):
     return (log_ratio.expm1() - log_ratio).clamp_min(0).mean()
 
 
+def group_advantages(returns, clip):
+    returns = np.asarray(returns, dtype=np.float64)
+    if len(returns) < 2 or returns.var() < 1e-12:
+        return np.zeros_like(returns), True
+    return np.clip((returns - returns.mean()) / (returns.std() + 1e-6), -clip, clip), False
+
+
+def grouped_policy_loss(args, actor, ref, trajectories, device, shifts, kl_coef):
+    # Each trajectory is a fresh recurrent sequence. Only real transitions enter the loss.
+    def pad(sequences, padding_value=0):
+        return nn.utils.rnn.pad_sequence(sequences, batch_first=True, padding_value=padding_value).to(device)
+
+    frames = tuple(pad(fields) for fields in zip(*(row.frames for row in trajectories)))
+    masks = pad([row.masks for row in trajectories])
+    delays = pad([row.delays for row in trajectories])
+    macro, delay = pad([row.actions for row in trajectories]).unbind(-1)
+    old_lp = pad([row.old_lp for row in trajectories])
+    valid = torch.arange(old_lp.shape[1], device=device) < torch.tensor(
+        [len(row.old_lp) for row in trajectories], device=device).unsqueeze(1)
+    advantage = torch.tensor([row.advantage for row in trajectories], device=device, dtype=old_lp.dtype)[:, None]
+    masks[..., 0] |= ~valid
+    delays[..., 0] |= (~valid).to(delays.dtype)
+    hidden = old_lp.new_zeros(1, len(trajectories), actor.gru.hidden_size)
+    active, _ = actor.encode_observations(frames, hidden)
+    with torch.no_grad():
+        frozen, _ = ref.encode_observations(frames, hidden)
+        ref_macro = masked_log_probs(ref.macro_head(frozen), masks)
+    macro_log = masked_log_probs(actor.macro_head(active), masks)
+    delay_log, multi = conditioned(actor, active, macro, delays, shifts)
+    ratio = (gather(macro_log, macro) + multi * gather(delay_log, delay) - old_lp).exp()
+    policy = -torch.minimum(ratio * advantage, ratio.clamp(1 - args.clip_eps, 1 + args.clip_eps) * advantage)[valid].mean()
+    kl = policy.new_zeros(())
+    if kl_coef:
+        policy_kl = (macro_log.exp() * (macro_log - ref_macro)).sum(-1)[valid].mean()
+        batch, step, action = (delays.bitwise_and(delays - 1) != 0).nonzero(as_tuple=True)
+        legal = ((delays[batch, step, action, None] >> shifts) & 1).bool()
+        log_p = masked_log_probs(delay_logits(actor, active[batch, step], action), legal)
+        with torch.no_grad():
+            log_q = masked_log_probs(delay_logits(ref, frozen[batch, step], action), legal)
+        delay_kl = (log_p.exp() * (log_p - log_q)).sum(-1)
+        kl = policy_kl + (macro_log[batch, step, action].exp() * delay_kl).sum() / valid.sum()
+    forward = policy.new_zeros(())
+    if args.bc_aux_coef:
+        forward = bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, delays, shifts, valid=valid)
+    return args.grpo_coef * (policy + kl_coef * kl + args.bc_aux_coef * forward)
+
+
 def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, delay_masks, actions, old_lp,
              advantage, target, prev_done, actor_initial, critic_initial, ref_output, shifts, kl_coef,
-             ref_log_probs=None):
+             ref_log_probs=None, grouped=()):
     def chunks(x):
         return as_chunks(x, args.chunk_len)
 
@@ -1216,6 +1295,16 @@ def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, dela
             grad_total += grad_norm
             grad_max = torch.maximum(grad_max, grad_norm)
             minibatches += 1
+        if grouped and args.grpo_coef:
+            # The grouped optimizer passes never evaluate the critic or step its Adam state.
+            order = torch.randperm(len(grouped), device=advantage.device, generator=generator).tolist()
+            for start in range(0, len(order), args.minibatch_chunks):
+                batch = [grouped[i] for i in order[start:start + args.minibatch_chunks]]
+                optimizer.zero_grad(set_to_none=True)
+                grouped_policy_loss(args, actor, ref, batch, advantage.device, shifts, kl_coef).backward()
+                nn.utils.clip_grad_norm_(actor.parameters(), args.max_grad_norm, error_if_nonfinite=True)
+                optimizer.step()
+                idle(getattr(args, "minibatch_sleep_ms", 0.) / 1000, advantage.device)
     means = totals / (len(advantage) * args.ppo_epochs)
     return torch.cat((means, torch.stack((grad_total / minibatches, grad_max)))).tolist()
 
@@ -1439,8 +1528,145 @@ def collect_js_rollout(args, workers, readers, queues, records, hidden, timings)
     return [item for _, _, item in sorted(completed, key=lambda row: row[:2])], total, refills
 
 
+class GroupedRollouts:
+    def __init__(self, args, meta, workers):
+        self.args, self.meta, self.workers = args, meta, workers
+        pool = json.loads(args.grpo_pool.read_bytes())
+        if pool.get("format") != "grpo-snapshots/v1":
+            raise ValueError("Expected a tagged GRPO pool")
+        self.char = 5 if args.p1_char is None else args.p1_char
+        self.rows = [(i, row) for i, row in enumerate(pool["snapshots"]) if row["targetChar"] == self.char
+                     and (args.opp_chars is None or row["opponent"] in args.opp_chars)]
+        if not self.rows:
+            raise ValueError("No GRPO snapshots for the learner and configured opponents")
+        self.size = args.grpo_group_size
+        self.batch = MacroFrameBatch(meta, self.size)
+
+    def configs(self, index, group, seeds):
+        args = self.args
+        return iter({"grpoPool": str(args.grpo_pool.resolve()), "grpoIndex": index, "grpoChar": self.char,
+                     "grpoGroup": group, "grpoHorizon": args.grpo_horizon,
+                     "seed": seed, "gamma": args.gamma, "maxFrames": args.max_frames,
+                     "dmgTakenWeight": args.dmg_taken_weight, "winBonus": args.win_bonus,
+                     "pressureReward": args.pressure_reward, "selfCrushPenalty": args.self_crush_penalty,
+                     "lowSpiritFlightPenalty": args.low_spirit_flight_penalty, "limit100Bonus": args.limit100_bonus,
+                     "comboDropPenalty": args.combo_drop_penalty, "punishBonus": args.punish_bonus}
+                    for seed in seeds)
+
+    def js(self, actor, shifts):
+        worker = self.workers
+        worker.request_rollout(0, [self.args.grpo_horizon] * self.size, [], grouped=True)
+        meta, hidden, records, _ = worker.receive_rollout(0, actor.gru.hidden_size)
+        if np.any(hidden) or meta["exhausted"] or meta["resetEnvs"]:
+            raise RuntimeError("Grouped JS rollout reused hidden state or reset an anchor")
+        device = shifts.device
+        episodes = {row["envIndex"]: row for row in meta["episodes"]}
+        offset = 0
+        for i, count in enumerate(meta["counts"]):
+            data = records[offset:offset + count]
+            offset += count
+            if not count or not data["done"][-1] or np.any(data["done"][:-1]):
+                raise RuntimeError("Incomplete grouped JS trajectory")
+            batch = MacroFrameBatch(self.meta, count)
+            batch.load_rollout(data)
+            frames = tuple(t.to(device) for t in batch.tensors)
+            masks = torch.tensor(data["macroMask"].copy(), device=device, dtype=torch.bool)
+            delays = torch.tensor(data["delayMask"].copy(), device=device)
+            actions = torch.tensor(data["action"].copy(), device=device, dtype=torch.long)
+            h = torch.zeros(1, 1, actor.gru.hidden_size, device=device)
+            z, _ = actor.encode_observations(tuple(t.unsqueeze(0) for t in frames), h)
+            macro, delay = actions.unbind(-1)
+            macro_log = masked_log_probs(actor.macro_head(z[0]), masks)
+            delay_log, multi = conditioned(actor, z[0], macro, delays, shifts)
+            old_lp = gather(macro_log, macro) + multi * gather(delay_log, delay)
+            yield SimpleNamespace(frames=frames, masks=masks, delays=delays, actions=actions, old_lp=old_lp,
+                                  rewards=data["reward"], dt=data["dt"], episode=episodes[i])
+
+    def pytorch(self, actor, shifts, seeds):
+        device = next(actor.parameters()).device
+        shifts = shifts.to(device)
+        worker = self.workers
+        hidden = torch.zeros(1, self.size, actor.gru.hidden_size, device=device)
+        generators = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
+        trajectories = [[] for _ in seeds]
+        active, episodes = np.ones(self.size, dtype=bool), {}
+        commands = np.zeros((self.size, 2), dtype=np.uint8)
+        for _ in range(self.args.grpo_horizon):
+            envs = np.flatnonzero(active)
+            if not len(envs):
+                break
+            indices = torch.as_tensor(envs, device=device)
+            self.batch.load(worker.frame_observations)
+            frames = tuple(t.index_select(0, torch.from_numpy(envs)).to(device) for t in self.batch.tensors)
+            masks = torch.tensor(worker.observations[4][envs], device=device, dtype=torch.bool)
+            delays = torch.tensor(worker.observations[5][envs], device=device)
+            actions, old_lp, h = sample_rollout_actions(actor, frames, hidden.index_select(1, indices), masks, delays,
+                                                        shifts, [generators[i] for i in envs])
+            hidden.index_copy_(1, indices, h)
+            commands[envs] = actions.cpu().numpy()
+            worker.send_step(slice(0, 1), commands)
+            completed, _ = (worker.receive_thread_step(0, worker.workers[0].receive()) if worker.thread_pool
+                            else worker.recv_step(slice(0, 1)))
+            episodes.update(completed)
+            for j, i in enumerate(envs):
+                trajectories[i].append((tuple(t[j] for t in frames), masks[j], delays[j], actions[j], old_lp[j],
+                                        float(worker.rewards[i]), int(worker.dt[i])))
+            active[envs] = ~worker.dones[envs].astype(bool)
+        if active.any() or len(episodes) != self.size:
+            raise RuntimeError("Incomplete grouped PyTorch rollout")
+        for i, trajectory in enumerate(trajectories):
+            frames, masks, delays, actions, old_lp, rewards, dt = zip(*trajectory)
+            yield SimpleNamespace(frames=tuple(torch.stack(t) for t in zip(*frames)), masks=torch.stack(masks),
+                                  delays=torch.stack(delays), actions=torch.stack(actions), old_lp=torch.stack(old_lp),
+                                  rewards=np.asarray(rewards), dt=np.asarray(dt), episode=episodes[i])
+
+    @torch.no_grad()
+    def collect(self, actor, rollout_actor, shifts, update):
+        args = self.args
+        rng = random.Random((args.seed << 32) ^ update ^ 0x4752504F)
+        budget = math.ceil(args.num_envs * args.rollout_steps * args.grpo_ratio)
+        trajectories, by_tag = [], {}
+        groups = steps = zero = 0
+        self.workers.start_update()
+        while steps < budget:
+            index, anchor = rng.choice(self.rows)
+            rng_seed = rng.getrandbits(32)
+            seeds = [(rng_seed + i) % (1 << 32) for i in range(self.size)]
+            configs = self.configs(index, groups, seeds)
+            self.workers.reset(range(self.size), lambda: next(configs))
+            if args.rollout_infer_device == "js":
+                group = list(self.js(actor, shifts))
+            else:
+                group = list(self.pytorch(rollout_actor, shifts, seeds))
+            if len(group) != self.size or any(row.episode["grpoGroup"] != groups or any(
+                row.episode["snapshot"][key] != anchor[key] for key in ("replay", "side", "frame", "round", "category")) for row in group):
+                raise RuntimeError("GRPO trajectories did not share their assigned anchor")
+            returns = [float(np.dot(row.rewards, args.gamma ** np.r_[0, np.cumsum(row.dt[:-1])])) for row in group]
+            if not np.isfinite(returns).all() or any(not np.all(row.dt) for row in group):
+                raise RuntimeError("Nonfinite or zero-duration grouped trajectory")
+            advantages, zero_variance = group_advantages(returns, args.grpo_adv_clip)
+            for row, score, advantage in zip(group, returns, advantages):
+                row.score, row.advantage = score, float(advantage)
+            trajectories.extend(group)
+            tag = by_tag.setdefault(anchor["category"], [0, 0, []])
+            tag[0] += 1
+            tag[1] += zero_variance
+            tag[2].extend(group)
+            zero += zero_variance
+            groups += 1
+            steps += sum(len(row.dt) for row in group)
+
+        def summary(items, count, zeros):
+            return {"groups": count, "trajectories": len(items), "meanReturn": float(np.mean([r.score for r in items])),
+                    "bestReturn": max(r.score for r in items), "advStd": float(np.std([r.advantage for r in items])),
+                    "zeroVarFrac": zeros / count}
+
+        return trajectories, {**summary(trajectories, groups, zero), "steps": steps, "criticSteps": 0,
+                              "perTag": {tag: summary(items, count, zeros) for tag, (count, zeros, items) in by_tag.items()}}
+
+
 def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, metrics,
-          end_update=None, force_resume=False, continuing=False):
+          end_update=None, force_resume=False, continuing=False, grouped_workers=None):
     with training_guard():
         n, horizon, chunk = args.num_envs, args.rollout_steps, args.chunk_len
         js_rollout = args.rollout_infer_device == "js"
@@ -1541,7 +1767,10 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
     if js_rollout:
         mark = time.perf_counter()
         initial_copy = workers.sync_actor(actor, readers, meta)
+        if grouped_workers:
+            grouped_workers.sync_actor(actor, readers, meta)
         initial_sync = time.perf_counter() - mark
+    grouped_rollouts = GroupedRollouts(args, meta, grouped_workers) if grouped_workers else None
     initial_configs = iter(queues.initial(initial_seeds))
     workers.reset(range(n), lambda: next(initial_configs))
     timed_waits = args.rollout_sleep_ms > 0 or (
@@ -1604,6 +1833,7 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
         queues.start_update()
         timings["reset"] += time.perf_counter() - mark
         reference = ref_log_probs = None
+        grouped, grpo_stats = (), None
         refills = 0
         with torch.inference_mode():
             if js_rollout:
@@ -1615,6 +1845,10 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                         args, rollout_actor, workers, readers, staging, rollout_obs, rollout_masks, rollout_delays,
                         rollout_actions, rollout_lp, actor_h, rollout_initial, rewards, dt, done, prev_done,
                         last_done, rollout_shifts, queues.restart, timings)
+        if grouped_rollouts:
+            mark = time.perf_counter()
+            grouped, grpo_stats = grouped_rollouts.collect(actor, actor if js_rollout else rollout_actor, shifts, update)
+            timings["grpoRollout"] = time.perf_counter() - mark
         with training_guard():
             with torch.inference_mode():
                 if js_rollout:
@@ -1703,6 +1937,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
 
             mark = time.perf_counter()
             ref_args = {"ref_log_probs": ref_log_probs} if js_rollout else {}
+            if grouped:
+                ref_args["grouped"] = grouped
             policy_loss, value_loss, entropy, kl, clip, aux, approx_kl, grad_norm, max_grad_norm = optimize(
                 args, actor, critic, ref, optimizer, params, obs, masks, delay_masks, actions, old_lp,
                 advantage, target, resets, actor_initial, critic_initial, reference, shifts, kl_coef, **ref_args)
@@ -1712,6 +1948,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
         if js_rollout:
             mark = time.perf_counter()
             weight_copy = workers.sync_actor(actor, readers)
+            if grouped_workers:
+                grouped_workers.sync_actor(actor, readers)
             timings["weightSync"] = time.perf_counter() - mark
         if args.snapshot_interval and update % args.snapshot_interval == 0:
             path = pool_dir / f"snap_u{update:04d}.json"
@@ -1763,6 +2001,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                  "resetWorkerMeanSec": mean_reset_worker,
                  "rolloutResetSec": timings["reset"], "ppoUpdateSec": timings["ppo"], "otherSec": timings["other"],
                  "timingBreakdown": timings}
+        if grpo_stats is not None:
+            stats["grpo"] = grpo_stats
         for field, keys in [("pool", ("lua", "anchor", "selfplay", *drill_opponents)), ("oppCharId", range(20))]:
             breakdown = {}
             if field == "pool" and args.human_opp_prob:
@@ -1781,6 +2021,17 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
             stats["pipeline"]["resetQueueRefills"] = refills
             stats["pipeline"]["weightCopyMs"] = weight_copy
         if behavior_stats is not None:
+            behavior_stats["episodeMix"] = {
+                "wholeMatch": sum(not item.get("snapshot") and item["pool"] != "defense-sparring" for item in completed),
+                "sparring": sum(not item.get("snapshot") and item["pool"] == "defense-sparring" for item in completed),
+            }
+            rival_results = {}
+            for item in completed:
+                if item["pool"] == "human-bc":
+                    result = rival_results.setdefault(item["opponentName"], {"episodes": 0, "wins": 0})
+                    result["episodes"] += 1
+                    result["wins"] += item["winner"] == "neural_p1"
+            behavior_stats["rivalResults"] = rival_results
             stats["behavior"] = behavior_stats
         row = metrics.append(stats, selected_update if best_state else update,
                              elapsed_before + time.perf_counter() - run_start)
@@ -1816,7 +2067,8 @@ def parity_sample(meta, folder=None):
     self_dim = meta["self_dim"]
     env_dim = meta["env_dim"]
     if meta.get("macro_mode") == "generic" and folder is None:
-        folder = ROOT / "output/ml-data" / f'generic-macro-{meta["char_id"]}'
+        version = "v3-" if meta.get("macro_schema") == GENERIC_MACRO_V3_SCHEMA else ""
+        folder = ROOT / "output/ml-data" / f'generic-macro-{version}{meta["char_id"]}'
     default_folders = {MACRO_V4_ENV_DIM: MACRO_V4_SCHEMA, 102: "youmu-allchar-macro-v3", 91: "youmu-allchar-macro-v1"}
     folder = folder or ROOT / "output/ml-data" / default_folders.get(env_dim, "youmu-mirror-macro-v2")
     own = np.fromfile(folder / "self.f32", dtype="<f4", count=64 * self_dim).reshape(-1, self_dim)
@@ -1824,7 +2076,7 @@ def parity_sample(meta, folder=None):
     acts = np.fromfile(folder / "acts.i16", dtype="<i2", count=128).reshape(-1, 2)
     macro = np.arange(len(own), dtype=np.int64) % MACROS
     cards = ()
-    if meta.get("feature_version") == 4:
+    if has_card_tokens(meta):
         cards = tuple(np.fromfile(folder / f"{side}_card_ids.bin", dtype="<u2", count=len(own) * HAND_SLOTS)
                       .astype(np.int32).reshape(len(own), HAND_SLOTS) for side in ("self", "opp"))
     return SimpleNamespace(metadata=meta, parity_sample=(own, env, acts, macro, *cards))
@@ -1832,32 +2084,37 @@ def parity_sample(meta, folder=None):
 
 def prepare_training(args, device):
     ckpt = torch.load(args.bc_ckpt, map_location="cpu", weights_only=False)
+    schema = ckpt.get("macro_schema")
+    generic_v3 = schema == GENERIC_MACRO_V3_SCHEMA
+    feature_version = ckpt.get("feature_version", 2)
+    widths = (ckpt["self_dim"], ckpt["env_dim"])
     if ckpt.get("macro_mode") == "generic":
         char = ckpt.get("char_id")
-        if type(char) is not int or char not in range(20) or args.p1_char not in (None, char) or ckpt["env_dim"] != 91:
-            raise ValueError("Generic checkpoint does not match --p1-char or V2 observation width")
+        own_width = GENERIC_MACRO_V3_SELF_DIM if generic_v3 else SELF_DIM
+        if (type(char) is not int or char not in range(20) or args.p1_char not in (None, char) or
+                widths != (own_width, GENERIC_MACRO_ENV_DIM) or feature_version != (3 if generic_v3 else 2)):
+            raise ValueError("Generic checkpoint does not match --p1-char or its observation schema")
         args.p1_char = char
-    elif args.p1_char not in (None, 5):
+    elif args.p1_char not in (None, 5) or schema in (GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA):
         raise ValueError("Choose a matching generic BC checkpoint for --p1-char")
     else:
         args.p1_char = None
-    widths = (ckpt["self_dim"], ckpt["env_dim"])
-    supported_widths = ((SELF_DIM, ENV_DIM), (SELF_DIM, 91), (100, 102), (MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM))
-    if ckpt.get("arch") != "gru_macro" or widths not in supported_widths or ckpt["delay_buckets"] != DELAYS:
+    legacy_widths = ((SELF_DIM, ENV_DIM), (SELF_DIM, 91), (100, 102), (MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM))
+    if ckpt.get("arch") != "gru_macro" or (not generic_v3 and widths not in legacy_widths) or ckpt["delay_buckets"] != DELAYS:
         raise ValueError("Expected a supported Macro BC checkpoint with standard delay buckets")
     if (ckpt["env_dim"] == 102) != (ckpt.get("macro_schema") == "youmu-allchar-macro-v3"):
         raise ValueError("Macro V3 schema and observation widths disagree")
-    v4 = ckpt.get("macro_schema") == MACRO_V4_SCHEMA
-    feature_version = ckpt.get("feature_version", 2)
+    v4 = schema == MACRO_V4_SCHEMA
     if (ckpt["env_dim"] == MACRO_V4_ENV_DIM) != v4 or (feature_version == 4) != v4:
         raise ValueError("Macro V4 schema and observation widths disagree")
-    if v4 and (ckpt.get("card_vocab_size"), ckpt.get("hand_slots"), ckpt.get("card_embed_dim")) != (
+    if has_card_tokens(ckpt) and (ckpt.get("card_vocab_size"), ckpt.get("hand_slots"), ckpt.get("card_embed_dim")) != (
             CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM):
-        raise ValueError("Invalid Macro V4 checkpoint card metadata")
-    actor = YoumuMacroGRUNet(*model_dimensions(ckpt), feature_version=feature_version)
+        raise ValueError("Invalid macro checkpoint card metadata")
+    model_schema = dict(feature_version=feature_version, macro_schema=schema)
+    actor = YoumuMacroGRUNet(*model_dimensions(ckpt), **model_schema)
     actor.load_state_dict(ckpt["model_state"])
     ref = deepcopy(actor).to(device).eval().requires_grad_(False)
-    critic = CriticMacroGRUNet(*model_dimensions(ckpt), feature_version=feature_version).to(device)
+    critic = CriticMacroGRUNet(*model_dimensions(ckpt), **model_schema).to(device)
     critic.load_state_dict({k: v for k, v in actor.state_dict().items() if k in critic.state_dict()}, strict=False)
     nn.init.zeros_(critic.value_head.weight)
     nn.init.zeros_(critic.value_head.bias)
@@ -1871,7 +2128,7 @@ def prepare_training(args, device):
     args.all_chars = meta["env_dim"] in (91, 102, MACRO_V4_ENV_DIM)
     args.macro_v4 = v4
     if args.p1_char is not None and args.out_tag is None:
-        args.out_tag = f"generic_{args.p1_char}_ppo_macro"
+        args.out_tag = f"generic_{args.p1_char}_ppo_macro" + ("_v3" if generic_v3 else "")
     default_tags = {MACRO_V4_ENV_DIM: "ppo_allchar_macro_v4", 102: "ppo_allchar_macro_v3", 91: "ppo_allchar_macro_v2"}
     args.out_tag = args.out_tag or default_tags.get(meta["env_dim"], "ppo_macro_v1")
     args.model_stem = args.out_tag if args.p1_char is not None or args.out_tag.startswith("youmu_") else f"youmu_{args.out_tag}"
@@ -1880,7 +2137,7 @@ def prepare_training(args, device):
 
 
 def run_training(args, device, stop, *, compute_lock=None, end_update=None,
-                 force_resume=False, continuing=False, behavior=True):
+                 force_resume=False, continuing=False):
     runtime = TrainingRuntime(compute_lock)
     token = TRAINING_RUNTIME.set(runtime)
     try:
@@ -1888,7 +2145,7 @@ def run_training(args, device, stop, *, compute_lock=None, end_update=None,
             torch.manual_seed(args.seed)
             prepared = prepare_training(args, device)
             runtime.initialize_rng(args, device)
-        return run_workers(args, device, stop, *prepared, end_update, force_resume, continuing, behavior)
+        return run_workers(args, device, stop, *prepared, end_update, force_resume, continuing, args.behavior_telemetry)
     finally:
         TRAINING_RUNTIME.reset(token)
 
@@ -1898,7 +2155,7 @@ def run_workers(args, device, stop, meta, actor, critic, ref, pool, end_update, 
     worker_count = args.num_envs // args.envs_per_worker
     threaded = args.worker_mode == "threads"
     processes = []
-    thread_pool = None
+    thread_pool = grouped_host = grouped_workers = grouped_thread_pool = None
     print(f"Macro PPO on {device} with {worker_count} workers × {args.envs_per_worker}", flush=True)
     creationflags = subprocess_priority_flags(args)
     if os.name == "nt":
@@ -1910,26 +2167,46 @@ def run_workers(args, device, stop, meta, actor, critic, ref, pool, end_update, 
                            str(meta.get("myon_delivery_gate", meta["env_dim"] in (102, MACRO_V4_ENV_DIM))).lower(),
                            "--chars", worker_chars, "--pipeline-telemetry",
                            *(["--behavior-telemetry"] if behavior else []),
-                           *(["--p1-char", str(args.p1_char)] if args.p1_char is not None else [])]
+                           *(["--p1-char", str(args.p1_char)] if args.p1_char is not None else []),
+                           *(["--macro-schema", GENERIC_MACRO_V3_SCHEMA]
+                             if meta.get("macro_schema") == GENERIC_MACRO_V3_SCHEMA else [])]
+            command = node_worker_command(args)
+            def start_worker(arguments):
+                return subprocess.Popen([*command, *arguments], cwd=ROOT, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, bufsize=0, start_new_session=os.name != "nt",
+                                        creationflags=creationflags)
+
+            if args.grpo_ratio:
+                char = 5 if args.p1_char is None else args.p1_char
+                rows = json.loads(args.grpo_pool.read_bytes())["snapshots"]
+                chars = {char, *(row["opponent"] for row in rows if row["targetChar"] == char and
+                                 (args.opp_chars is None or row["opponent"] in args.opp_chars))}
+                grouped_args = [str(args.grpo_group_size), *worker_args[1:]]
+                grouped_args[grouped_args.index("--chars") + 1] = ",".join(map(str, sorted(chars)))
+                if "--behavior-telemetry" in grouped_args:
+                    grouped_args.remove("--behavior-telemetry")
+                if threaded:
+                    preload = [("pool", str(args.grpo_pool.resolve()), {"grpo": True})]
+                    grouped_args = ["1", *grouped_args, "--preload", json.dumps(preload)]
+                grouped_host = start_worker(grouped_args)
+                grouped_thread_pool = MacroThreadPool(grouped_host, 1) if threaded else None
+                grouped_workers = MacroWorkers(grouped_thread_pool.workers if threaded else [grouped_host],
+                                               args.grpo_group_size, meta["env_dim"], meta["self_dim"],
+                                               macro_schema=meta.get("macro_schema"))
             if threaded:
                 worker_args = [str(worker_count), *worker_args, "--preload", json.dumps(pool.worker_resources())]
-            command = node_worker_command(args)
             for _ in range(1 if threaded else worker_count):
-                processes.append(subprocess.Popen(
-                    [*command, *worker_args],
-                    cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-                    start_new_session=os.name != "nt",
-                    creationflags=creationflags,
-                ))
+                processes.append(start_worker(worker_args))
             thread_pool = MacroThreadPool(processes[0], worker_count) if threaded else None
             endpoints = thread_pool.workers if threaded else processes
             with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="macro-ipc") as readers:
-                workers = MacroWorkers(endpoints, args.envs_per_worker, meta["env_dim"], meta["self_dim"], behavior)
+                workers = MacroWorkers(endpoints, args.envs_per_worker, meta["env_dim"], meta["self_dim"], behavior,
+                                       macro_schema=meta.get("macro_schema"))
                 try:
                     chosen, save_resume = train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, metrics,
-                                                end_update, force_resume, continuing)
+                                                end_update, force_resume, continuing, grouped_workers)
                 except BaseException:
-                    for process in processes:
+                    for process in [*processes, *([grouped_host] if grouped_host else [])]:
                         if process.poll() is None:
                             process.kill()
                     raise
@@ -1937,9 +2214,12 @@ def run_workers(args, device, stop, meta, actor, critic, ref, pool, end_update, 
             closed = [stop_worker(worker, POOL_CLOSE if threaded else b"\x03") for worker in processes]
             if thread_pool is not None:
                 thread_pool.reader.join()
+            grouped_closed = grouped_host is None or stop_worker(grouped_host, POOL_CLOSE if threaded else b"\x03")
+            if grouped_thread_pool is not None:
+                grouped_thread_pool.reader.join()
         report = metrics.report
         report["cleanWorkerShutdown"] = worker_count if threaded and all(closed) else sum(closed)
-        if not all(closed):
+        if not all(closed) or not grouped_closed:
             raise RuntimeError("One or more macro environment workers failed to exit cleanly")
         if report["updates"][-1]["update"] != args.total_updates and not stop.is_set():
             metrics.sync()

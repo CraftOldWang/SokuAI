@@ -42,22 +42,26 @@ function pressureTrial({char=5,x=1165,distance,first=0,guard=8,motion,air=false,
   const bot=createDefenseSparringAgent({side:1,charId:char,data,rng:makeRng(seed*7919),
     profile:{accuracy:1,mash:0,escape:0,...profile}});
   const actions=new Set(), events=[];
-  let contact=-1, guardAction;
+  let contact=-1, guardAction, guardExit=-1, followupBlock=-1;
   for (let tick=0;tick<155;tick++) {
     let attack=motion[tick] ?? 0;
     if (first) attack=air&&tick===0 ? 1 : tick===(air?16:0) ? first : contact>=0 ? motion[tick-contact-1] ?? 0 : 0;
     const word=bot.word(state);
+    const previous=state.players[1].actionId;
     state=advance(state,attack,
       first&&contact<0 ? air&&tick===0 ? 1 : guard : word,data,{stats:{event(e) {
         bot.event(e);
         events.push(e);
         if (contact<0 && e.side===1 && e.kind==='blockedContact') contact=tick;
+        if (e.side===1 && e.kind==='projectileBlocked' && followupBlock<0) followupBlock=tick;
       }}});
     if (contact===tick) guardAction=state.players[1].actionId;
+    if (contact>=0 && guardExit<0 && previous>=150 && previous<=166 &&
+        (state.players[1].actionId<150 || state.players[1].actionId>166)) guardExit=tick;
     actions.add(state.players[1].actionId);
     if (contact>=0 && tick-contact>10 && state.players[0].actionId===0 && state.players[1].actionId<6) break;
   }
-  return {actions,events,guardAction};
+  return {actions,events,guardAction,guardExit,followupBlock};
 }
 
 const hitMove=(result,id)=>result.events.some(e=>e.kind==='hit' && e.side===1 && e.actionId===id);
@@ -144,7 +148,7 @@ for (const char of [5,13]) test(`blocked 623C recovery gives character ${char} a
   assert.ok(punished>=22 && chains>=22);
 });
 
-test('236C is grazed after a correct guard; wrong-block 303/304 stays on guard',t=>{
+test('236C is grazed across real guard exits and held on continuous guard',t=>{
   let dash=0, punish=0, graze=0;
   for (let seed=1;seed<=24;seed++) {
     const result=pressureTrial({x:1140,distance:95,first:18,guard:10,motion:[2,10,72],seed});
@@ -154,16 +158,20 @@ test('236C is grazed after a correct guard; wrong-block 303/304 stays on guard',
     graze+=Number(grazed(result));
   }
   t.diagnostic(`${dash}/24 forward dashes, ${graze}/24 grazes, ${punish}/24 recovery punishes`);
-  assert.ok(dash>=17 && dash<=22 && punish>=16 && graze>=16);
+  assert.ok(dash>=22 && punish>=20 && graze>=20);
+  let tight=0;
   for (const [first,guard,distance] of [[18,8,60],[26,8,60],[24,10,95]]) {
     const result=pressureTrial({x:1140,distance,first,guard,motion:[2,10,72],seed:1});
     assert.ok(result.guardAction>=159);
-    assert.ok(result.events.some(e=>e.side===1 && e.kind==='blockedContact' && e.actionId===820));
-    assert.ok(!result.actions.has(200) && !result.events.some(e=>e.kind==='hit' && e.side===0));
+    if (result.followupBlock>=0 && (result.guardExit<0 || result.followupBlock<=result.guardExit)) {
+      tight++;
+      assert.ok(!result.actions.has(200) && !result.events.some(e=>e.kind==='hit' && e.side===0));
+    } else assert.ok(result.guardExit>=0 && (grazed(result) || hitMove(result,511)));
   }
+  assert.ok(tight>0);
 });
 
-test('236B gets only an occasional dash check after a far 2A',t=>{
+test('236B is consistently checked when far 2A leaves a guard exit gap',t=>{
   let checks=0;
   for (let seed=1;seed<=24;seed++) {
     const result=pressureTrial({x:1140,distance:95,first:18,guard:10,motion:[2,10,40],seed});
@@ -171,7 +179,14 @@ test('236B gets only an occasional dash check after a far 2A',t=>{
     checks+=Number(result.actions.has(200));
   }
   t.diagnostic(`${checks}/24 forward dashes`);
-  assert.ok(checks>=2 && checks<=7);
+  assert.ok(checks>=22);
+});
+
+test('236B stays on guard when a wrong-block 3A connects without a gap', () => {
+  const result=pressureTrial({x:1140,distance:60,first:26,guard:8,motion:[2,10,40],seed:1});
+  assert.ok(result.guardAction>=159 && result.followupBlock>0);
+  assert.ok(result.guardExit>result.followupBlock);
+  assert.ok(!result.actions.has(200) && !grazed(result));
 });
 
 test('22B after a correct normal or projectile guard is escaped and punished',t=>{
@@ -195,16 +210,17 @@ test('22B after a correct normal or projectile guard is escaped and punished',t=
   assert.ok(crush.events.some(e=>e.side===1 && e.kind==='guardCrush'));
 });
 
-test('air guard into j.6C gets a graze escape and a real j.A',t=>{
-  let escaped=0, countered=0;
+test('air guard into j.6C gets a graze escape after guard exits',t=>{
+  let escaped=0, punished=0;
   for (let seed=1;seed<=24;seed++) {
     const result=pressureTrial({distance:85,first:24,motion:[72],air:true,seed});
     assert.equal(result.guardAction,158);
     escaped+=Number([202,203,214,225,226].some(id=>result.actions.has(id)));
-    countered+=Number(grazed(result) && result.events.some(e=>e.kind==='comboHit' && e.side===1 && e.actionId===306));
+    assert.ok(result.guardExit>0);
+    punished+=Number(grazed(result) || result.events.some(e=>e.kind==='comboHit' && e.side===1 && e.actionId===306));
   }
-  t.diagnostic(`${escaped}/24 airborne escapes, ${countered}/24 grazes followed by a damaging j.A`);
-  assert.ok(escaped>=17 && escaped<=22 && countered>=16);
+  t.diagnostic(`${escaped}/24 airborne escapes, ${punished}/24 grazes or damaging j.A counters`);
+  assert.ok(escaped>=22 && punished>=22);
 });
 
 test('seeded mixup reads produce real correct guards and wrong-block events', t => {

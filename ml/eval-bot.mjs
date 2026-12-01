@@ -7,7 +7,7 @@ import { Ha as fighting } from '../battle/game-rules.mjs';
 import { loadGodDriver, godOpponent } from '../battle/god-ai.mjs';
 import { loadYoumuDriver } from '../battle/youmu-ai.mjs';
 import { evaluationDecks, startYoumuDeckMatch } from './youmu-decks.mjs';
-import { BUTTON_NAMES, DIR9_NAMES, MACRO_V3_ENV_DIM } from './features.mjs';
+import { BUTTON_NAMES, DIR9_NAMES } from './features.mjs';
 import { createAgent, loadModel, makeRng, matchWinner } from './policy-runtime.mjs';
 
 import { spiritObserver, spiritSummary } from './spirit-economy.mjs';
@@ -137,7 +137,7 @@ export async function main(argv = process.argv.slice(2)) {
   const opponentLabel = oppPolicy ? oppPolicy.version : script?.id ?? `2025 Lua Youmu (${args.difficulty})`;
   const hpLabel = oppPolicy ? 'P2' : 'Lua';
   const data = await loadMatchData(p1Char, oppChar);
-  const decks = evaluationDecks(data, policy.v4 ? {...policy, envDim:MACRO_V3_ENV_DIM} : policy, args, script, oppPolicy);
+  const decks = evaluationDecks(data, policy, args, script, oppPolicy);
   if (args.mode === 'full-match') {
     const neutral = args.neutral ? await import('../analysis/neutral/eval-neutral-benchmark.mjs') : null;
     const measureNeutral = neutral?.measureNeutral ?? neutral?.measure;

@@ -1,6 +1,7 @@
 import { advance } from '../battle/engine.mjs';
 import { replayStepper } from '../battle/advance-frame.mjs';
 import { godDeck } from '../battle/god-ai-decks.mjs';
+import { GENERIC_MACRO_V3_SCHEMA, MACRO_V3_ENV_DIM, MACRO_V4_ENV_DIM } from './features.mjs';
 import { MAINSTREAM_YOUMU_DECKS, getMainstreamOpponentDeck, hasMainstreamOpponentDeck } from './opponent-decks.mjs';
 import { Ha as fighting, Ma as initializeReplay } from '../battle/game-rules.mjs';
 
@@ -11,14 +12,15 @@ export const DEFAULT_DECKS = [
 
 export { MAINSTREAM_YOUMU_DECKS };
 
-export function mainstreamDeck(data, char, index) {
-  if (char === 5) return MAINSTREAM_YOUMU_DECKS[index];
-  return hasMainstreamOpponentDeck(char) ? getMainstreamOpponentDeck(char, index) : godDeck(data, char);
+const godProfileSlots = 4;
+export function mainstreamDeck(data, char, index = 0) {
+  return hasMainstreamOpponentDeck(char) ? getMainstreamOpponentDeck(char, index) :
+    godDeck(data, char, index % godProfileSlots);
 }
 
-export function trainingDecks(data, envDim, opponent, config, rng, p1Char=5) {
+export function trainingDecks(data, envDim, opponent, config, rng, p1Char=5, genericV3=false) {
   const {p1Deck, p1DeckId, p2DeckId} = config;
-  if (p1Char !== 5) {
+  if (p1Char !== 5 || genericV3) {
     const sample = char => mainstreamDeck(data, char, Math.floor(rng() * 3));
     const char = opponent.char ?? 5;
     return [p1Deck !== undefined || p1DeckId !== undefined ? explicitDeck(data, p1Deck ?? p1DeckId, p1Char) : sample(p1Char),
@@ -28,12 +30,13 @@ export function trainingDecks(data, envDim, opponent, config, rng, p1Char=5) {
     return p1Deck === undefined ? DEFAULT_DECKS : [explicitDeck(data, p1Deck, 5), DEFAULT_DECKS[1]];
   }
   const sample = () => MAINSTREAM_YOUMU_DECKS[Math.floor(rng() * MAINSTREAM_YOUMU_DECKS.length)];
+  const mainstream = [MACRO_V3_ENV_DIM, MACRO_V4_ENV_DIM].includes(envDim);
   const playerDeck = p1Deck !== undefined ? explicitDeck(data, p1Deck, p1Char) :
-    envDim === 102 && p1DeckId === undefined ? sample() : godDeck(data, p1Char, p1DeckId);
+    mainstream && p1DeckId === undefined ? sample() : godDeck(data, p1Char, p1DeckId);
   return [
     playerDeck,
     opponent.humanBC && p2DeckId === undefined ? defaultOpponentDeck(data, opponent.char) :
-    envDim === 102 && opponent.type === 'neural' && p2DeckId === undefined ? sample() :
+    mainstream && opponent.type === 'neural' && p2DeckId === undefined ? sample() :
       godDeck(data, opponent.char ?? 5, p2DeckId ?? opponent.defaultDeck),
   ];
 }
@@ -56,15 +59,17 @@ function defaultOpponentDeck(data, char) {
 }
 
 export function evaluationDecks(data, policy, {deck, p1Deck, p2Deck, mode}, script, neuralOpponent) {
+  const p1Char = policy.charId ?? 5;
   const useDefaults = script || deck === 'default' || deck === 'auto' &&
     (mode === 'full-match' || policy.arch === 'gru_macro' || policy.featureVersion >= 2);
   const decks = script ? [godDeck(data, 5), godDeck(data, script.charId, script.defaultDeck)] :
     useDefaults ? [...DEFAULT_DECKS] : [[], []];
-  if (policy.envDim === 102 && (script || deck === 'auto')) {
-    decks[0] = deck === 'empty' ? [] : MAINSTREAM_YOUMU_DECKS[0];
+  const genericV3 = policy.macroSchema === GENERIC_MACRO_V3_SCHEMA;
+  const mainstream = genericV3 || [MACRO_V3_ENV_DIM, MACRO_V4_ENV_DIM].includes(policy.envDim);
+  if (mainstream && (script || deck === 'auto' || genericV3 && deck === 'default')) {
+    decks[0] = deck === 'empty' ? [] : mainstreamDeck(data, p1Char);
     if (neuralOpponent) decks[1] = MAINSTREAM_YOUMU_DECKS[0];
   }
-  const p1Char = policy.charId ?? 5;
   if (p1Char !== 5 && decks[0].length) {
     decks[0] = mainstreamDeck(data, p1Char, 0);
     if (!script && (neuralOpponent?.charId ?? 5) === 5) decks[1] = MAINSTREAM_YOUMU_DECKS[0];

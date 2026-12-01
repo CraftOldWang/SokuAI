@@ -1,13 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import { basename, dirname, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { replayStepper } from '../battle/advance-frame.mjs';
-import { readPartition } from '../analysis/pressure/training-snapshot-pool.mjs';
+import { readBenchmarkExclusions, readPartition } from '../analysis/pressure/training-snapshot-pool.mjs';
 import { loadMatchData } from '../battle/engine.mjs';
 import { Ha as fighting, Ma as initialize } from '../battle/game-rules.mjs';
 import {
@@ -349,7 +349,18 @@ async function appendFile(dstStream, srcPath) {
 }
 
 export async function selectCharacterReplays(args) {
-  const {rows, sets, heldRows} = await readPartition(args.manifest, args.benchmarkReport);
+  let rows, sets, heldRows = [], heldSizes;
+  if (args.excludePinnedBeforeRead) {
+    const pinned = await readBenchmarkExclusions();
+    const manifest = JSON.parse(await readFile(args.manifest, 'utf8'));
+    const extra = args.benchmarkReport ? await readPartition(args.manifest, args.benchmarkReport) : undefined;
+    sets = new Set([...pinned.sets, ...(extra?.sets ?? [])]);
+    heldSizes = new Set([...pinned.heldSizes, ...(extra?.heldRows.map(row => row.bytes) ?? [])]);
+    rows = manifest.replays.filter(row => row.verified?.ok && row.set != null &&
+      !sets.has(String(row.set)) && !pinned.heldIds.has(row.id));
+  } else {
+    ({rows, sets, heldRows} = await readPartition(args.manifest, args.benchmarkReport));
+  }
   const fileOf = row => resolve(dirname(args.manifest), row.file);
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
   const heldHashes = new Set(await Promise.all(heldRows.map(async row => digest(await readFile(fileOf(row))))));
@@ -361,7 +372,9 @@ export async function selectCharacterReplays(args) {
         (Number.isFinite(rating) ? rating >= (args.minElo ?? 0) : args.allowUnrated && rating == null);
     });
     if (!sides.length) continue;
-    const path = fileOf(row), bytes = await readFile(path), hash = digest(bytes);
+    const path = fileOf(row);
+    if (heldSizes && (heldSizes.has(row.bytes) || heldSizes.has((await stat(path)).size))) continue;
+    const bytes = await readFile(path), hash = digest(bytes);
     if (seen.has(hash) || heldHashes.has(hash)) continue;
     const replay = parseReplayBinary(bytes), players = [replay.player1, replay.player2];
     if (bytes.length !== row.bytes || replay.frameCount !== row.verified.frameCount ||

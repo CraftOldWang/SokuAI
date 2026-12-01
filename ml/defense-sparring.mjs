@@ -1,6 +1,7 @@
 import { advance, startMatch } from '../battle/engine.mjs';
 import { Ca as grounded, W as timeStop, y as short } from '../battle/game-rules.mjs';
 import { techDefense } from './specialist-drill.mjs';
+import { hasCoverShot } from './myon.mjs';
 
 const guard = id => id >= 150 && id <= 166;
 const guardType = id => id === 158 ? 'airGuard' : id >= 159 ? 'wrongBlock' : 'correctBlock';
@@ -76,15 +77,13 @@ function recoveryFrames(data, p) {
   return remaining.reduce((sum,pose)=>sum+pose.duration,0)-p.poseFrame;
 }
 
-function gapResponse(action, previous, contact) {
+function gapResponse(action, contact) {
   if (slowGroundBullet(action) && melee(contact?.normal) && contact.type !== 'airGuard') return 'closeBullet';
-  // 302 is the port's 6A; cover the requested 303 as well.
-  if (action === 511 && contact?.type === 'wrongBlock' && previous===contact.normal && [302,303,304].includes(previous)) return 'hold';
-  if (action === 511) return 'dash';
+  if (action === 511 || action === 510 && contact) return 'specialGap';
   if (action === 560 && ['correctBlock','projectileBlocked'].includes(contact?.type)) return 'border';
   if (action === 560 && contact?.type === 'wrongBlock') return 'hold';
-  if (action === 510 && previous===contact?.normal && [301,311].includes(previous)) return 'check';
   if (action >= 400 && action <= 418) {
+    if (action === 415 && contact?.type === 'airGuard' && contact.normal === 307) return 'airGap';
     return contact?.type === 'airGuard' && airMelee(contact.normal) ? 'air' : 'groundBullet';
   }
   return null;
@@ -129,7 +128,7 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     rng = nextRng;
     settings = {accuracy:.82 + rng() * .12, mash:.18 + rng() * .49, punish:.98,
       escape:.24 + rng() * .43, spirit:400 + Math.floor(rng() * 251), blocks:3 + Math.floor(rng()*3),
-      graze:.8, lightGraze:.18, airEscape:.8, closeGraze:.9, grazeDP:.5, reversalCard:.4, ...profile};
+      graze:.8, airEscape:.8, closeGraze:.9, grazeDP:.5, reversalCard:.4, ...profile};
     memory = {words:[], hits:0, lastBlock:-Infinity, nextAttempt:0, action:null, animation:-1,
       mistake:false, approaching:false, hitstop:0, wasGuard:false};
   }
@@ -141,8 +140,11 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     const back = p.positionX === q.positionX ? (p.direction === 1 ? 4 : 8) : p.positionX > q.positionX ? 8 : 4;
     const forward = back ^ 12, distance = Math.abs(p.positionX - q.positionX);
     const blocking = guard(p.actionId), normal = melee(q.actionId);
+    const chargeAction = youmu && (q.actionId === 302 || q.actionId === 304);
     const newMove = q.actionId !== m.action || q.currentFrame < m.animation;
-    if (blocking && (!m.wasGuard || p.hitstop > m.hitstop || m.blockedProjectile)) {
+    const projectileBlock = m.blockedProjectile;
+    const newBlock = blocking && (!m.wasGuard || p.hitstop > m.hitstop || projectileBlock);
+    if (newBlock) {
       m.hits = state.frame - m.lastBlock > 90 ? 1 : m.hits + 1;
       m.lastBlock = state.frame;
       m.contact = {type:p.actionId===158 ? 'airGuard' :
@@ -156,18 +158,26 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
       m.mistake = rng() >= settings.accuracy;
       m.sawActive = false;
       m.cardAttempted = false;
+      if (q.actionId !== m.action || q.sequenceId === 0) {
+        // Sequence 1 starts eleven animation ticks after the input. A cold
+        // snapshot in that sequence needs the elapsed sequence-0 ticks too.
+        m.chargeAt = state.frame - q.currentFrame - (chargeAction && q.sequenceId === 1 ? 11 : 0);
+        m.chargeRead = undefined;
+      }
     }
     if (q.actionId !== m.action) {
-      if (m.dashUntil >= state.frame && (m.dashKind!=='air' || q.actionId>=300)) {
+      if (m.dashUntil >= state.frame && (!['air','airGap'].includes(m.dashKind) || q.actionId>=300)) {
         m.dashUntil = undefined;
         m.words.length = 0;
       }
       m.gapStart = state.frame;
-      m.response = youmu && !turtle && gapResponse(q.actionId,m.action,state.frame-m.lastBlock<=55 ? m.contact : undefined);
+      m.response = youmu && !turtle && gapResponse(q.actionId,state.frame-m.lastBlock<=55 ? m.contact : undefined);
       m.gapAttempted = false;
       m.gapCovered = false;
       m.punishDecision = undefined;
     }
+    if (newBlock && ['specialGap','airGap'].includes(m.response) &&
+        projectileBlock) m.gapAttempted = true;
     m.action = q.actionId;
     m.animation = q.currentFrame;
     const attack = q.actionId >= 300 ? attackPose(data,q.characterId,q,true) : {};
@@ -189,19 +199,24 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     const flags = pose?.attackFlags;
     let low = flags?.lowHit && !flags.midHit;
     if (flags && flags.midHit !== flags.lowHit && m.mistake && m.response !== 'hold') low = !low;
-    const hold = back | (low ? 2 : 0);
     m.gapCovered ||= ['groundBullet','closeBullet'].includes(m.response) && incoming;
-    const chargeStartup = youmu && (q.actionId === 302 || q.actionId === 304) &&
-      q.mem?.[2036] && attack.pose && !m.sawActive;
-    if (chargeStartup && nearbyBullet) {
+    const chargeStartup = chargeAction && (q.mem?.[2036] || q.sequenceId === 1) && attack.pose && !m.sawActive;
+    const coveredCharge = chargeAction && hasCoverShot(state,1-side);
+    if (coveredCharge && (q.sequenceId === 1 || chargeStartup) && state.frame-m.chargeAt >= 18 && !turtle) {
+      m.chargeRead ??= rng() < (p.spirit <= 200 ? .94 : .995);
+    }
+    if (chargeAction && m.chargeRead) low = q.actionId === 304;
+    const hold = back | (low ? 2 : 0);
+    if ((coveredCharge || m.chargeRead) && (chargeStartup || q.sequenceId === 1)) {
       m.words.length = 0;
       return hold;
     }
     if (p.hitstop || short(q,timeStop) > 0) return hold;
     if (m.response === 'hold') return hold;
+    if (blocking && ['specialGap','airGap'].includes(m.response)) return hold;
     if (m.words.length) return m.words.shift();
     // A tap also sets the latch on entry. It clears on the first released frame.
-    const nakedCharge = chargeStartup && (q.sequenceId > 0 || q.currentFrame > 0);
+    const nakedCharge = chargeStartup && !coveredCharge && !nearbyBullet && (q.sequenceId > 0 || q.currentFrame > 0);
     const ground = grounded({state,data},p);
     const free = ground && p.actionId <= 5;
     const airFree = !ground && (p.actionId < 50 || [202,203,214].includes(p.actionId));
@@ -251,8 +266,8 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
         return p.actionId===200 ? forward | D : 0;
       }
       if (free && m.grazedAt !== undefined && candidate && !incoming && q.positionY<80) return startJab();
-      if (free && m.dashKind !== 'air') return forward | D;
-      if (airFree && m.dashKind === 'air') {
+      if (free && !['air','airGap'].includes(m.dashKind)) return forward | D;
+      if (airFree && ['air','airGap'].includes(m.dashKind)) {
         if (distance<130 && Math.abs(p.positionY-q.positionY)<125 && m.grazedAt!==undefined && !incoming) {
           return p.prevWord & A ? 0 : A;
         }
@@ -262,23 +277,26 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     }
     const groundBulletGap = !m.gapCovered && !attack.active && distance>=70 && distance<=220 && q.positionY<165 &&
       q.currentFrame<=28 && state.frame-m.gapStart<=28 && state.frame>=m.nextAttempt;
+    const airGap = m.response === 'airGap';
     if (m.response && !m.gapAttempted && state.frame-m.gapStart<=40 && (distance<=250 || closeBulletGap) &&
         (m.response!=='closeBullet' || closeBulletGap) &&
         (m.response!=='groundBullet' || groundBulletGap) &&
-        (m.response==='air' ? airFree || p.actionId===158 : free || m.response==='border' && ground && blocking && p.actionId<=157)) {
+        (airGap ? airFree : m.response==='air' ? airFree || p.actionId===158 : free || m.response==='border' && ground && blocking && p.actionId<=157)) {
       m.gapAttempted = true;
-      const chance=m.response==='closeBullet' ? settings.closeGraze : m.response==='check' ? settings.lightGraze :
-        m.response==='air' ? settings.airEscape : settings.graze;
+      const chance=m.response==='closeBullet' ? settings.closeGraze : m.response==='specialGap' ? Math.max(.95,settings.graze) :
+        airGap ? Math.max(.95,settings.airEscape) : m.response==='air' ? settings.airEscape : settings.graze;
       if (rng() < chance) {
         if (closeBulletGap && charId===5 && free && p.spirit >= 200 && rng() < settings.grazeDP) {
           m.words = [2,forward|2|C];
           return forward;
         }
-        m.dashUntil = state.frame + (m.response==='air' ? 85 : 42);
+        m.dashUntil = state.frame + (airGap || m.response==='air' ? 85 : 42);
         m.dashKind = m.response;
         m.grazedAt = undefined;
         m.projectileGrazed = false;
-        if (m.response==='air') {
+        if (airGap || m.response==='air') {
+          if (airGap && distance < 105 && Math.abs(p.positionY-q.positionY) < 70 && !incoming && !(p.prevWord & A)) return A;
+          if (airGap) return p.prevWord & D ? forward : forward|D;
           m.words = blocking ? [forward,forward|D] : [forward,0,forward];
           return blocking ? forward|D : 0;
         }
@@ -288,7 +306,7 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     }
     const stressed = p.spirit <= settings.spirit || m.hits >= settings.blocks && state.frame - m.lastBlock <= 90;
     const canBorderEscape = blocking && p.actionId <= 158;
-    const escapeCharge = nakedCharge && (canBorderEscape || stressed && free);
+    const escapeCharge = nakedCharge && (canBorderEscape || free && (stressed || !candidate));
     if ((stressed || escapeCharge) && distance <= 240 && (escapeCharge || state.frame >= m.nextAttempt) &&
         (free || canBorderEscape)) {
       m.nextAttempt = state.frame + 9;

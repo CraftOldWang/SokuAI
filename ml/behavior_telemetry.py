@@ -8,12 +8,16 @@ REWARD_KEYS = (
     "damageDealt", "damageTaken", "winBonus", "selfGuardCrush", "lowSpiritFlight",
     "limit100", "comboDrop", "techCatch", "punish", "guardCrush", "spiritDamage",
     "counterHit", "escapeCatch", "graze", "wastedSpell", "block", "counterTaken",
+    "uncoveredCharge", "gapless236b", "gapped236",
 )
 COUNTER_KEYS = (
     "totalMacros", "completed", "interrupted", "invalidCancel", "charged3ATotal",
     "uncoveredCharged3A", "spell603_604Total", "spell603_604ChipOnly", "b236Count",
     "c236Count", "b236GapCount", "c236GapCount", "airJ6cGapCount", "selfGuardCrushCount",
     "fightingFrames", "lowSpiritFlightFrames",
+    "clone602Casts", "clone602ActiveFrames", "clone602Damage", "clone602GuardCrushes",
+    "clone605Casts", "clone605ActiveFrames", "clone605Damage", "clone605GuardCrushes",
+    "airJ6cContacts",
 )
 BUCKETS = ("other", "lua", "anchor", "selfplay", "human-bc", "defense-sparring",
            "always-tech", "tech_reactive", "iron_turtle", "remilia_22b", "easy", "normal", "hard", "super", "human")
@@ -79,6 +83,7 @@ def summarize_behavior(opponents, actions, entropy, returns, residual, episodes,
     for key in ("completed", "interrupted", "invalidCancel"):
         macro_health[f"{key}Rate"] = ratio(counts.pop(key), macros)
     counts["c236ToB236Ratio"] = ratio(counts["c236Count"], counts["b236Count"])
+    counts["airJ6cGapRate"] = ratio(counts["airJ6cGapCount"], counts["airJ6cContacts"])
     counts["lowSpiritFlightFrameFrac"] = ratio(counts.pop("lowSpiritFlightFrames"), counts.pop("fightingFrames"))
     signed, absolute = np.split(totals[len(COUNTER_KEYS):], 2)
     absolute_total = float(absolute.sum())

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { loadMatchData, ids } from '../pressure/pressure-engine.mjs';
@@ -48,7 +48,9 @@ export async function run({save=true}={}) {
     for (const r of entries) {
       assert.ok(!seen.has(r.id),r.id);
       seen.add(r.id);
-      const hash = sha256(await readFile(resolve(root,r.file)));
+      const path=resolve(root,r.file);
+      if (split.overlaps(r) || split.overlaps({bytes:(await stat(path)).size})) { excluded++; continue; }
+      const hash = sha256(await readFile(path));
       if (split.overlaps({...r,sha256:hash})) { excluded++; continue; }
       const sides=eligibleSides(r,bounds);
       assert.ok(sides.length,r.id);

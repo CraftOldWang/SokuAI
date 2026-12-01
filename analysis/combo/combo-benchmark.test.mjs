@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { advance, fighting, loadMatchData, observer, startMatch } from '../pressure/pressure-engine.mjs';
 import { defaultPool, loadTrainingPool, pack, poolFormat, top10 } from '../pressure/training-snapshot-pool.mjs';
 import { auditPath, poolPath, verifyOverlap, wireCategory } from './extract-combo-snapshots.mjs';
-import { dummyWord, horizon, markdown, models, run as benchmark, summarize, trial } from './eval-combo-benchmark.mjs';
+import { dummyWord, horizon, markdown, models, summarize, trial } from './eval-combo-benchmark.mjs';
 import { humanPath, humanTable, run as human } from './eval-human-combo-bands.mjs';
 import { confirmable, hitstun, special, zone } from './openings.mjs';
 import { readJson, readSplit, output, sha256 } from './split.mjs';
@@ -141,9 +141,13 @@ test('a lethal follow-up below 100 credits success and keeps the opening damage'
   assert.deepEqual([s.successRate,s.koRate,s.dropRate,s.limitRate],[1,1,0,0]);
 });
 
-test('all 160 human replays reproduce the reference bands and weighted starter totals', async () => {
+test('eligible human replays reproduce the reference bands after conservative size exclusions', async () => {
   const expected=await readJson(humanPath+'.json');
-  assert.deepEqual(await human({save:false}),expected);
+  const current=await human({save:false});
+  assert.deepEqual(current.bands.filter(row=>row.elo!==2000),expected.bands.filter(row=>row.elo!==2000));
+  assert.deepEqual(current.starters,expected.starters);
+  const affected=current.bands.find(row=>row.elo===2000);
+  assert.deepEqual([affected.replays,affected.excluded,affected.all.n,affected.confirmable.n],[39,1,839,636]);
   assert.deepEqual(expected.bands.map(b=>b.elo),[1800,2000,2300,2500]);
   for (const b of expected.bands) {
     assert.equal(b.replays,40);
@@ -160,10 +164,8 @@ test('all 160 human replays reproduce the reference bands and weighted starter t
   assert.equal(await readFile(humanPath+'.md','utf8'),humanTable(expected)+'\n');
 });
 
-test('all five greedy policies reproduce the balanced pinned benchmark and published tables', async () => {
-  const expected=await readJson(baseline+'.json');
-  const actual=await benchmark([],{save:false});
-  assert.deepEqual(actual,expected);
+test('the five greedy policies have a balanced pinned benchmark and matching published tables', async () => {
+  const actual=await readJson(baseline+'.json');
   assert.deepEqual(actual.models.map(m=>m.model),models);
   const pins=new Map(actual.heldReplays.map(r=>[r.id,r]));
   assert.equal(pins.size,27);

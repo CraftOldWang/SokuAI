@@ -128,7 +128,7 @@ export function measureForensics(replay, data, sides = [0], finalFrame, observe)
     if (observe) {
       const sourceLog = logs[e.kind === 'projectileGrazed' ? 1-e.side : e.side];
       const source = e.object ? sourceLog.origins.get(e.object.handle) : sourceLog.attack;
-      observe.event(e,source,frame,round,state.players);
+      observe.event(e,source,frame,round,state.players,state);
     }
     if (e.kind === 'projectileBlocked' && e.object?.manager === 1-e.side) {
       log.counts.bulletBlocks++;
@@ -197,7 +197,12 @@ export function measureForensics(replay, data, sides = [0], finalFrame, observe)
         log.pendingSpirit = log.pendingOrbs = 0;
         if (log.link && frame > log.link.frame + 45) closeLink(log);
       }
+      const before = active && observe?.frame && {players:state.players.map(p=>({hp:p.hp, characterId:p.characterId,
+        actionId:p.actionId, sequenceId:p.sequenceId, currentFrame:p.currentFrame,
+        ...(observe.frameDetails ? {spirit:p.spirit,hitstop:p.hitstop,positionX:p.positionX,positionY:p.positionY} : {}),
+        mem:{2262:p.mem[2262],2263:p.mem[2263]}}))};
       step(replay.player1.inputWords[index] ?? 0,replay.player2.inputWords[index] ?? 0);
+      if (before) observe.frame(before,state,state.matchState!==fighting);
     }
   } finally { globalThis.pressureTap = null; }
   endRound();

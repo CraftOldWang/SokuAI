@@ -37,8 +37,8 @@ def job_flags(overrides):
         if value is None:
             continue
         if isinstance(value, bool):
-            if key == "pipeline":
-                flags.append("--pipeline" if value else "--no-pipeline")
+            if key in ("pipeline", "behavior-telemetry"):
+                flags.append(f"--{key}" if value else f"--no-{key}")
             elif key in ("verify-parity", "reset-best-on-resume"):
                 if value:
                     flags.append(f"--{key}")
@@ -157,7 +157,7 @@ def main(argv=None):
     parser.add_argument("--jobs-config", type=Path, required=True,
                         help="JSON array of named jobs and single-trainer overrides. Updates are absolute on resume.")
     parser.add_argument("--schedule", choices=("concurrent", "round-robin"), default="concurrent")
-    parser.add_argument("--chunk-updates", type=ppo.positive_int, default=1,
+    parser.add_argument("--round-robin-chunk", "--chunk-updates", dest="chunk_updates", type=ppo.positive_int, default=1,
                         help="Updates per round-robin turn before saving and releasing its worker pool")
     parser.add_argument("--out-dir", type=Path)
     opts, defaults = parser.parse_known_args(sys.argv[1:] if argv is None else argv)

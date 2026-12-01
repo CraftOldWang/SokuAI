@@ -29,11 +29,11 @@ export async function selectMacroReplays(args) {
       if (await stat(candidate).catch(e => { if (e.code !== 'ENOENT') throw e; })) { path = candidate; break; }
     }
     if (!path) {
-      if (args.benchmarkReport || args.minElo !== undefined) throw Error('Benchmark and Elo filters require a replay manifest');
+      if (args.benchmarkReport || args.minElo !== undefined || args.excludePinnedBeforeRead) throw Error('Benchmark and Elo filters require a replay manifest');
       return selectReplays(args);
     }
   }
-  if (args.minElo !== undefined) {
+  if (args.minElo !== undefined || args.excludePinnedBeforeRead) {
     const {selected, skipped, heldSets} = await selectCharacterReplays({...args, manifest:path, limit:0});
     const replays = Array.from(Map.groupBy(selected, row => row.replayId).values(),
       sides => ({...sides[0], eligibleSides:sides.map(row => row.side)}));

@@ -39,6 +39,15 @@ export async function readPartition(source = manifestPath, benchmark = baselineP
     heldRows: manifest.replays.filter(r => heldIds.has(r.id)), check};
 }
 
+export async function readBenchmarkExclusions() {
+  const { sets, heldIds, heldRows } = await readPartition();
+  if (heldIds.size !== 27 || heldRows.some(row => !Number.isSafeInteger(row.bytes) || row.bytes <= 0)) {
+    throw Error('Expected 27 held-out replay IDs with known payload sizes');
+  }
+  const heldSizes = new Set(heldRows.map(row => row.bytes));
+  return { sets, heldIds, heldSizes };
+}
+
 // Each compressed record owns its engine arrays. A reset inflates just one record.
 export function pack(key, state) {
   return {...key, packed: deflateRawSync(serialize({key, state})).toString('base64')};
@@ -46,6 +55,19 @@ export function pack(key, state) {
 
 export async function loadTrainingPool(path = defaultPool, {specialist = false, combo = false, generic = false} = {}) {
   const pool = JSON.parse(await readFile(path, 'utf8'));
+  if (pool.format === 'grpo-snapshots/v1') {
+    const {verifyGrpoRows} = await import('./grpo-snapshot-pool.mjs');
+    if (!pool.snapshots?.length) throw Error('Empty GRPO snapshot pool');
+    await verifyGrpoRows(pool.snapshots);
+    const groups = Map.groupBy(pool.snapshots, row => row.opponent);
+    const restore = ({packed, ...key}) => restoreSnapshot(Buffer.from(packed,'base64'),key,key.targetChar);
+    return {groups, rows:pool.snapshots, restore, at:i=>restore(pool.snapshots[i]),
+      opponentModel:pool.opponentModel && resolve(dirname(path instanceof URL ? fileURLToPath(path) : path),pool.opponentModel),
+      sample(char,rng) {
+        const rows = groups.get(char);
+        return restore(rows[Math.floor(rng()*rows.length)]);
+      }};
+  }
   if (pool.format !== poolFormat || !pool.snapshots?.length) throw Error('Unsupported training pool');
   const targetChar = pool.targetChar ?? 5;
   const rival = targetChar !== 5;
@@ -100,6 +122,8 @@ function restoreSnapshot(packed, descriptor, targetChar) {
       state.players[1-key.side].characterId !== key.opponent) throw Error('Snapshot cache mismatch');
   const defender = state.players[1-key.side];
   if (key.category==='guard_crush_followup' && ![143,145].includes(defender.actionId) ||
+      key.category==='22b_crush' && ![143,145].includes(defender.actionId) ||
+      key.category==='remilia_22b' && ![560,564].includes(defender.actionId) ||
       key.category==='remilia_22b_defense' && defender.actionId!==560 ||
       key.category==='remilia_564_punish' && defender.actionId!==564) throw Error('Invalid drill starting action');
   return {state, key};
@@ -108,10 +132,14 @@ function restoreSnapshot(packed, descriptor, targetChar) {
 export async function loadSharedTrainingPool(path, options) {
   const pool = await loadTrainingPool(path, options);
   const groups = new Map(), records = [];
+  const original = pool.rows && new Map(pool.rows.map((row,index)=>[row,index]));
+  const indices = original && new Int32Array(pool.rows.length);
   let bytes = 0;
   for (const [char, rows] of pool.groups) {
     const start = records.length;
-    for (const {packed, ...descriptor} of rows) {
+    for (const row of rows) {
+      const {packed, ...descriptor} = row;
+      if (indices) indices[original.get(row)] = records.length;
       const key = Buffer.from(JSON.stringify(descriptor));
       const state = Buffer.from(packed, 'base64');
       records.push([key, state]);
@@ -130,16 +158,20 @@ export async function loadSharedTrainingPool(path, options) {
     }
   }
   offsets[i] = offset;
-  return {data, offsets, groups, targetChar:pool.targetChar};
+  return {data, offsets, groups, targetChar:pool.targetChar, indices, opponentModel:pool.opponentModel};
 }
 
-export function attachTrainingPool({data, offsets, groups, targetChar}) {
+export function attachTrainingPool({data, offsets, groups, targetChar, indices, opponentModel}) {
   const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  return {groups, sample(char, rng) {
+  function restore(index) {
+    if (!Number.isInteger(index) || index < 0 || 2*index+2 >= offsets.length) throw Error('Invalid snapshot index');
+    const i = 2*index;
+    const descriptor = JSON.parse(bytes.toString('utf8', offsets[i], offsets[i + 1]));
+    return restoreSnapshot(bytes.subarray(offsets[i + 1], offsets[i + 2]), descriptor, targetChar ?? descriptor.targetChar);
+  }
+  return {groups, opponentModel, at:indices && (i=>restore(indices[i])), sample(char, rng) {
     const group = groups.get(char);
     if (!group) throw Error('No training snapshots for opponent ' + char);
-    const i = (group[0] + Math.floor(rng() * group[1])) * 2;
-    const descriptor = JSON.parse(bytes.toString('utf8', offsets[i], offsets[i + 1]));
-    return restoreSnapshot(bytes.subarray(offsets[i + 1], offsets[i + 2]), descriptor, targetChar);
+    return restore(group[0] + Math.floor(rng() * group[1]));
   }};
 }

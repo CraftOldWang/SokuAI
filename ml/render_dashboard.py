@@ -125,6 +125,10 @@ def summary_cards(metrics):
                        ("Mean gradient norm", "gradNorm")):
         if any(row.get(key) is not None for row in updates):
             cards.append((label, display(latest.get(key)), "Last recorded update"))
+    if grpo := latest.get("grpo"):
+        cards.append(("GRPO groups", display(grpo.get("groups")), f"{grpo['trajectories']} trajectories in the last update"))
+        cards.append(("GRPO mean return", display(grpo.get("meanReturn")),
+                      f"Best {display(grpo.get('bestReturn'))} · Zero variance {display(grpo.get('zeroVarFrac'), True)}"))
     if macro:
         frames = sum(row.get("gameFrames", 0) for row in updates)
         cards.append(("Game frames/s", display(frames / update_total if update_total else None),
@@ -424,6 +428,16 @@ function chartConfigs(updates, baseline, arch) {
     series: [series("snapshotEpisodes", "Pressure snapshots", 0), series("comboEpisodes", "Combo", 1),
       series("specialistEpisodes", "Specialist", 2), series("luaWarnings", "Lua warnings", 3)],
   });
+  if (updates.some(row => row.grpo)) configs.push({
+    title: "GRPO snapshot returns", left: "Discounted return",
+    series: [series("grpo.meanReturn", "Mean", 0), series("grpo.bestReturn", "Best", 1),
+      ...[...new Set(updates.flatMap(row => Object.keys(row.grpo?.perTag || {})))].map((tag, i) =>
+        series(`grpo.perTag.${tag}.meanReturn`, tag, i + 2))],
+  }, {
+    title: "GRPO group variance", left: "Advantage standard deviation", right: "Zero variance (%)",
+    series: [series("grpo.advStd", "Advantage standard deviation", 0),
+      series("grpo.zeroVarFrac", "Zero variance groups", 1, "right", true)],
+  });
   if (!updates.length) return configs;
   return configs.map(config => ({...config,
     series: config.series.filter(line => updates.some(row => valueAt(row, line) !== null)),
@@ -520,6 +534,8 @@ function behaviorConfigs(updates) {
       habits("selfGuardCrushCount", "Self guard crush", 3),
       habits("c236ToB236Ratio", "236C as % of 236B starts", 4, "right", true),
       habits("lowSpiritFlightFrameFrac", "Low-spirit flight frames", 5, "right", true),
+      habits("airJ6cContacts", "j.6A → j.6C contacts", 6),
+      habits("airJ6cGapRate", "j.6A → j.6C gaps per contact", 7, "right", true),
     ]},
     {title: "Macro Execution Health", left: "%", leftRange: [0, 100],
       series: [["completed", "Completed"], ["interrupted", "Interrupted"], ["invalidCancel", "Invalid cancel"]]
@@ -745,7 +761,7 @@ def chart_data_json(chart_data):
     return json.dumps(chart_data, allow_nan=False).replace("<", "\\u003c")
 
 
-def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None):
+def dashboard_run(tag, models_dir, metrics_path=None):
     metrics = read_metrics(metrics_path if metrics_path is not None else models_dir / f"youmu_{tag}_metrics.json")
     evaluations = {}
     for name in dict.fromkeys(("v0", "v01", "ppo_v1")):
@@ -769,13 +785,49 @@ def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None):
             if path.is_file():
                 evaluations[f"Plan 1 {difficulty}"] = read_json(path)
     baseline = evaluations.get("v01", {})
-    chart_data = {
+    return {
         "updates": metrics["updates"],
         "arch": metrics.get("arch"),
         "baseline": {key: baseline.get(key) for key in ("avgDmgDealt", "avgDmgTaken")},
+        "cards": summary_cards(metrics),
+        "benchmark": benchmark_table(evaluations),
     }
-    return make_page(TAG=html.escape(tag), CARDS=summary_cards(metrics),
-                     BENCHMARK=benchmark_table(evaluations), DATA=chart_data_json(chart_data),
+
+
+RUN_PICKER_SCRIPT = """
+<script>
+const runPicker = document.getElementById("static-run-picker");
+const runs = JSON.parse(document.getElementById("static-runs").textContent);
+runPicker.addEventListener("change", () => {
+  const run = runPicker.value ? runs[runPicker.value] : initial;
+  document.getElementById("run-subtitle").textContent = runPicker.selectedOptions[0].textContent;
+  document.getElementById("kpis").innerHTML = run.cards;
+  document.getElementById("benchmark-data").innerHTML = run.benchmark;
+  renderCharts(run.updates, run.baseline, run.arch);
+});
+</script>
+"""
+
+
+def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None, additional_metrics=()):
+    run = dashboard_run(tag, models_dir, metrics_path)
+    controls, extra_script = "", ""
+    if additional_metrics:
+        label = f"youmu_{tag}" if metrics_path is None else metrics_path.stem.removesuffix("_metrics")
+        runs = {}
+        for path in additional_metrics:
+            name = path.stem.removesuffix("_metrics")
+            if name == label or name in runs:
+                raise ValueError(f"Duplicate dashboard run: {name}")
+            runs[name] = dashboard_run(name, models_dir, path)
+        options = [f'<option value="">{html.escape(label)}</option>']
+        options.extend(f'<option value="{html.escape(name)}">{html.escape(name)}</option>' for name in runs)
+        controls = '<p><label>Training run <select id="static-run-picker">' + "".join(options) + "</select></label></p>"
+        extra_script = ('<script type="application/json" id="static-runs">'
+                        + chart_data_json(runs) + "</script>" + RUN_PICKER_SCRIPT)
+    return make_page(TAG=html.escape(tag), CARDS=run["cards"],
+                     BENCHMARK=run["benchmark"], DATA=chart_data_json(run),
+                     CONTROLS=controls, EXTRA_SCRIPT=extra_script,
                      BO3_BENCHMARK=bo3_benchmark(bo3_dir) if bo3_dir is not None else "")
 
 
@@ -784,6 +836,8 @@ def main():
     parser.add_argument("--tag")
     parser.add_argument("--models-dir", type=Path)
     parser.add_argument("--metrics", type=Path)
+    parser.add_argument("--additional-metrics", type=Path, nargs="+", default=(),
+                        help="Additional runs to include in a standalone dashboard")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--bo3-dir", type=Path, help="Directory of full-match evaluation JSON files")
     args = parser.parse_args()
@@ -792,7 +846,7 @@ def main():
     models_dir = args.models_dir or (args.metrics.parent if args.metrics is not None else Path("output/ml-models"))
     out = args.out if args.out is not None else models_dir / f"{tag}_dashboard.html"
     try:
-        document = render_dashboard(tag, models_dir, args.metrics, args.bo3_dir)
+        document = render_dashboard(tag, models_dir, args.metrics, args.bo3_dir, args.additional_metrics)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(document, encoding="utf-8")
     except (OSError, ValueError, KeyError) as error:

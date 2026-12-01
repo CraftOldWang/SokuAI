@@ -49,10 +49,12 @@ export function summarizeForensics(rows) {
   const attacks=distribution(attackCounts);
   const crushes=extra.flatMap(r=>r.crushes), specials=extra.flatMap(r=>r.specials);
   const crushStats=rows=>{
-    const converted=rows.filter(r=>r.first), twoC=converted.filter(r=>r.first.id===412).length;
+    const converted=rows.filter(r=>r.first), twoC=converted.filter(r=>r.route==='direct_2c').length;
+    const aerial=converted.filter(r=>r.route==='j2a_2c');
     const damage=sum(converted,r=>r.damage);
     return {count:rows.length,converted:converted.length,conversionRate:ratio(converted.length,rows.length),
       twoC,twoCRate:ratio(twoC,rows.length),twoCPerConversion:ratio(twoC,converted.length),
+      j2aTwoC:aerial.length,meanJ2aTwoCDamage:ratio(sum(aerial,r=>r.damage),aerial.length),
       damage,meanDamage:ratio(damage,converted.length),meanDamageAllCrushes:ratio(damage,rows.length)};
   };
   const specialStats=id=>{
@@ -62,7 +64,8 @@ export function summarizeForensics(rows) {
     const punished=occurrences.filter(r=>r.punished!==null).length, grazed=occurrences.filter(r=>r.grazed!==null).length;
     const either=occurrences.filter(r=>r.punished!==null||r.grazed!==null).length;
     const blockedPunished=occurrences.filter(r=>r.blockedPunish!==null).length;
-    return {cast,cancels,gapless,wrongBlockCandidates:occurrences.filter(r=>r.wrongCancel).length,other:cast-gapless,
+    return {cast,cancels,gapless,gapped:occurrences.filter(r=>r.gapped).length,
+      wrongBlockCandidates:occurrences.filter(r=>r.wrongCancel).length,other:cast-gapless,
       blocked,punished,punishedRate:ratio(punished,cast),grazed,grazedRate:ratio(grazed,cast),
       either,eitherRate:ratio(either,cast),blockedPunished,blockedPunishRate:ratio(blockedPunished,blocked)};
   };
@@ -83,7 +86,11 @@ export function summarizeForensics(rows) {
       whiffRate:ratio(whiffs.length,rows.length)};
   };
   const spells=extra.flatMap(r=>r.spells);
-  const spellIds=[...new Set([602,603,604,605,...spells.map(r=>r.id)])].sort((a,b)=>a-b);
+  const spellIds=[...new Set([603,604,...spells.map(r=>r.id)])].sort((a,b)=>a-b);
+  const clones=Object.fromEntries([602,605].map(id=>[id,Object.fromEntries(['casts','activeFrames','damage','guardCrushes']
+    .map(key=>[key,sum(extra,r=>r.clones[id][key])]))]));
+  const charged3A=Object.fromEntries(['total','covered','uncovered'].map(key=>[key,sum(extra,r=>r.charged3A[key])]));
+  charged3A.perBO3=ratio(charged3A.total,rows.length);
   const airStrings=sum(extra,r=>r.airStrings), farBack=sum(extra,r=>r.farBack);
   return {sets:rows.length,perspectives:sides.length,counts:c,
     guardCrush:{all:crushStats(crushes),by22B:crushStats(crushes.filter(r=>r.id===560)),other:crushStats(crushes.filter(r=>r.id!==560))},
@@ -95,9 +102,11 @@ export function summarizeForensics(rows) {
     airPressure:{strings:c.strings,stringsPer10k:ratio(10000*c.strings,c.fightingFrames),meanHits:ratio(c.stringHits,c.strings),
       spiritDrained:c.stringSpirit,meanSpirit:ratio(c.stringSpirit,c.strings),guardedJ6A:c.j6aGuards,
       followups:c.followups,gappedJ6C:c.gappedJ6C,gappedJ6CShare:ratio(c.gappedJ6C,c.followups),
+      j6cContactGapRate:ratio(c.gappedJ6C,c.gappedJ6C+c.gaplessJ6C),
       gaplessJ6C:c.gaplessJ6C,unconnectedJ6C:c.unconnectedJ6C,airStrings,
       airStringsPer10k:ratio(10000*airStrings,c.fightingFrames),airborneGuardStrings:sum(extra,r=>r.airborneGuardStrings)},
     spellCards:{...spellStats(spells),byId:Object.fromEntries(spellIds.map(id=>[id,spellStats(spells.filter(r=>r.id===id))]))},
+    clones,charged3A,
     bulletDefense:{farBack,eligibleFarFrames:c.farNoBulletFrames,farBackRate:ratio(farBack,c.farNoBulletFrames),
       farBackAll:ratio(farBack,c.fightingFrames),legacyFarBackRate:ratio(c.farNoBulletBack,c.farNoBulletFrames),
       blocksPer10k:ratio(10000*c.bulletBlocks,c.fightingFrames),grazesPer10k:ratio(10000*c.bulletGrazes,c.fightingFrames),

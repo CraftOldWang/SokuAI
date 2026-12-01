@@ -22,15 +22,23 @@ ROOT = Path(__file__).resolve().parents[1]
 MACROS = 55
 DELAYS = [0, 1, 2, 4, 8, 14]
 SELF_DIM, ENV_DIM = 77, 71
+GENERIC_MACRO_V2_SCHEMA = "generic-macro-v2"
+GENERIC_MACRO_V3_SCHEMA = "generic-macro-v3"
+GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM = 115, 91
 MACRO_V4_SCHEMA = "youmu-allchar-macro-v4"
 MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM = 138, 190
 CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM = 257, 5, 8
 MAX_GPU_PRELOAD_BYTES = 1_000_000_000
 
 
+def has_card_tokens(metadata):
+    return (metadata.get("macro_schema") in (GENERIC_MACRO_V3_SCHEMA, MACRO_V4_SCHEMA) or
+            metadata.get("feature_version") == 4)
+
+
 class MacroEncoder(RecurrentEncoder):
-    def __init__(self, self_dim, env_dim, *dimensions, feature_version=2):
-        self.has_card_embeddings = feature_version == 4
+    def __init__(self, self_dim, env_dim, *dimensions, feature_version=2, macro_schema=None):
+        self.has_card_embeddings = has_card_tokens(dict(macro_schema=macro_schema, feature_version=feature_version))
         card_width = 2 * HAND_SLOTS * CARD_EMBED_DIM if self.has_card_embeddings else 0
         super().__init__(self_dim, env_dim + card_width, *dimensions)
         if self.has_card_embeddings:
@@ -40,7 +48,7 @@ class MacroEncoder(RecurrentEncoder):
     def encode_inputs(self, self_x, env_x, self_act, opp_act, self_cards=None, opp_cards=None):
         if self.has_card_embeddings:
             if self_cards is None or opp_cards is None:
-                raise ValueError("Macro V4 requires both hands of card tokens")
+                raise ValueError("Card embedding models require both hands of card tokens")
             env_x = torch.cat((env_x, self.self_card_emb(self_cards).flatten(-2),
                                self.opp_card_emb(opp_cards).flatten(-2)), dim=-1)
         return super().encode_inputs(self_x, env_x, self_act, opp_act)
@@ -54,8 +62,8 @@ class MacroEncoder(RecurrentEncoder):
 
 
 class MacroGRU(MacroEncoder):
-    def __init__(self, *dimensions, feature_version=2):
-        super().__init__(*dimensions, feature_version=feature_version)
+    def __init__(self, *dimensions, **schema):
+        super().__init__(*dimensions, **schema)
         hidden_dim = self.gru.hidden_size
         self.macro_head = nn.Linear(hidden_dim, MACROS)
         self.macro_emb = nn.Embedding(MACROS, 32)
@@ -70,7 +78,7 @@ def macro_json_metadata(checkpoint, version):
     metadata = {**gru_json_metadata(checkpoint, version), "arch": "gru_macro", "actionRepeat": 1,
                 "macroCount": MACROS, "delayBuckets": DELAYS, "holdCadence": checkpoint.get("hold_cadence", 4),
                 "actionableDecisions": checkpoint.get("actionable_decisions", False)}
-    if checkpoint.get("feature_version") == 4:
+    if has_card_tokens(checkpoint):
         metadata.update(cardVocabSize=checkpoint["card_vocab_size"], handSlots=checkpoint["hand_slots"],
                         cardEmbedDim=checkpoint["card_embed_dim"])
     return metadata
@@ -83,23 +91,27 @@ class Dataset:
         count = meta["totalMacroSteps"]
         schema = meta.get("schema", meta.get("macroSchema"))
         v3, v4 = schema == "youmu-allchar-macro-v3", schema == MACRO_V4_SCHEMA
-        self_dim = MACRO_V4_SELF_DIM if v4 else 100 if v3 else SELF_DIM
-        generic = schema == "generic-macro-v2"
+        generic_v3 = schema == GENERIC_MACRO_V3_SCHEMA
+        card_tokens = v4 or generic_v3
+        self_dim = GENERIC_MACRO_V3_SELF_DIM if generic_v3 else MACRO_V4_SELF_DIM if v4 else 100 if v3 else SELF_DIM
+        generic = generic_v3 or schema == GENERIC_MACRO_V2_SCHEMA
         if generic and (meta.get("macroMode") != "generic" or type(meta.get("charId")) is not int or meta["charId"] not in range(20)):
             raise ValueError("Invalid generic macro character metadata")
         all_chars = generic or v3 or v4 or schema == "youmu-allchar-macro-v2"
-        env_dim = MACRO_V4_ENV_DIM if v4 else 102 if v3 else 91 if all_chars else ENV_DIM
+        env_dim = MACRO_V4_ENV_DIM if v4 else 102 if v3 else GENERIC_MACRO_ENV_DIM if all_chars else ENV_DIM
         layout = meta.get("oppActLayout", "frequency")
         if layout != ("fixed-1024-unk0" if all_chars else "frequency"):
             raise ValueError("Unknown opponent action layout")
-        if schema not in {"generic-macro-v2", "youmu-mirror-macro-v1", "youmu-mirror-macro-v2",
+        if schema not in {GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, "youmu-mirror-macro-v1", "youmu-mirror-macro-v2",
                           "youmu-allchar-macro-v2", "youmu-allchar-macro-v3", MACRO_V4_SCHEMA} or (
             meta["selfDim"], meta["envDim"], meta["macroCount"], meta["delayBuckets"]
         ) != (self_dim, env_dim, MACROS, DELAYS):
             raise ValueError("Unsupported macro dataset schema")
-        if v4 and (meta.get("macroSchema", schema), meta.get("featureVersion"),
-                   meta.get("cardVocabSize"), meta.get("handSlots")) != (schema, 4, CARD_EMBED_VOCAB, HAND_SLOTS):
-            raise ValueError("Invalid Macro V4 card metadata")
+        if card_tokens and (meta.get("macroSchema", schema), meta.get("featureVersion"),
+                            meta.get("cardVocabSize"), meta.get("handSlots"),
+                            meta.get("cardEmbedDim", CARD_EMBED_DIM if v4 else None)) != (
+                                schema, 4 if v4 else 3, CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM):
+            raise ValueError("Invalid macro card metadata")
 
         def read(name, dtype, *width):
             return np.fromfile(self.path / name, dtype=dtype).reshape(count, *width)
@@ -108,9 +120,9 @@ class Dataset:
         env = read("env.f32", "<f4", env_dim)
         actions = read("acts.i16", "<i2", 2)
         cards = tuple(read(f"{side}_card_ids.bin", "<u2", HAND_SLOTS).astype(np.int32)
-                      for side in ("self", "opp")) if v4 else ()
+                      for side in ("self", "opp")) if card_tokens else ()
         if any(np.any(ids >= CARD_EMBED_VOCAB) for ids in cards):
-            raise ValueError("Macro V4 card tokens exceed the embedding vocabulary")
+            raise ValueError("Macro card tokens exceed the embedding vocabulary")
         macro_masks = read("macro_masks.u8", "u1", MACROS)
         delay_masks = read("delay_masks.u8", "u1", MACROS)
         targets = read("targets.u16", "<u2")
@@ -193,13 +205,13 @@ class Dataset:
             {i: i + 1 for i in range(1024)} if all_chars else build_vocab(actions[train_rows, 1]))
         self.metadata = {"arch": "gru_macro", "hidden_dim": 256, "self_dim": self_dim, "env_dim": env_dim, "macro_schema": schema, "opp_act_layout": layout,
                          "delay": 0, "mask_prev_input": False, "myon_delivery_gate": meta.get("myonDeliveryGate", v3 or v4),
-                         "feature_version": 4 if v4 else 3 if v3 else 2, "use_action_mask": True,
+                         "feature_version": 4 if v4 else 3 if v3 or generic_v3 else 2, "use_action_mask": True,
                          "self_vocab": self_vocab, "opp_vocab": opp_vocab,
                          "macro_count": MACROS, "delay_buckets": DELAYS, "hold_cadence": meta["holdCadence"],
                          "actionable_decisions": bool(meta.get("actionable", False))}
         if generic:
             self.metadata.update(char_id=meta["charId"], macro_mode="generic", charId=meta["charId"], macroMode="generic")
-        if v4:
+        if card_tokens:
             self.metadata.update(card_vocab_size=CARD_EMBED_VOCAB, hand_slots=HAND_SLOTS, card_embed_dim=CARD_EMBED_DIM)
         if init_meta is not None:
             if any(key not in init_meta or self.metadata[key] != init_meta[key] for key in self.metadata):
@@ -504,7 +516,8 @@ def main():
     selection = args.checkpoint_metric
     if selection == "auto":
         selection = "balanced" if dataset.metadata["actionable_decisions"] else "accuracy"
-    model = MacroGRU(*model_dimensions(dataset.metadata), feature_version=dataset.metadata["feature_version"]).to(device)
+    model = MacroGRU(*model_dimensions(dataset.metadata), feature_version=dataset.metadata["feature_version"],
+                     macro_schema=dataset.metadata["macro_schema"]).to(device)
     if init is not None:
         model.load_state_dict(init["model_state"])
     if device.type == "cuda":
@@ -556,6 +569,8 @@ def main():
 
     if args.out_tag is not None:
         stem = args.out_tag
+    elif dataset.metadata["macro_schema"] == GENERIC_MACRO_V3_SCHEMA:
+        stem = args.tag if args.tag.endswith("_bc_macro_v3") else f"{args.tag}_bc_macro_v3"
     elif generic:
         stem = args.tag if args.tag.startswith("generic_bc_") else f"generic_bc_{args.tag}"
     else:

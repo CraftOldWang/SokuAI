@@ -24,8 +24,9 @@ function cached(cache, key, load) {
   return cache.get(key);
 }
 function resource(kind, path, options) {
-  return kind === 'model' ? cached(models, path, () => loadSharedModelSource(path)) :
-    cached(pools, JSON.stringify([path, options]), () => loadSharedTrainingPool(path, options));
+  if (kind === 'model') return cached(models, path, () => loadSharedModelSource(path));
+  if (kind === 'pool') return cached(pools, JSON.stringify([path, options]), () => loadSharedTrainingPool(path, options));
+  throw Error(`Unexpected macro worker resource ${kind}`);
 }
 for (const args of preload) await resource(...args);
 

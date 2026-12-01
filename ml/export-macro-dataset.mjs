@@ -13,7 +13,8 @@ import { advance, loadMatchData } from '../battle/engine.mjs';
 import { Ha as fighting, Ma as initialize } from '../battle/game-rules.mjs';
 import { DEFAULT_REPLAY_ROOT, parseReplayBinary } from './export-dataset.mjs';
 import { MACRO_V3_SCHEMA, MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM, MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM,
-  CARD_EMBED_VOCAB, HAND_SLOTS, ENV_DIM_V2, SELF_DIM_V2, extractHandCardTokens, macroEnvFeatures, extractSelfFeaturesV2 } from './features.mjs';
+  GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM,
+  CARD_EMBED_VOCAB, CARD_EMBED_DIM, HAND_SLOTS, ENV_DIM_V2, SELF_DIM_V2, extractHandCardTokens, macroEnvFeatures, extractSelfFeaturesV2 } from './features.mjs';
 // Prime the worker's combined provider before loading macro defaults.
 if (process.argv[2] === '--worker' && ['all','v3','v4'].includes(process.argv[5])) await loadMacroMatchData(true);
 const { createCancelClock, createMacroExecutor, DEFAULT_HOLD_CADENCE, DELAY_BUCKETS, MACRO_COUNT, MACRO_EXTRA_DIM,
@@ -26,7 +27,7 @@ const FILES = {
   'macro_masks.u8': [Uint8Array, MACRO_COUNT], 'delay_masks.u8': [Uint8Array, MACRO_COUNT],
   'targets.u16': [Uint16Array, 1], 'flags.u8': [Uint8Array, 1], 'dt.u16': [Uint16Array, 1],
 };
-const V4_FILES = { ...FILES, 'self_card_ids.bin': [Uint16Array, HAND_SLOTS], 'opp_card_ids.bin': [Uint16Array, HAND_SLOTS] };
+const CARD_FILES = { ...FILES, 'self_card_ids.bin': [Uint16Array, HAND_SLOTS], 'opp_card_ids.bin': [Uint16Array, HAND_SLOTS] };
 const ENTRY = new Map([
   [6, 5], [7, 6], [8, 7], [208, 8], [209, 9], [210, 10], [211, 8], [212, 9],
   [200, 11], [201, 12], [202, 11], [203, 12], [220, 21], [222, 22], [223, 23], [224, 24],
@@ -122,20 +123,23 @@ function writer(folder, envDim, selfDim, files) {
 
 async function worker(manifestPath, folder, schema, myonDeliveryGate) {
   const genericMode = schema.startsWith('generic-');
-  const charId = genericMode ? Number(schema.slice(8)) : undefined;
+  const genericV3 = schema.startsWith('generic-v3:');
+  const charId = genericMode ? Number(schema.slice(genericV3 ? 'generic-v3:'.length : 'generic-'.length)) : undefined;
   const v4 = schema === 'v4', v3 = schema === 'v3' || v4;
+  const hasCardTokens = genericV3 || v4;
   const all = genericMode || v3 || schema === 'all', actionable = schema !== 'v1';
-  if (v4 && endianness() !== 'LE') throw new Error('Macro V4 export requires little-endian typed arrays');
+  if (hasCardTokens && endianness() !== 'LE') throw new Error('Macro card export requires little-endian typed arrays');
   const masksFor = genericMode ? generic.extractMacroMasks : extractMacroMasks;
   const featuresFor = genericMode ? generic.extractMacroExtraFeatures : extractMacroExtraFeatures;
   const items = JSON.parse(await readFile(manifestPath, 'utf8'));
   const summary = stats(), episodes = [];
   const data = genericMode ? await loadMatchData([...new Set([charId,...items.map(i=>i.oppCharId)])]) : await loadMacroMatchData(all);
-  const envDim = v4 ? MACRO_V4_ENV_DIM : v3 ? MACRO_V3_ENV_DIM : all ? 91 : 71;
-  const selfDim = v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM;
-  const out = writer(folder, envDim, selfDim, v4 ? V4_FILES : FILES);
+  const envDim = v4 ? MACRO_V4_ENV_DIM : v3 ? MACRO_V3_ENV_DIM : all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2;
+  const selfDim = genericV3 ? GENERIC_MACRO_V3_SELF_DIM : v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM;
+  const out = writer(folder, envDim, selfDim, hasCardTokens ? CARD_FILES : FILES);
   const self = new Float32Array(selfDim), acts = new Int16Array(2);
   const maskOptions = { data, generic:genericMode, charId, actionable, v3, v4, exactHold:v3, myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
+  if (genericV3) maskOptions.macroSchema = GENERIC_MACRO_V3_SCHEMA;
   maskOptions.executor = genericMode ? generic.createMacroExecutor : createMacroExecutor;
   maskOptions.labelEvent = genericMode ? (old,p)=>generic.labelGenericEvent(old,p,maskOptions) : (old,p)=>realizedEvent(old,p,actionable,v4);
   const scanOptions = { ...maskOptions, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
@@ -178,7 +182,7 @@ async function worker(manifestPath, folder, schema, myonDeliveryGate) {
           episode.valid += Number(valid);
           episode.outOfRange += Number(acts[1] < 0 || acts[1] > 1023);
           const row = [self, env, acts, masks.macroMask, masks.delayMask, target, flags, label.dt];
-          if (v4) {
+          if (hasCardTokens) {
             const { selfCards, oppCards } = extractHandCardTokens(state, side);
             row.push(selfCards, oppCards);
           }
@@ -258,7 +262,9 @@ async function main(argv) {
     '--schema': 'schema', '--feature-version': 'featureVersion' };
   const schemaArg = argv.indexOf('--schema');
   const versionArg = argv.indexOf('--feature-version');
-  const genericMode = argv.includes('--generic-macro');
+  const genericV3 = argv.includes('--generic-macro-v3');
+  if (genericV3 && argv.includes('--generic-macro')) throw Error('Choose one generic macro version');
+  const genericMode = genericV3 || argv.includes('--generic-macro');
   const all = genericMode || argv.includes('--all-matchups') ||
     schemaArg >= 0 && ['v3','v4'].includes(argv[schemaArg+1]) || versionArg >= 0 && [3,4].includes(Number(argv[versionArg+1]));
   if (genericMode) {
@@ -268,7 +274,7 @@ async function main(argv) {
     keys['--target-char'] = 'targetChar';
     keys['--min-elo'] = 'minElo';
     keys['--manifest'] = 'replaysRoot';
-    argv = argv.filter(v=>v!=='--generic-macro' && v!=='--allow-unrated');
+    argv = argv.filter(v => !['--generic-macro', '--generic-macro-v3', '--allow-unrated'].includes(v));
   }
   const gateArg = argv.indexOf('--myon-gate');
   let gate;
@@ -294,9 +300,9 @@ async function main(argv) {
     throw new Error('Invalid limit or concurrency');
   }
   if (versionArg >= 0 && ![2,3,4].includes(args.featureVersion)) throw new Error('Unsupported macro feature version');
-  if (args.featureVersion >= 3 && schemaArg < 0) args.schema = `v${args.featureVersion}`;
+  if (!genericMode && args.featureVersion >= 3 && schemaArg < 0) args.schema = `v${args.featureVersion}`;
   const v4 = args.schema === 'v4', v3 = args.schema === 'v3';
-  const featureVersion = v4 ? 4 : v3 ? 3 : 2;
+  const featureVersion = v4 ? 4 : v3 || genericV3 ? 3 : 2;
   if (!['v1', 'v2', 'v3', 'v4'].includes(args.schema)) throw new Error('Unsupported macro schema');
   if (versionArg >= 0 && featureVersion !== args.featureVersion) throw new Error('Macro schema and feature version disagree');
   if (args.schema === 'v2' && !argv.includes('--out')) args.outDir = resolve('output/ml-data/youmu-mirror-macro-v2');
@@ -310,13 +316,15 @@ async function main(argv) {
     if (args.minElo !== undefined && (!Number.isFinite(args.minElo) || args.minElo < 0)) throw Error('Invalid --min-elo');
     if (args.allowUnrated && args.minElo === undefined) throw Error('--allow-unrated requires --min-elo');
     if (!Number.isInteger(args.targetChar) || args.targetChar<0 || args.targetChar>19 ||
-        args.playerFilter!=='any' || v3 || v4) throw Error('Generic macros require --target-char 0..19 and the V2 any-player schema');
-    if (!argv.includes('--out')) args.outDir=resolve('output/ml-data/generic-macro-'+args.targetChar);
+        args.playerFilter!=='any' || v3 || v4) throw Error('Generic macros require --target-char 0..19 and any-player selection');
+    if (!argv.includes('--out')) args.outDir=resolve(`output/ml-data/generic-macro-${genericV3 ? 'v3-' : ''}${args.targetChar}`);
   }
-  const { selected, skipped, heldSets } = await selectMacroReplays({...args, featureVersion: 2});
+  const { selected, skipped, heldSets } = await selectMacroReplays({...args, featureVersion: 2, excludePinnedBeforeRead: genericV3});
   const count = Math.min(args.concurrency, selected.length);
-  const names = Object.keys(v4 ? V4_FILES : FILES);
-  const workerSchema = genericMode ? 'generic-' + args.targetChar : v3 || v4 ? args.schema : all ? 'all' : args.schema;
+  const hasCardTokens = v4 || genericV3;
+  const names = Object.keys(hasCardTokens ? CARD_FILES : FILES);
+  const workerSchema = genericMode ? `${genericV3 ? 'generic-v3:' : 'generic-'}${args.targetChar}` :
+    v3 || v4 ? args.schema : all ? 'all' : args.schema;
   const myonDeliveryGate = gate ?? (v3 || v4);
   console.log(`Selected ${selected.length} unique replays across ${count} workers`);
   await mkdir(args.outDir, { recursive: true });
@@ -334,7 +342,7 @@ async function main(argv) {
       const manifest = resolve(folder, 'manifest.json');
       await mkdir(folder);
       await writeFile(manifest, JSON.stringify(entries));
-      if (genericMode && count===1) await worker(manifest, folder, 'generic-'+args.targetChar, false);
+      if (genericMode && count===1) await worker(manifest, folder, workerSchema, myonDeliveryGate);
       else await startWorker(manifest, folder, workerSchema, myonDeliveryGate);
       return folder;
     }));
@@ -350,11 +358,13 @@ async function main(argv) {
       await Promise.all(names.map(async name => pipeline(createReadStream(resolve(folder, name)), createWriteStream(resolve(outDir, name), {flags:'a'}))));
     }
     const elapsedMs = Math.round(performance.now() - start);
-    const schema = v4 ? MACRO_V4_SCHEMA : v3 ? MACRO_V3_SCHEMA : all ? 'youmu-allchar-macro-v2' : `youmu-mirror-macro-${args.schema}`;
+    const schema = genericMode ? (genericV3 ? GENERIC_MACRO_V3_SCHEMA : GENERIC_MACRO_V2_SCHEMA) :
+      v4 ? MACRO_V4_SCHEMA : v3 ? MACRO_V3_SCHEMA : all ? 'youmu-allchar-macro-v2' : `youmu-mirror-macro-${args.schema}`;
     const meta = { schema, actionable: args.schema !== 'v1', myonDeliveryGate, featureVersion,
-      selfDim: v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM,
-      envDim: v4 ? MACRO_V4_ENV_DIM : v3 ? MACRO_V3_ENV_DIM : all ? 91 : ENV_DIM_V2,
-      ...(v4 ? {macroSchema: schema, cardVocabSize: CARD_EMBED_VOCAB, handSlots: HAND_SLOTS} : {}),
+      selfDim: genericV3 ? GENERIC_MACRO_V3_SELF_DIM : v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM,
+      envDim: v4 ? MACRO_V4_ENV_DIM : v3 ? MACRO_V3_ENV_DIM : all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2,
+      ...(hasCardTokens ? {macroSchema: schema, cardVocabSize: CARD_EMBED_VOCAB, handSlots: HAND_SLOTS} : {}),
+      ...(genericV3 ? {arch: 'gru_macro', cardEmbedDim: CARD_EMBED_DIM} : {}),
       macroCount: MACRO_COUNT, macroNames: MACRO_NAMES, delayBuckets: DELAY_BUCKETS, holdCadence: DEFAULT_HOLD_CADENCE,
       ...(args.schema !== 'v1' ? { cardOnlyCadence: CARD_ONLY_CADENCE } : {}),
       targetEncoding: 'macro=low-byte, delay-index=high-byte', totalMacroSteps: total.steps, totalFightingFrames: total.frames,
@@ -363,7 +373,7 @@ async function main(argv) {
       validLabelRate: total.valid / total.steps, validCancelLabelRate: total.validCancels / Math.max(1, total.cancels),
       ...total,
     };
-    if (genericMode) Object.assign(meta,{schema:'generic-macro-v2',macroMode:'generic',charId:args.targetChar});
+    if (genericMode) Object.assign(meta,{macroMode:'generic',charId:args.targetChar});
     if (heldSets) Object.assign(meta,{minElo:args.minElo, heldOutSets:heldSets});
     if (all) {
       meta.oppActLayout = 'fixed-1024-unk0';

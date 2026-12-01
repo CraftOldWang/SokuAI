@@ -9,7 +9,8 @@ import {
   extractActionMaskV2,
   extractEnvFeatures,
   MACRO_V3_SCHEMA, MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM, extractEnvFeaturesV2, macroEnvFeatures,
-  MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM, CARD_EMBED_VOCAB, HAND_SLOTS, extractHandCardTokens,
+  MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM, CARD_EMBED_VOCAB, CARD_EMBED_DIM, HAND_SLOTS, extractHandCardTokens,
+  GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM,
   extractSelfFeatures,
   extractSelfFeaturesV2,
   writeSelfFeaturesV2,
@@ -296,9 +297,15 @@ export function loadGRUPolicy(modelJson) {
   const macro = modelJson.arch === 'gru_macro';
   const featureVersion = modelJson.featureVersion ?? 1;
   const schema = modelJson.macroSchema ?? modelJson.schema;
+  const genericV3 = schema === GENERIC_MACRO_V3_SCHEMA;
+  const genericSchema = genericV3 || schema === GENERIC_MACRO_V2_SCHEMA;
+  if (genericSchema && (!macro || modelJson.macroMode !== 'generic'))
+    throw Error('Generic macro schema requires gru_macro and macroMode generic');
   const v3 = macro && (schema === MACRO_V3_SCHEMA || schema == null && featureVersion === 3);
   const v4 = macro && (schema === MACRO_V4_SCHEMA || schema == null && featureVersion === 4);
-  const dims = v4 ? [MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM] : v3 ? [MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM] : macro && featureVersion === 2 ? [SELF_DIM_V2 + 16, envDim === 91 ? 91 : ENV_DIM_V2] :
+  const hasCardTokens = v4 || genericV3;
+  const dims = genericV3 ? [GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM] :
+    v4 ? [MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM] : v3 ? [MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM] : macro && featureVersion === 2 ? [SELF_DIM_V2 + 16, envDim === 91 ? 91 : ENV_DIM_V2] :
     { 1: [SELF_DIM, ENV_DIM], 2: [SELF_DIM_V2, ENV_DIM_V2] }[featureVersion];
   if (!dims || dims[0] !== selfDim || dims[1] !== envDim) {
     throw new Error(`Unsupported GRU observation schema v${featureVersion} (${selfDim}, ${envDim})`);
@@ -311,15 +318,15 @@ export function loadGRUPolicy(modelJson) {
   const useActionMask = Boolean(modelJson.useActionMask);
   const maskPrevInput = featureVersion === 1 && Boolean(modelJson.maskPrevInput);
   const [selfMean, selfStd, envMean, envStd] = normalization(modelJson);
-  const cardEmbedDim = 8;
-  const cardWidth = v4 ? HAND_SLOTS * cardEmbedDim : 0;
-  if (v4 && (featureVersion !== 4 || modelJson.cardVocabSize !== CARD_EMBED_VOCAB || modelJson.handSlots !== HAND_SLOTS ||
-      (modelJson.cardEmbedDim ?? cardEmbedDim) !== cardEmbedDim ||
+  const cardEmbedDim = CARD_EMBED_DIM;
+  const cardWidth = hasCardTokens ? HAND_SLOTS * cardEmbedDim : 0;
+  if (hasCardTokens && (featureVersion !== (v4 ? 4 : 3) || modelJson.cardVocabSize !== CARD_EMBED_VOCAB || modelJson.handSlots !== HAND_SLOTS ||
+      (modelJson.cardEmbedDim ?? (v4 ? cardEmbedDim : undefined)) !== cardEmbedDim ||
       ![raw['self_card_emb.weight'], raw['opp_card_emb.weight']].every(table => table?.length === CARD_EMBED_VOCAB &&
         table.every(row => row?.length === cardEmbedDim)) ||
       (modelJson.packedWeights ? raw['enc.0.weight'].length / raw['enc.0.bias'].length :
         raw['enc.0.weight'][0]?.length) !== selfDim + envDim + 48 + 2 * cardWidth)) {
-    throw new Error('Invalid V4 card embedding layout');
+    throw new Error('Invalid macro card embedding layout');
   }
   const w = modelJson.packedWeights ?? packWeights(raw);
   const linear = linearKernel(w);
@@ -345,7 +352,7 @@ export function loadGRUPolicy(modelJson) {
     for (let i = 0; i < envDim; i++) {
       input[selfDim + i] = normalize(env[i], envMean[i], envStd[i]);
     }
-    if (v4) {
+    if (hasCardTokens) {
       for (let slot = 0; slot < HAND_SLOTS; slot++) {
         input.set(selfCardWeights[selfCards?.[slot]] ?? selfCardWeights[0], selfDim + envDim + slot * cardEmbedDim);
         input.set(oppCardWeights[oppCards?.[slot]] ?? oppCardWeights[0], selfDim + envDim + cardWidth + slot * cardEmbedDim);
@@ -380,10 +387,9 @@ export function loadGRUPolicy(modelJson) {
   }
 
   const charId = modelJson.charId ?? 5;
-  if(schema==='generic-macro-v2' && modelJson.macroMode!=='generic')
-    throw Error('Generic macro schema requires macroMode generic');
-  if (modelJson.macroMode==='generic' && (!macro || modelJson.charId==null || featureVersion!==2 || v3 || v4))
-    throw Error('Generic macro models require a character ID and V2 features');
+  if (modelJson.macroMode === 'generic' && (!macro || modelJson.charId == null ||
+      (!genericV3 && (featureVersion !== 2 || v3 || v4))))
+    throw Error('Generic macro models require a character ID and compatible features');
   if (!Number.isInteger(charId) || charId < 0 || charId >= 20) throw Error('Invalid model charId');
   const result = { forward, arch:'gru', charId, hiddenDim, delay, maskPrevInput:Boolean(modelJson.maskPrevInput),
     featureVersion, useActionMask, version: modelJson.version ?? 'model' };
@@ -392,8 +398,9 @@ export function loadGRUPolicy(modelJson) {
   const delayHidden = new Float32Array(w['delay_head.0.bias'].length);
   // This schema's observation is built from fighter, environment and action
   // features before applying the legality mask to the output heads.
-  const macroMaskIndependent = schema === 'generic-macro-v2' && modelJson.macroMode === 'generic';
-  return { ...result, arch: 'gru_macro', selfDim, envDim, v3, ...(v4 ? {v4, cardVocabSize: CARD_EMBED_VOCAB, handSlots: HAND_SLOTS} : {}),
+  const macroMaskIndependent = genericSchema;
+  return { ...result, arch: 'gru_macro', selfDim, envDim, v3, ...(v4 ? {v4} : {}),
+    ...(hasCardTokens ? {hasCardTokens, cardVocabSize: CARD_EMBED_VOCAB, cardEmbedDim, handSlots: HAND_SLOTS} : {}),
     macroMode:modelJson.macroMode, macroSchema:v4 ? MACRO_V4_SCHEMA : v3 ? MACRO_V3_SCHEMA : schema, myonDeliveryGate: modelJson.myonDeliveryGate ?? (v3 || v4),
     macroMaskIndependent,
     delayLogits(output, macroId) {
@@ -579,7 +586,7 @@ function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOpt
     MACRO_EXTRA_DIM, DELAY_BUCKETS, isKnownForcedTick, createLazyPlanSession } = policy.macroRuntime;
   const actionable = policy.actionableDecisions;
   const v3 = policy.v3 || !!policy.v4;
-  const options = { data, charId:policy.charId, actionable, advanceOptions, v3, v4:policy.v4, myonDeliveryGate: policy.myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
+  const options = { data, charId:policy.charId, macroSchema:policy.macroSchema, actionable, advanceOptions, v3, v4:policy.v4, myonDeliveryGate: policy.myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
   const executorOptions = { ...options, side, exactHold: v3, holdCadence: policy.holdCadence };
   let executor = createMacroExecutor(executorOptions);
   const clock = v3 && createCancelClock();
@@ -611,7 +618,7 @@ function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOpt
         if (!forced || observeForced) {
           writeSelfFeaturesV2(state, side, selfBase);
           extractMacroExtraFeatures(state, side, options, selfExtra);
-          const cards = policy.v4 ? extractHandCardTokens(state, side) : null;
+          const cards = policy.hasCardTokens ? extractHandCardTokens(state, side) : null;
           const features = macroEnvFeatures(state, side, policy.envDim ?? ENV_DIM_V2, data);
           let nnStart = profiler && performance.now();
           const result = policy.forward(self, features,

@@ -5,6 +5,7 @@ import {
   ba as playerWeatherOffset, Ha as fighting,
   Ip as objectAnimation, eB as remainingCollisions, $Z as collisionHurtBoxes,
 } from '../battle/game-rules.mjs';
+import { MACRO_EXTRA_DIM } from './macro-vocabulary.mjs';
 
 export const SELF_DIM = 29;
 export const ENV_DIM = 37;
@@ -364,6 +365,11 @@ export const HAND_SLOTS = 5;
 export const CARD_EMBED_VOCAB = 257;
 export const MACRO_V4_CARD_DIM = HAND_SLOTS * 7 + 3;
 export const MACRO_V4_SELF_DIM = MACRO_V3_SELF_DIM + MACRO_V4_CARD_DIM;
+export const GENERIC_MACRO_V2_SCHEMA = 'generic-macro-v2';
+export const GENERIC_MACRO_V3_SCHEMA = 'generic-macro-v3';
+export const GENERIC_MACRO_V3_SELF_DIM = SELF_DIM_V2 + MACRO_EXTRA_DIM + MACRO_V4_CARD_DIM;
+export const GENERIC_MACRO_ENV_DIM = ENV_DIM_V2 + OPP_CHAR_COUNT;
+export const CARD_EMBED_DIM = 8;
 
 const OPP_PROJECTILE_CLUSTERS = 6, OPP_CLUSTER_DIM = 12;
 const OWN_PROJECTILE_CLUSTERS = 2, OWN_CLUSTER_DIM = 8;

@@ -1,6 +1,6 @@
 import { rewardIndex } from './behavior-telemetry.mjs';
-
-const isSpell = id => id >= 600 && id < 690;
+import { cloneSpell, crush, guard, hitstun, spellAction, spellWindows } from './youmu-combat-audit.mjs';
+import { hasCoverShot } from './myon.mjs';
 
 // Engine block costs belong to the victim. Hit and counterHit belong to
 // the attacker; hit.actionId is the victim's action before hitstun.
@@ -8,9 +8,20 @@ export function pressureReward(side, coefficients = {}, data, observer) {
   const limits = {guardCrush:3, spiritDamage:1000, counterHit:5, escapeCatch:3, graze:25, wastedSpell:6};
   if (coefficients.block) limits.block = 30;
   if (coefficients.counterTaken) limits.counterTaken = 5;
+  for (const key of ['uncoveredCharge','gapless236b','gapped236']) if (coefficients[key]) limits[key] = Infinity;
   const totals = Object.fromEntries(Object.keys(limits).map(key => [key,0]));
   const grazed = new Set();
-  let reward = 0, pendingBlock = false, spell, opponentBlocked = false, opponentCrushed = false;
+  let reward = 0, pendingBlock = false;
+  const spells = spellWindows(side, (id, char) => spellAction(id) && !cloneSpell(id, char), (cast, old, p) => {
+    const cardId = cast.id - 400;
+    const selected = old.hand?.cards[0];
+    const cost = selected?.id === cardId ? selected.cost : data?.cardTable(p.characterId)?.get(cardId)?.cost;
+    cast.costScale = cost >= 1 && cost <= 5 ? cost / 5 : 1;
+  }, cast => {
+    if (!cast.effective) add('wastedSpell',1,-cast.costScale * (cast.blocked ? .65 : 1));
+  });
+  const links = coefficients.uncoveredCharge || coefficients.gapless236b || coefficients.gapped236
+    ? pressureLinks(side, add, coefficients) : null;
   function add(key, amount, scale = 1) {
     const n = Math.min(Math.max(amount,0),Math.max(0,limits[key]-totals[key]));
     // Report all observed events, even after their reward budget is exhausted.
@@ -19,19 +30,15 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     reward += delta;
     if (observer?.active && delta) observer.reward(rewardIndex[key], delta);
   }
-  function finishSpell() {
-    if (spell && !spell.effective) add('wastedSpell',1,-spell.costScale * (spell.blocked ? .65 : 1));
-    spell = undefined;
-  }
   return {totals, event(e) {
+    spells.event(e);
+    links?.event(e);
     // The engine immediately follows a projectile blockedContact with
     // projectileBlocked. Defer scoring until that pair can be resolved.
     if (pendingBlock && !(e.side === side && e.kind === 'projectileBlocked')) add('block',1);
     pendingBlock = false;
     if (e.side !== side) {
-      if (e.kind === 'blockedContact') opponentBlocked = true;
       if (e.kind === 'guardCrush') {
-        opponentCrushed = true;
         add('guardCrush',1);
       }
       if (e.kind === 'spiritBlocked') add('spiritDamage',e.amount);
@@ -48,22 +55,10 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     else if (e.kind === 'hit') {
       if (e.actionId >= 208 && e.actionId <= 212 || e.actionId >= 220 && e.actionId <= 226) add('escapeCatch',1);
     }
-  }, frame(before, after, roundEnd) {
-    const previous = before.players[side], current = after.players[side];
-    const entering = !isSpell(previous.actionId) && isSpell(current.actionId);
-    if (entering) {
-      const cardId = current.actionId - 400;
-      const selected = previous.hand?.cards[0];
-      const cost = selected?.id === cardId ? selected.cost : data?.cardTable(current.characterId)?.get(cardId)?.cost;
-      spell = {blocked:false, effective:false, costScale:cost >= 1 && cost <= 5 ? cost / 5 : 1};
-    }
-    if (spell) {
-      spell.blocked ||= opponentBlocked;
-      spell.effective ||= opponentCrushed || after.players[1-side].hp < before.players[1-side].hp;
-      if (roundEnd || !isSpell(current.actionId)) finishSpell();
-    }
-    opponentCrushed = opponentBlocked = false;
-    if (roundEnd) grazed.clear(); // Object handles can restart next round.
+  }, frame(before, after, roundEnd, terminal = roundEnd) {
+    spells.frame(before, after, terminal);
+    links?.frame(before, after, terminal);
+    if (terminal) grazed.clear();
   }, take() {
     if (pendingBlock) add('block',1);
     pendingBlock = false;
@@ -71,4 +66,66 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     reward = 0;
     return delta;
   }};
+}
+
+function pressureLinks(side, add, coefficients) {
+  const events = [];
+  let charge, link, priorBlock;
+  const chargeMove = id => id === 302 || id === 304;
+  const special = id => id === 510 || id === 511;
+  return {
+    event(e) { events.push(e); },
+    frame(before, after, terminal) {
+      const p = after.players[side], q = after.players[1-side];
+      const old = before.players[side], foe = before.players[1-side];
+      const id = p.actionId, previous = old.actionId;
+      if (p.characterId !== 5) { events.length = 0; return; }
+      const covered = () => after.objectManagers?.[side] && hasCoverShot(after,side);
+      if (coefficients.uncoveredCharge && chargeMove(id) && (id !== previous || !charge)) {
+        charge = {id, covered:covered(), charged:false, success:false};
+      }
+      if (charge) {
+        charge.charged ||= id === charge.id && p.sequenceId === 1 || previous === charge.id && old.sequenceId === 1;
+        charge.interruptedCharge ||= id === charge.id && p.currentFrame >= 3 && p.mem?.[2036] && (p.prevWord & 16);
+        charge.covered ||= covered();
+        charge.success ||= events.some(e => e.actionId === charge.id &&
+          (e.kind === 'comboHit' && e.side === side && hitstun(q.actionId) ||
+            e.kind === 'blockedContact' && e.side !== side && crush(q.actionId)));
+        charge.blocked ||= events.some(e => e.actionId === charge.id && e.kind === 'blockedContact' && e.side !== side);
+        if (id !== charge.id || terminal) {
+          if ((charge.charged || charge.interruptedCharge && hitstun(id)) && !charge.covered && !charge.success &&
+              !charge.blocked && id !== charge.id) {
+            add('uncoveredCharge',1,-1);
+          }
+          charge = undefined;
+        }
+      }
+      if (priorBlock && !guard(foe.actionId)) priorBlock.gap = true;
+      if (special(id) && id !== previous) {
+        link = priorBlock && after.frame-priorBlock.frame <= 45
+          ? {id, gap:priorBlock.gap, frame:after.frame, handles:new Set()} : undefined;
+        priorBlock = undefined;
+      }
+      for (const e of events) {
+        if (e.kind === 'blockedContact' && e.side !== side && e.actionId >= 300 && e.actionId < 400) {
+          priorBlock = {frame:after.frame,gap:false};
+        }
+        if (!link) continue;
+        if (e.kind === 'spawn' && e.side === side && (e.spawner ? link.handles.has(e.spawner.handle) : id === link.id)) {
+          link.handles.add(e.object.handle);
+        }
+        const ownContact = e.object ? e.object.manager === side && link.handles.has(e.object.handle) : e.actionId === link.id;
+        const blocked = ownContact && e.side !== side && ['blockedContact','projectileBlocked'].includes(e.kind);
+        const grazed = ownContact && e.side !== side && e.kind === 'projectileGrazed';
+        const punished = e.side !== side && e.kind === 'comboHit' && hitstun(p.actionId);
+        if (blocked && !link.gap && link.id === 510 && coefficients.gapless236b) add('gapless236b',1);
+        if ((grazed || punished) && link.gap && coefficients.gapped236) add('gapped236',1,-1);
+        if (blocked || grazed || punished || ownContact && e.side === side && e.kind === 'comboHit') link = undefined;
+      }
+      if (link && guard(foe.actionId) && !guard(q.actionId)) link.gap = true;
+      if (terminal || link && after.frame-link.frame > 45) link = undefined;
+      if (terminal) priorBlock = undefined;
+      events.length = 0;
+    },
+  };
 }

@@ -89,18 +89,19 @@ export function renderReport(r,labels) {
     '## Six-point frame-level forensic audit',
     'Pooled V2 rows use the exact same opponents, sides, decks, seeds, temperatures, frame windows and observers for all three checkpoints. Legacy rows use Sakuya V1 final, Remilia V1 final, Yuyuko V1 best, Iku BC and Boss Iku. Human 2500 uses the same 40 replays and in-band perspectives as V4_2.',
     '### 1. Guard-crush follow-ups',
-    'A successful guard contact that puts the defender in 143 or 145 starts the window. Conversion requires the first damaging hit within 45f. Mean damage uses the engine combo counter to follow the converted combo. The 2C rate uses all crushes in the row as its denominator.',
-    table(['Model','Scope','Crush source','Converted / crushes','2C openers / crushes','Mean converted damage'],
+    'A successful guard contact that puts the defender in 143 or 145 starts the window. The opener must land before the defender exits crush stun. Mean damage follows the engine combo counter through the conversion.',
+    table(['Model','Scope','Crush source','Converted / crushes','Direct 2C / crushes','j.2A → 2C','Mean converted damage','Mean j.2A → 2C damage'],
       forensicsRows((id,scope,m)=>Object.entries(m.guardCrush).map(([key,x])=>
         [id,scope,{all:'All',by22B:'22B (560)',other:'Melee / other'}[key],frac(x.converted,x.count),
-          frac(x.twoC,x.count),dec(x.meanDamage)]))
-      .concat([['V4_2 final','Historical supplied','22B (560)',frac(16,27),frac(0,27),'805.60'],
-        ['Human 2300+','Historical supplied','22B (560)',frac(twoC.converted,twoC.count),frac(twoC.twoC,twoC.count),dec(twoC.meanDamage)]])),
+          frac(x.twoC,x.count),x.j2aTwoC,dec(x.meanDamage),dec(x.meanJ2aTwoCDamage)]))
+      .concat([['V4_2 final','Historical supplied','22B (560)',frac(16,27),frac(0,27),'—','805.60','—'],
+        ['Human 2300+','Historical supplied','22B (560)',frac(twoC.converted,twoC.count),frac(twoC.twoC,twoC.count),
+          twoC.j2aTwoC,dec(twoC.meanDamage),dec(twoC.meanJ2aTwoCDamage)]])),
     '### 2. 236C and 236B usage and safety',
-    'A gapless 236C requires a direct cancel from 302/303/304 after an engine wrong-block event and a 236C contact before guard ends. Punished means incoming damage within 40f of activation. Grazed means an attributed projectile graze in the same window. A cast can meet both conditions.',
-    table(['Model','Scope','Move','Starts','Cancels','Wrong-block gapless','Other','Punished','Grazed','Either'],
+    'Gapless links reach their first contact before the defender leaves guard. Gapped links have a guard exit before contact or during the first 40 frames of a missed cast. Punish and graze can both occur on one cast.',
+    table(['Model','Scope','Move','Starts','Cancels','Gapless','Gapped','Punished','Grazed','Either'],
       forensicsRows((id,scope,m)=>Object.entries(m.supers).map(([key,x])=>
-        [id,scope,key,x.cast,x.cancels,key==='236C'?x.gapless:'—',key==='236C'?x.other:'—',
+        [id,scope,key,x.cast,x.cancels,x.gapless,x.gapped,
           frac(x.punished,x.cast),frac(x.grazed,x.cast),frac(x.either,x.cast)]))),
     '### 3. Per-rival distribution and Boss Iku',
     'Entropy is in bits over action starts. Macro choices are shown separately because the historical A + 623C collapse used policy macro choices. A blocked 623C punish is incoming damage within 45f of its first block and before exiting 521.',
@@ -147,6 +148,11 @@ export function renderReport(r,labels) {
         return [cells('All',s),...(['V2 Rival 60','40 human replays','Legacy V1 five'].includes(scope)?
           Object.entries(s.byId).map(([k,x])=>cells(k,x)):[])];
       })),
+    table(['Model','Scope','Clone spell','Casts','Active frames','HP damage dealt','Guard crushes'],
+      forensicsRows((id,scope,m)=>Object.entries(m.clones??{}).map(([spell,x])=>
+        [id,scope,{602:'602 幽明之苦轮',605:'605 幽明求闻持聪明之法'}[spell],x.casts,x.activeFrames,x.damage,x.guardCrushes]))),
+    table(['Model','Scope','Charged 3A','Uncovered','Covered','Per BO3'],
+      forensicsRows((id,scope,m)=>m.charged3A?[[id,scope,m.charged3A.total,m.charged3A.uncovered,m.charged3A.covered,dec(m.charged3A.perBO3)]]:[])),
     'Far back uses horizontal back input on clear fighting frames beyond 400 px. The archived V4_2 far-back column read the vertical bits of engine input words. Both rates are provided for continuity. Block and graze rates count opposing projectile engine contacts per 10,000 fighting frames.',
     table(['Model','Scope','Far back','Legacy input bits','Blocks / 10k','Grazes / 10k','Graze / block'],
       forensicsRows((id,scope,m)=>{

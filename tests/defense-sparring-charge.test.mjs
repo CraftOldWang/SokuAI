@@ -3,6 +3,7 @@ import test from 'node:test';
 import { advance, loadMatchData, startMatch } from '../battle/engine.mjs';
 import { Eb as context, sa as setAction } from '../battle/game-rules.mjs';
 import { createDefenseSparringAgent } from '../ml/defense-sparring.mjs';
+import { hasCoverShot } from '../ml/myon.mjs';
 
 const data = await loadMatchData([5, 7]);
 const profiles = [
@@ -95,3 +96,34 @@ test('iron_turtle uses down border escape against a naked charge in guardstun', 
   }
   assert.equal(state.players[1].actionId, 220);
 });
+
+for (const [input, actionId, correction] of [[26,304,10],[24,302,8]]) {
+  test(`covered charge ${actionId} corrects an initial bad read and blocks for zero spirit damage`, () => {
+    let state = start();
+    for (let tick=0; tick<31; tick++) state=advance(state,tick===0?66:0,8,data,{});
+    setAction(context(state,data,{}),state.players[0],0);
+    assert.ok(hasCoverShot(state,0));
+    const bot=agent({accuracy:0,mash:0,escape:0});
+    let earlyRead=false, reacted=false, blocked=false, spiritDamage=0;
+    for (let tick=0; tick<75 && !blocked; tick++) {
+      const word=bot.word(state);
+      const p=state.players[0];
+      if (tick>=12 && tick<18 && p.actionId===actionId && p.sequenceId===1 && hasCoverShot(state,0)) {
+        earlyRead ||= word!==correction;
+      }
+      if (tick>=19 && p.actionId===actionId && p.sequenceId===1 && hasCoverShot(state,0)) {
+        reacted=true;
+        assert.equal(word,correction);
+      }
+      state=advance(state,input,word,data,{stats:{event(e) {
+        bot.event(e);
+        if (e.side===1 && e.actionId===actionId) {
+          blocked ||= e.kind==='blockedContact';
+          if (e.kind==='spiritBlocked') spiritDamage+=e.amount;
+        }
+      }}});
+    }
+    assert.ok(earlyRead && reacted && blocked);
+    assert.equal(spiritDamage,0);
+  });
+}

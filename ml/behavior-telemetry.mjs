@@ -1,11 +1,13 @@
 import { MACRO_OUTCOME } from './macro-vocabulary.mjs';
 import { hasCoverShot, persistentMyon } from './myon.mjs';
+import { cloneWindows, spellWindows } from './youmu-combat-audit.mjs';
 
 // Keep the wire field order in sync with behavior_telemetry.py.
 export const rewardKeys = [
   'damageDealt', 'damageTaken', 'winBonus', 'selfGuardCrush', 'lowSpiritFlight',
   'limit100', 'comboDrop', 'techCatch', 'punish', 'guardCrush', 'spiritDamage',
   'counterHit', 'escapeCatch', 'graze', 'wastedSpell', 'block', 'counterTaken',
+  'uncoveredCharge', 'gapless236b', 'gapped236',
 ];
 export const rewardIndex = Object.fromEntries(rewardKeys.map((key, i) => [key, i]));
 export const counterKeys = [
@@ -13,6 +15,9 @@ export const counterKeys = [
   'uncoveredCharged3A', 'spell603_604Total', 'spell603_604ChipOnly', 'b236Count',
   'c236Count', 'b236GapCount', 'c236GapCount', 'airJ6cGapCount', 'selfGuardCrushCount',
   'fightingFrames', 'lowSpiritFlightFrames',
+  'clone602Casts', 'clone602ActiveFrames', 'clone602Damage', 'clone602GuardCrushes',
+  'clone605Casts', 'clone605ActiveFrames', 'clone605Damage', 'clone605GuardCrushes',
+  'airJ6cContacts',
 ];
 const C = Object.fromEntries(counterKeys.map((key, i) => [key, i]));
 const buckets = ['other', 'lua', 'anchor', 'selfplay', 'human-bc', 'defense-sparring',
@@ -40,13 +45,17 @@ export class BehaviorObserver {
     this.rewards = new Float64Array(rewardKeys.length);
     this.active = false;
     this.discount = 0;
-    this.spellId = 0;
-    this.spellChip = this.spellHit = this.uncoveredStart = false;
+    this.uncoveredStart = false;
+    this.cloneFrame = cloneWindows(side, (id, field, amount) => this.totals[C[`clone${id}${field}`]] += amount);
+    this.spells = spellWindows(side, spell, () => this.totals[C.spell603_604Total]++, cast => {
+      if (cast.chip && !cast.effective) this.totals[C.spell603_604ChipOnly]++;
+    });
     this.blockedAction = this.link = this.linkAge = 0;
     this.gap = this.contact = this.executionInterrupted = false;
     this.contactAction = 0;
-    this.contactStun = this.oppCrush = this.spellImpact = false;
+    this.contactStun = this.oppCrush = false;
     this.airDelivered = false;
+    this.airContactGap = null;
     this.airProjectiles = new Float64Array(32);
     this.airProjectileCount = 0;
   }
@@ -61,12 +70,14 @@ export class BehaviorObserver {
     this.rewards[index] += this.discount * amount;
   }
 
-  airProjectile(object) {
+  airProjectile(object, state) {
     if (object?.manager !== this.side) return false;
     for (let i = 0; i < this.airProjectileCount; i++) {
       if (this.airProjectiles[i] === object.handle) return true;
     }
-    return false;
+    // The j.6C command reuses the persistent 899 instead of spawning it.
+    const myon = state && persistentMyon(state, this.side);
+    return myon?.sequenceId === 3 && myon.handle === object.handle;
   }
 
   event(e, state) {
@@ -76,47 +87,38 @@ export class BehaviorObserver {
       else this.oppCrush = true;
     }
     if (!this.youmu) return;
+    this.spells.event(e);
+    // A defender can exit guard and block again within the same frame.
+    if (e.side !== this.side && e.kind === 'guardExited' && (this.link === 307 || this.link === 415)) {
+      this.gap = true;
+    }
+    const airContact = this.link === 415 && this.airDelivered &&
+      (e.kind === 'blockedContact' || e.kind === 'projectileBlocked' || e.kind === 'comboHit') &&
+      this.airProjectile(e.object, state);
     if (e.side !== this.side && e.kind === 'blockedContact') {
       this.contact = true;
-      this.contactAction = e.actionId;
-      if (e.actionId !== 415 && !special(e.actionId)) this.blockedAction = e.actionId;
+      this.contactAction = airContact ? 415 : e.actionId;
+      if (this.contactAction !== 415 && !special(e.actionId)) this.blockedAction = e.actionId;
     } else if (e.side === this.side && e.kind === 'comboHit' && e.amount > 0) {
       this.contact = true;
-      this.contactAction = this.link === 415 && this.airProjectile(e.object) ? 415 : e.actionId;
+      this.contactAction = airContact ? 415 : e.actionId;
       this.contactStun = true;
-      this.spellImpact ||= e.actionId === this.spellId;
-    } else if (e.side === this.side && e.kind === 'chip' && e.amount > 0 && spell(e.actionId)) {
-      if (this.spellId !== e.actionId) this.startSpell(e.actionId);
-      this.spellChip = true;
-      this.spellHit ||= stun(e.victimActionId);
     } else if (this.link === 307 || this.link === 415) {
       if (e.side === this.side && e.kind === 'spiritSpent' && e.actionId === 415) {
         this.airDelivered = true;
       } else if (this.link === 415 && this.airDelivered) {
-        if (e.side !== this.side && e.kind === 'projectileBlocked' && this.airProjectile(e.object)) {
+        if (e.side !== this.side && e.kind === 'projectileBlocked' && airContact) {
           this.contact = true;
           this.contactAction = 415;
         } else if (e.side === this.side && e.kind === 'spawn' && e.spawner &&
             this.airProjectileCount < this.airProjectiles.length) {
-          const myon = persistentMyon(state, this.side);
-          if (myon?.sequenceId === 3 && myon.handle === e.spawner.handle || this.airProjectile(e.spawner)) {
+          if (this.airProjectile(e.spawner, state)) {
             this.airProjectiles[this.airProjectileCount++] = e.object.handle;
           }
         }
       }
     }
-  }
-
-  startSpell(id) {
-    this.endSpell();
-    this.spellId = id;
-    this.totals[C.spell603_604Total]++;
-  }
-
-  endSpell() {
-    if (this.spellChip && !this.spellHit) this.totals[C.spell603_604ChipOnly]++;
-    this.spellId = 0;
-    this.spellChip = this.spellHit = false;
+    if (this.contact && this.contactAction === 415 && this.link === 415) this.airContactGap ??= this.gap;
   }
 
   frame(before, after, roundEnd, executor) {
@@ -142,11 +144,8 @@ export class BehaviorObserver {
         if (this.uncoveredStart) this.totals[C.uncoveredCharged3A]++;
       }
     }
-    if (spell(id) && this.spellId !== id) this.startSpell(id);
-    if (this.spellId) {
-      this.spellHit ||= (this.spellImpact || this.oppCrush && this.contactAction === this.spellId) && stun(q.actionId);
-      if (roundEnd || !spell(id)) this.endSpell();
-    }
+    this.cloneFrame(before, after, roundEnd, this.oppCrush);
+    this.spells.frame(before, after, roundEnd);
 
     if (this.link && ++this.linkAge > 45) this.link = 0;
     if (entering) {
@@ -160,9 +159,12 @@ export class BehaviorObserver {
       } else if (id >= 300 && this.link === 307 && id !== 307) this.link = 0;
       if (id !== this.blockedAction) this.blockedAction = 0;
     }
-    if (this.link && this.link !== 307 && this.contact && this.contactAction === this.link) {
-      if (this.gap) this.totals[this.link === 510 ? C.b236GapCount :
-        this.link === 511 ? C.c236GapCount : C.airJ6cGapCount]++;
+    if (this.link === 415 && this.airContactGap !== null) {
+      this.totals[C.airJ6cContacts]++;
+      if (this.airContactGap) this.totals[C.airJ6cGapCount]++;
+      this.link = 0;
+    } else if (special(this.link) && this.contact && this.contactAction === this.link) {
+      if (this.gap) this.totals[this.link === 510 ? C.b236GapCount : C.c236GapCount]++;
       this.link = 0;
     } else if (this.link && guard(foe.actionId) && !guard(q.actionId) && !this.contact) {
       this.gap = true;
@@ -174,12 +176,16 @@ export class BehaviorObserver {
       this.airDelivered = false;
       this.airProjectileCount = 0;
     }
-    this.contact = this.contactStun = this.oppCrush = this.spellImpact = false;
+    this.contact = this.contactStun = this.oppCrush = false;
+    this.airContactGap = null;
     if (roundEnd) this.link = this.blockedAction = 0;
   }
 
-  finish(outcome, terminal) {
-    if (terminal) this.endSpell();
+  finish(outcome, terminal, rawStepReward) {
+    if (terminal) this.spells.finish();
+    if (rawStepReward !== undefined && !(Math.abs(this.rewards.reduce((sum, amount) => sum + amount, 0) - rawStepReward) < 1e-9)) {
+      throw Error(`Behavior reward shares differ from raw step reward ${rawStepReward}: ${this.rewards}`);
+    }
     this.active = false;
     if (outcome !== MACRO_OUTCOME.forced) {
       this.totals[C.totalMacros]++;

@@ -17,9 +17,9 @@ const models = ['youmu_ppo_macro_v4_2_final','remilia_ppo_macro_v1_final'];
 const paths = models.map(name=>resolve(output,`../ml-models/${name}.json`));
 const args = {mode:'full-match',deck:'auto',maxFrames:5400,temp:.7,btnTemp:1,oppTemp:.5,oppBtnTemp:.8};
 
-export function drillWitness(initial, category, data) {
+export function drillWitness(initial, category, data, punishRoutes = ['6C','236B','66A','dash_jump_A']) {
   const defense=category===categories[0];
-  const routes=defense ? ['guard'] : ['6C','236B','66A','dash_jump_A'];
+  const routes=defense ? ['guard'] : punishRoutes;
   for (const route of routes) {
     const drill=specialistDrill(initial,0,category,{punishBonus:1});
     let state=initial, contact=false, damaged=false, started=-1, forward;
@@ -51,7 +51,7 @@ export function drillWitness(initial, category, data) {
       if (damaged || state.matchState!==fighting) break;
       if (!defense && reward) return {route,words};
       if (defense && contact && state.players[1].actionId===564) {
-        const followup=drillWitness(state,categories[1],data);
+        const followup=drillWitness(state,categories[1],data,punishRoutes);
         return followup ? {route,words,followup} : null;
       }
       if (state.players[1].actionId!==(defense ? 560 : 564)) break;

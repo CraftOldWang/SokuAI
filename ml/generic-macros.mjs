@@ -2,6 +2,7 @@ import { tapeFor, inverse } from './macro-replay-labeler.mjs';
 import { advance, copy, startMatch } from '../battle/engine.mjs';
 import { forecastTimeline, cloneForecastFrame, genericAdvanceOptions } from './generic-macro-timeline.mjs';
 import { replayStepper } from '../battle/advance-frame.mjs';
+import { GENERIC_MACRO_V3_SCHEMA, MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './features.mjs';
 import {
   Ca as grounded,
   Eb as context,
@@ -56,8 +57,8 @@ function variant(p, slot, stride) {
   return 0;
 }
 
-export function extractGenericMacroExtraFeatures(state, side, { data, charId } = {},
-  out = new Float32Array(MACRO_EXTRA_DIM)) {
+export function extractGenericMacroExtraFeatures(state, side, { data, charId, macroSchema } = {},
+  out = new Float32Array(MACRO_EXTRA_DIM + (macroSchema === GENERIC_MACRO_V3_SCHEMA ? MACRO_V4_CARD_DIM : 0))) {
   const p = state.players[side],
     id = character(p, charId);
   out[11] = out[12] = 0;
@@ -84,6 +85,7 @@ export function extractGenericMacroExtraFeatures(state, side, { data, charId } =
   out[13] = Math.min(1, (freeze + p.hitstop - Number(Boolean(freeze && p.hitstop))) / 60);
   out[14] = Math.min(1, p.inputData.bufferTimer / 10);
   out[15] = downed(p.actionId) ? short(p, 2000) / 2 : 0;
+  if (macroSchema === GENERIC_MACRO_V3_SCHEMA) writeMacroV4CardFeatures(out, MACRO_EXTRA_DIM, state, side);
   return out;
 }
 export { extractGenericMacroExtraFeatures as extractMacroExtraFeatures };

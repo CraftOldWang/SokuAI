@@ -33,6 +33,8 @@ class BehaviorTelemetryTest(unittest.TestCase):
     def test_opponents_top_two_and_absolute_reward_shares(self):
         totals = np.zeros(WIRE.size // 8)
         totals[:4] = [8, 6, 1, 1]
+        totals[COUNTER_KEYS.index("airJ6cContacts")] = 4
+        totals[COUNTER_KEYS.index("airJ6cGapCount")] = 3
         totals[len(COUNTER_KEYS):len(COUNTER_KEYS) + 2] = [8, -4]
         totals[len(COUNTER_KEYS) + len(REWARD_KEYS):][:2] = [8, 12]
         masks = np.array([np.nan, 1., .5, .5, np.nan, .4, .8, .6])
@@ -53,6 +55,7 @@ class BehaviorTelemetryTest(unittest.TestCase):
         self.assertAlmostEqual(anchor["top2ActionShare"], 2/3, places=6)
         self.assertEqual(behavior["global"]["top2ActionShare"], .5)
         self.assertEqual(behavior["macroHealth"]["invalidCancelRate"], .125)
+        self.assertEqual(behavior["badHabits"]["airJ6cGapRate"], .75)
         shares = behavior["rewardShares"]
         self.assertEqual(shares["damageTaken"], {"signedMean": -.5, "absoluteShare": .6})
         self.assertAlmostEqual(sum(part["absoluteShare"] for part in shares.values()), 1.)

@@ -19,6 +19,7 @@ import { spiritPenalty } from './spirit-economy.mjs';
 import { createEpisodeSampler, episodeRng } from './pressure-episodes.mjs';
 import { loadYoumuDriver } from '../battle/youmu-ai.mjs';
 import { MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM, HAND_SLOTS,
+  GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM,
   ENV_DIM_V2, OPP_CHAR_COUNT, SELF_DIM_V2, extractActionIds, extractHandCardTokens, macroEnvFeatures, extractSelfFeaturesV2 } from './features.mjs';
 import { createAgent, loadFlatGRUPolicy, loadModel, makeRng, matchWinner, readPolicyWeights, sampleMasked } from './policy-runtime.mjs';
 import { readBinaryPackets } from './read-binary-packets.mjs';
@@ -49,11 +50,12 @@ for (let i = 0; i < argv.length; i++) {
   i--;
 }
 const {values:flags,positionals} = parseArgs({args:argv,allowPositionals:true,options:{help:{type:'boolean'},'pipeline-telemetry':{type:'boolean'},'behavior-telemetry':{type:'boolean'},...Object.fromEntries(
-  ['p1-char','chars','specialist-pool','specialist-ratio','specialist-horizon','tech-catch-bonus','punish-bonus','human-opp-prob',
+  ['p1-char','macro-schema','chars','specialist-pool','specialist-ratio','specialist-horizon','tech-catch-bonus','punish-bonus','human-opp-prob',
     'self-crush-penalty','low-spirit-flight-penalty','block-bonus','counter-taken-penalty',
     'graze-bonus','wasted-spell-penalty'].map(k=>[k,{type:'string'}]))}});
 if (flags.help) {
-  console.log('Worker [size] [envDim] [gate] [--chars 0,2,5] [--human-opp-models paths...] [--human-opp-prob 0..1]\n' +
+  console.log('Worker [size] [envDim] [gate] [--chars 0,2,5] [--p1-char ID --macro-schema generic-macro-v3]\n' +
+    '[--human-opp-models paths...] [--human-opp-prob 0..1]\n' +
     '--self-crush-penalty: reward subtracted per own guard crush, first 3/episode.\n' +
     '--block-bonus and --counter-taken-penalty: first 30 melee blocks and 5 counters taken per episode.\n' +
     '--graze-bonus and --wasted-spell-penalty: first 25 grazed enemy projectiles and 6 whiffed Youmu spells per episode.\n' +
@@ -126,11 +128,17 @@ const size = Number(positionals[0] ?? 3);
 if (!Number.isSafeInteger(size) || size < 1) throw new Error('Invalid environment batch size');
 if (endianness() !== 'LE') throw new Error('Macro IPC requires little-endian typed arrays');
 const generic = flags['p1-char']!==undefined;
+const macroSchema = flags['macro-schema'] ?? (generic ? GENERIC_MACRO_V2_SCHEMA : undefined);
+if (macroSchema !== undefined && (!generic || ![GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA].includes(macroSchema))) {
+  throw Error('Invalid generic P1 macro schema');
+}
+const genericV3 = macroSchema === GENERIC_MACRO_V3_SCHEMA;
 const p1Char = Number(flags['p1-char']??5);
-const envDim = Number(positionals[1] ?? (generic?91:71));
-if (generic && (envDim!==91 || !Number.isInteger(p1Char) || p1Char<0 || p1Char>19)) throw Error('Generic P1 requires char 0..19 and envDim 91');
+const envDim = Number(positionals[1] ?? (generic ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2));
+if (generic && (envDim !== GENERIC_MACRO_ENV_DIM || !Number.isInteger(p1Char) || p1Char<0 || p1Char>19)) throw Error('Generic P1 requires char 0..19 and envDim 91');
 const v4 = envDim === MACRO_V4_ENV_DIM;
 const v3 = envDim === MACRO_V3_ENV_DIM || v4;
+const hasCardTokens = genericV3 || v4;
 const myonDeliveryGate = positionals[2] === undefined ? v3 : positionals[2] === "true";
 const specialistRatio=Number(flags['specialist-ratio'] ?? 0);
 const specialistDefaults={specialistHorizon:Number(flags['specialist-horizon'] ?? 150),
@@ -160,7 +168,7 @@ const {
   createCancelClock, createMacroExecutor, extractMacroExtraFeatures, extractMacroMasks, hasMacroDecision,
   DELAY_BUCKETS, MACRO_COUNT, MACRO_EXTRA_DIM,
 } = await import(generic?'./generic-macros.mjs':'./macros.mjs');
-const SELF_DIM = v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM_V2 + MACRO_EXTRA_DIM;
+const SELF_DIM = genericV3 ? GENERIC_MACRO_V3_SELF_DIM : v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM_V2 + MACRO_EXTRA_DIM;
 
 const advanceOptions = generic ? (await import('./generic-macro-timeline.mjs')).genericAdvanceOptions :
   envDim !== 71 ? {} : { cloneFrame: cloneYoumuTrainingFrame };
@@ -176,7 +184,7 @@ for (const name of modelArgs) {
 // Same 12-byte header and opcodes as rl-env-worker-batch.mjs. Place dt before
 // the byte arrays so every typed-array block starts on its native alignment.
 const header = 12;
-const cardBytes = v4 ? 2 * HAND_SLOTS * Uint16Array.BYTES_PER_ELEMENT : 0;
+const cardBytes = hasCardTokens ? 2 * HAND_SLOTS * Uint16Array.BYTES_PER_ELEMENT : 0;
 const response = Buffer.alloc(header + size * ((SELF_DIM + envDim + 3) * 4 + 2 + MACRO_COUNT * 2 + 2 + cardBytes + (behavior ? 2 : 0)));
 let offset = header;
 function field(Type, width = 1) {
@@ -188,14 +196,15 @@ const own = field(Float32Array, SELF_DIM), env = field(Float32Array, envDim);
 const ownAct = field(Int32Array), oppAct = field(Int32Array), rewards = field(Float32Array);
 const durations = field(Uint16Array), dones = field(Uint8Array), cancels = field(Uint8Array);
 const macros = field(Uint8Array, MACRO_COUNT), delays = field(Uint8Array, MACRO_COUNT);
-const ownCardIds = v4 ? field(Uint16Array, HAND_SLOTS) : null;
-const oppCardIds = v4 ? field(Uint16Array, HAND_SLOTS) : null;
+const ownCardIds = hasCardTokens ? field(Uint16Array, HAND_SLOTS) : null;
+const oppCardIds = hasCardTokens ? field(Uint16Array, HAND_SLOTS) : null;
 const opponentIds = behavior ? field(Uint16Array) : null;
 
 let actor, actorBuffer;
 function initializeActor(model, buffer) {
   if (actor || model.arch !== 'gru_macro' || model.selfDim !== SELF_DIM || model.envDim !== envDim ||
       (model.charId ?? 5) !== p1Char || (model.macroMode === 'generic') !== generic ||
+      (generic && (model.macroSchema ?? model.schema ?? GENERIC_MACRO_V2_SCHEMA) !== macroSchema) ||
       model.macroCount !== MACRO_COUNT || JSON.stringify(model.delayBuckets) !== JSON.stringify(DELAY_BUCKETS)) {
     throw Error('P1 actor schema does not match macro worker');
   }
@@ -207,7 +216,7 @@ function initializeActor(model, buffer) {
 const observationFields = [
   [own, SELF_DIM], [env, envDim], [ownAct, 1], [oppAct, 1],
   [macros, MACRO_COUNT], [delays, MACRO_COUNT],
-  ...(v4 ? [[ownCardIds, HAND_SLOTS], [oppCardIds, HAND_SLOTS]] : []),
+  ...(hasCardTokens ? [[ownCardIds, HAND_SLOTS], [oppCardIds, HAND_SLOTS]] : []),
   ...(behavior ? [[opponentIds, 1]] : []),
 ];
 const observationBytes = observationFields.reduce((n, [view, width]) => n + width * view.BYTES_PER_ELEMENT, 0);
@@ -254,7 +263,8 @@ async function createOpponent(config, seed, side) {
   const policy = await opponentPolicy(config.modelPath);
   requireLoadedChar(policy.charId ?? 5);
   const humanBC = config.pool === 'human-bc';
-  if (humanBC && ((policy.arch !== 'gru' && policy.macroMode!=='generic') || policy.featureVersion !== 2 || policy.delay !== 0 ||
+  const humanLayout = policy.macroMode === 'generic' || (policy.arch === 'gru' && policy.featureVersion === 2);
+  if (humanBC && (!humanLayout || policy.delay !== 0 ||
       policy.charId !== config.oppCharId)) throw Error('Human opponent model/character mismatch');
   const newAgent = round => createAgent(policy, { data, advanceOptions, side, rng: makeRng((seed + 1000 * round) * 1315423911),
     actionRepeat: config.actionRepeat ?? policy.actionRepeat, temp: config.temp ?? 0.6,
@@ -273,7 +283,8 @@ function previousFighter(p) {
     poseCancellable, poseHighJumpCancellable, positionY, realLimit, untech } = p;
   return { hp, spirit, hitstop, actionId, currentFrame, sequenceId, direction, collisionType,
     poseCancellable, poseHighJumpCancellable, positionY, realLimit, untech,
-    mem: { [timeStop]: p.mem[timeStop], [timeStop + 1]: p.mem[timeStop + 1], 2108: p.mem[2108] },
+    mem: { [timeStop]: p.mem[timeStop], [timeStop + 1]: p.mem[timeStop + 1], 2036:p.mem[2036],
+      2108: p.mem[2108], 2262:p.mem[2262], 2263:p.mem[2263] },
     hand: { cards: { length: p.hand.cards.length, 0: p.hand.cards[0] },
       used: { length: p.hand.used.length } },
     inputData: { keyInput: { changeCard: p.inputData.keyInput.changeCard } },
@@ -295,16 +306,24 @@ class Environment {
     if (behavior) opponentIds[index] = opponentCode(this.char, this.pool, opponent.difficulty);
     this.maskOppChar = config.maskOppChar === true && envDim >= ENV_DIM_V2 + OPP_CHAR_COUNT;
     this.snapshot = snapshot?.key;
+    this.grpoGroup = config.grpoGroup;
     if (snapshot) {
       this.battle = snapshot.state;
       this.state = this.battle;
       if (config.comboPool) this.combo = createComboDrill(this.state, this.side, config, this.behavior);
       if (config.specialistPool) this.specialist = specialistDrill(this.state,this.side,this.snapshot.category,config,this.behavior);
-      this.maxFrames = this.specialist ? config.specialistHorizon ?? 150 : this.combo ? config.comboHorizon ?? 200 : config.snapshotHorizon ?? 180;
+      if (this.grpoGroup !== undefined && (this.snapshot.category === '22b_crush' || this.snapshot.category === 'combo_confirm')) {
+        this.combo = createComboDrill(this.state,this.side,config,this.behavior);
+      }
+      if (this.grpoGroup !== undefined && this.snapshot.category === 'remilia_22b') {
+        const category = this.state.players[1-this.side].actionId === 564 ? 'remilia_564_punish' : 'remilia_22b_defense';
+        this.specialist = specialistDrill(this.state,this.side,category,config,this.behavior);
+      }
+      this.maxFrames = config.grpoHorizon ?? (this.specialist ? config.specialistHorizon ?? 150 : this.combo ? config.comboHorizon ?? 200 : config.snapshotHorizon ?? 180);
       if (!Number.isInteger(this.maxFrames) || this.maxFrames < 1 || this.maxFrames > 65535) throw Error('Invalid snapshot horizon');
     } else {
       const deckRng = v3 || generic ? episodeRng(seed, 'decks') : undefined;
-      const decks = trainingDecks(data, v4 ? MACRO_V3_ENV_DIM : envDim, opponent, config, deckRng, p1Char);
+      const decks = trainingDecks(data, envDim, opponent, config, deckRng, p1Char, genericV3);
       if (v4 && opponent.type === 'neural' && !opponent.humanBC && this.char !== 5 && config.p2DeckId === undefined) {
         decks[1] = mainstreamDeck(data, this.char, Math.floor(deckRng() * 3));
       }
@@ -334,7 +353,7 @@ class Environment {
     if (opponent.humanBC) this.stepBetweenRounds = replayStepper(this.battle, data, undefined, advanceOptions);
     this.clock = v3 && createCancelClock();
     this.executor = createMacroExecutor({ side:this.side, holdCadence: 4, data, actionable: true, v3, v4, exactHold:v3, myonDeliveryGate, advanceOptions });
-    this.maskOptions = { data, charId:p1Char, actionable: true, v3, v4, exactHold:v3, myonDeliveryGate, advanceOptions,
+    this.maskOptions = { data, charId:p1Char, macroSchema, actionable: true, v3, v4, exactHold:v3, myonDeliveryGate, advanceOptions,
       macroMask: macros.subarray(index * MACRO_COUNT, (index + 1) * MACRO_COUNT),
       delayMask: delays.subarray(index * MACRO_COUNT, (index + 1) * MACRO_COUNT) };
     this.frames = 0;
@@ -401,7 +420,7 @@ class Environment {
       if (taken) this.behavior.reward(rewardIndex.damageTaken, -taken / 1000);
     }
     if (this.shaping) {
-      this.shaping.frame(state, this.state, roundEnd);
+      this.shaping.frame(state, this.state, roundEnd, roundEnd || this.frames >= this.maxFrames);
       reward += this.shaping.take();
     }
     if (this.spiritCost) reward -= this.spiritCost.take(state.players[this.side], state.players[1-this.side]);
@@ -457,7 +476,7 @@ class Environment {
     own.set(extractMacroExtraFeatures(this.state, this.side, this.maskOptions), i * SELF_DIM + SELF_DIM_V2);
     env.set(macroEnvFeatures(this.state, this.side, envDim, data), i * envDim);
     if (this.maskOppChar) env.fill(0, i * envDim + ENV_DIM_V2, i * envDim + ENV_DIM_V2 + OPP_CHAR_COUNT);
-    if (v4) {
+    if (hasCardTokens) {
       const { selfCards, oppCards } = extractHandCardTokens(this.state, this.side);
       ownCardIds.set(selfCards, i * HAND_SLOTS);
       oppCardIds.set(oppCards, i * HAND_SLOTS);
@@ -491,7 +510,7 @@ class Environment {
       discount *= this.gamma;
       dt++;
     } while (!this.done && !this.ready());
-    this.behavior?.finish(executed ? executor.outcomeCode() : MACRO_OUTCOME.forced, this.done);
+    this.behavior?.finish(executed ? executor.outcomeCode() : MACRO_OUTCOME.forced, this.done, reward);
     const obsStart = measuring && performance.now();
     rewards[this.index] = reward;
     durations[this.index] = dt;
@@ -507,6 +526,7 @@ class Environment {
     if (outcome === 'lua_p2' && this.combo) winner = 'dummy_p2';
     if (outcome === 'lua_p2' && (this.specialist || this.opponent.type === 'defense-sparring')) winner = 'sparring_p2';
     return { envIndex: this.index, p1Hp, p2Hp, dmgDealt, dmgTaken, snapshot:this.snapshot, decks:this.decks,
+      ...(this.grpoGroup === undefined ? {} : {grpoGroup:this.grpoGroup}),
       ...this.combo?.stats,
       ...this.specialist?.stats,
       ...(this.opponent.humanBC ? {roundWins:this.roundWins} : {}),
@@ -517,7 +537,7 @@ class Environment {
   }
 }
 
-const schemaTag = envDim === 71 ? Buffer.alloc(0) : Buffer.from(v4 ? 'MCV4' : v3 ? 'MCV3' : 'MCV2');
+const schemaTag = envDim === 71 ? Buffer.alloc(0) : Buffer.from(genericV3 ? 'MGV3' : v4 ? 'MCV4' : v3 ? 'MCV3' : 'MCV2');
 async function writeResponse(jsMs = 0, episodes = [], tail = null) {
   const metadata = episodes.length ? Buffer.from(JSON.stringify(episodes)) : null;
   response.writeDoubleLE(jsMs, 0);
@@ -560,12 +580,12 @@ async function reset({ envIndices, configs }) {
     }
     // Trainer reset packets already carry a mutually exclusive pool choice.
     // Standalone workers can also sample specialist resets via launch flags.
-    if (!config.snapshotPool && !config.comboPool && !config.specialistPool && specialistRatio &&
+    if (!config.grpoPool && !config.snapshotPool && !config.comboPool && !config.specialistPool && specialistRatio &&
         episodeRng(config.seed,'specialist-reset')()<specialistRatio) {
       config={...config,specialistPool:flags['specialist-pool']};
     }
     if (config.specialistPool) config={...specialistDefaults,...config};
-    if (humanProb && !config.snapshotPool && !config.comboPool && !config.specialistPool) {
+    if (humanProb && !config.grpoPool && !config.snapshotPool && !config.comboPool && !config.specialistPool) {
       const rng = episodeRng(config.seed,'human-opponent');
       if (rng() < humanProb) {
         const allowed = config.oppChars ?? (envDim === 71 ? [5] : null);
@@ -575,7 +595,7 @@ async function reset({ envIndices, configs }) {
         config = {...config, opponent:candidates[Math.floor(rng() * candidates.length)]};
       }
     }
-    if (v4 && config.opponent?.type === 'neural' && config.oppCharId === undefined && config.opponent.oppCharId === undefined) {
+    if (hasCardTokens && config.opponent?.type === 'neural' && config.oppCharId === undefined && config.opponent.oppCharId === undefined) {
       const policy = await opponentPolicy(config.opponent.modelPath);
       config = {...config, opponent:{...config.opponent, oppCharId:policy.charId}};
     }
@@ -592,7 +612,7 @@ async function reset({ envIndices, configs }) {
   }
 }
 
-async function rollout({steps, configs}) {
+async function rollout({steps, configs, grouped = false}) {
   if (!actor || steps?.length !== size || !steps.every(n => Number.isSafeInteger(n) && n >= 0)) {
     throw Error('Invalid local rollout request');
   }
@@ -608,6 +628,7 @@ async function rollout({steps, configs}) {
     const [self, features, , , mask, delayMask, selfCards, oppCards] = envViews[i];
     while (environment.done || counts[i] < steps[i]) {
       if (environment.done) {
+        if (grouped) break;
         if (used === configs.length) {
           exhausted = true;
           break;
@@ -707,6 +728,10 @@ async function handlePacket(packet) {
   if (packet[0] === 6) return rollout(JSON.parse(packet.toString('utf8', 5)));
   const start = startTiming(), episodes = [];
   for (const [i, environment] of environments.entries()) {
+    if (environment.done && environment.grpoGroup !== undefined) {
+      rewards[i] = durations[i] = 0;
+      continue;
+    }
     const episode = environment.step(packet[1 + i * 2], packet[2 + i * 2]);
     if (episode) episodes.push(episode);
   }
