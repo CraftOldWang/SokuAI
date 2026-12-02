@@ -639,5 +639,83 @@ for model in ('actor', 'critic'):
             self.assertEqual(run.returncode, 0, run.stderr + run.stdout[-2000:])
 
 
+def short_macro_dataset(path, schema, groups):
+    """Three supervised decisions per episode with a legal two-way delay."""
+    path.mkdir()
+    generic = schema == "generic-macro-v3"
+    own, env = (115, 91) if generic else (138, 190)
+    count = 3 * len(groups)
+    meta = dict(schema=schema, featureVersion=3 if generic else 4, selfDim=own, envDim=env,
+                macroCount=55, delayBuckets=[0, 1, 2, 4, 8, 14], oppActLayout="fixed-1024-unk0",
+                cardVocabSize=257, handSlots=5, cardEmbedDim=8, holdCadence=4, actionable=True,
+                myonDeliveryGate=not generic, totalMacroSteps=count, totalFightingFrames=count,
+                valid=count, cancels=count, replayIds=[], episodes=[])
+    if generic:
+        meta.update(charId=2, macroMode="generic")
+    for i, group in enumerate(groups):
+        replay = f"{path.name}-{i}"
+        meta["replayIds"].append(replay)
+        meta["episodes"].append(dict(start=3*i, length=3, frames=3, group=group, replayId=replay, side=0))
+    (path / "meta.json").write_text(json.dumps(meta))
+    for name, width in (("self", own), ("env", env)):
+        np.zeros((count, width), "<f4").tofile(path / f"{name}.f32")
+        np.full((count, 5), 17, "<u2").tofile(path / ("self_card_ids.bin" if name == "self" else "opp_card_ids.bin"))
+    np.zeros((count, 2), "<i2").tofile(path / "acts.i16")
+    masks = np.zeros((count, 55), "u1")
+    masks[:, [0, 28]] = 1
+    masks.tofile(path / "macro_masks.u8")
+    masks[:, 28] = 3
+    masks.tofile(path / "delay_masks.u8")
+    np.full(count, 28 + 256, "<u2").tofile(path / "targets.u16")
+    np.ones(count, "<u2").tofile(path / "dt.u16")
+    np.full(count, 7, "u1").tofile(path / "flags.u8")
+    return path
+
+
+def test_bc_short_demo_mixing_and_generic_card_auxiliary(tmp_path):
+    from types import SimpleNamespace
+    from train_ppo_macro import DemoBatches, ROOT
+    from train_bc_gru import model_dimensions
+
+    schema = "generic-macro-v3"
+    human = short_macro_dataset(tmp_path / "human", schema, ["left", "right"])
+    demos = short_macro_dataset(tmp_path / "demos", schema, ["combo"])
+    subprocess.run([sys.executable, "ml/train_bc_macro.py", "--data", str(human), "--demo-data", str(demos),
+                    "--demo-repeat", "3", "--demo-weight", ".5", "--device", "cpu", "--epochs", "1",
+                    "--batch-size", "2", "--val-groups", "1", "--torch-threads", "1", "--out-dir", str(tmp_path)],
+                   cwd=ROOT, check=True, timeout=90)
+    metrics = json.loads((tmp_path / "char2_bc_macro_v3_metrics.json").read_bytes())
+    assert (metrics["demoTrainSteps"], metrics["demoWindows"], metrics["demoRepeat"]) == (3, 1, 3)
+    meta = torch.load(tmp_path / "char2_bc_macro_v3.pt", weights_only=False)
+    model = YoumuMacroGRUNet(*model_dimensions(meta), feature_version=3, macro_schema=schema)
+    model.load_state_dict(meta.pop("model_state"))
+    batches = DemoBatches(SimpleNamespace(chunk_len=16, demo_batch_size=2, seed=7, demo_data=demos), meta)
+    loss, _, count = batches.loss(model, torch.arange(6))
+    assert count.item() == 6
+    loss.backward()
+    for grad in (model.macro_head.bias.grad, model.delay_head[-1].bias.grad, model.self_card_emb.weight.grad):
+        assert grad.abs().sum() > 0
+    assert model.macro_head.bias.grad[1] == model.delay_head[-1].bias.grad[2] == 0
+
+    for mode in ("same", "js"):
+        subprocess.run([sys.executable, "ml/train_ppo_macro.py", "--bc-ckpt", str(tmp_path / "char2_bc_macro_v3.pt"),
+                        "--out-dir", str(tmp_path), "--out-tag", mode, "--device", "cpu", "--torch-threads", "1",
+                        "--worker-mode", "threads", "--rollout-infer-device", mode, "--num-envs", "1",
+                        "--envs-per-worker", "1", "--rollout-steps", "2", "--chunk-len", "2",
+                        "--updates", "1", "--ppo-epochs", "1", "--max-frames", "4", "--opp-chars", "5",
+                        "--lua-prob", "1", "--demo-data", str(demos), "--demo-coef", ".3", "--demo-batch-size", "2"],
+                       cwd=ROOT, check=True, timeout=90)
+        update = json.loads((tmp_path / f"{mode}_metrics.json").read_bytes())["updates"][0]
+        assert update["demo_loss"] > 0 and 0 <= update["demo_acc"] <= 1
+
+    from train_bc_macro import check_demo_provenance
+    pin = json.loads((ROOT / "analysis/combo/held-out-replays.json").read_bytes())[0]
+    demo_meta = json.loads((demos / "meta.json").read_bytes())
+    for field, value in (("replayId", pin["id"]), ("group", pin["set"]), ("sha256", pin["sha256"])):
+        (demos / "routes.json").write_text(json.dumps({"routes": [{field: value}]}))
+        with np.testing.assert_raises_regex(ValueError, "held-out"):
+            check_demo_provenance(demos, demo_meta)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deserialize, serialize } from 'node:v8';
@@ -53,12 +54,19 @@ export function pack(key, state) {
   return {...key, packed: deflateRawSync(serialize({key, state})).toString('base64')};
 }
 
-export async function loadTrainingPool(path = defaultPool, {specialist = false, combo = false, generic = false} = {}) {
-  const pool = JSON.parse(await readFile(path, 'utf8'));
+export async function loadTrainingPool(path = defaultPool, {
+  specialist = false, combo = false, generic = false, verifiedSha256,
+} = {}) {
+  const bytes = await readFile(path);
+  // An independently audited pool can be used without reopening the holdouts.
+  if (verifiedSha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== verifiedSha256) {
+    throw Error('Verified training pool SHA-256 mismatch');
+  }
+  const pool = JSON.parse(bytes);
   if (pool.format === 'grpo-snapshots/v1') {
     const {verifyGrpoRows} = await import('./grpo-snapshot-pool.mjs');
     if (!pool.snapshots?.length) throw Error('Empty GRPO snapshot pool');
-    await verifyGrpoRows(pool.snapshots);
+    if (verifiedSha256 === undefined) await verifyGrpoRows(pool.snapshots);
     const groups = Map.groupBy(pool.snapshots, row => row.opponent);
     const restore = ({packed, ...key}) => restoreSnapshot(Buffer.from(packed,'base64'),key,key.targetChar);
     return {groups, rows:pool.snapshots, restore, at:i=>restore(pool.snapshots[i]),
@@ -74,27 +82,28 @@ export async function loadTrainingPool(path = defaultPool, {specialist = false, 
   if (rival && (!generic || specialist || !Number.isInteger(targetChar) || typeof pool.replayManifest !== 'string')) {
     throw Error('Rival combo pool requires a generic episode and replay provenance');
   }
-  const split = rival
+  if (verifiedSha256 !== undefined && !(rival && combo)) throw Error('Expected a verified rival combo pool');
+  const split = verifiedSha256 !== undefined ? null : rival
     ? await (await import('../combo/rival-replay-selection.mjs')).readRivalSelection(
       resolve(dirname(path instanceof URL ? fileURLToPath(path) : path), pool.replayManifest), targetChar)
     : await readPartition();
   const groups = new Map();
   const drills = specialist ? await import('../../ml/specialist-drill.mjs') : null;
   const allowedCategories = drills ? Object.keys(drills.specialistProfiles) : categories;
-  const provenance = specialist || pool.snapshots.some(row=>row.category==='guard_crush_followup')
+  const provenance = split && (specialist || pool.snapshots.some(row=>row.category==='guard_crush_followup'))
     ? await (await import('../combo/split.mjs')).readSplit() : null;
   for (const row of pool.snapshots) {
     const synthetic = drills?.remiliaCategories.includes(row.category);
-    if (rival) {
+    if (rival && split) {
       const replay = split.byId.get(row.replay);
       if (!replay || replay.set !== row.set || !replay.eligibleSides.includes(row.side) ||
           replay.characters[1-row.side] !== row.opponent) throw Error('Excluded or mismatched rival snapshot: ' + row.replay);
-    } else if (synthetic) {
+    } else if (split && synthetic) {
       const id = `v4-3-remilia-seed-${row.seed}`;
       if (!Number.isInteger(row.seed) || row.seed<101 || row.seed>160 || row.set!==id || row.replay!==id ||
           row.side!==0 || row.opponent!==6 || !/^[a-f0-9]{64}$/.test(row.sha256) ||
           provenance.overlaps({id:row.replay,set:row.set,sha256:row.sha256})) throw Error('Invalid Remilia simulation provenance');
-    } else {
+    } else if (split) {
       split.check(row);
       if (provenance?.overlaps(provenance.byId.get(row.replay))) throw Error('Held-out training replay');
     }
@@ -114,7 +123,7 @@ export async function loadTrainingPool(path = defaultPool, {specialist = false, 
   }};
 }
 
-function restoreSnapshot(packed, descriptor, targetChar) {
+export function restoreSnapshot(packed, descriptor, targetChar) {
   const {key, state} = deserialize(inflateRawSync(packed));
   if (Object.keys(key).length !== Object.keys(descriptor).length ||
       Object.entries(descriptor).some(([k,v]) => key[k] !== v) || state.frame !== key.frame ||

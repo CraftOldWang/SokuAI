@@ -1,4 +1,6 @@
-import {readFile} from 'node:fs/promises';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {forensicExtension} from '../analysis/forensic-v4-3.mjs';
@@ -7,6 +9,60 @@ import {advance, loadMatchData, startMatch} from '../battle/engine.mjs';
 import {Eb as context, ua as drawCard, y as short} from '../battle/game-rules.mjs';
 import {BehaviorObserver, behaviorTotals, counterKeys} from './behavior-telemetry.mjs';
 import {pressureReward} from './pressure-reward.mjs';
+import {extractOkizeme} from '../analysis/pressure/extract-okizeme-snapshots.mjs';
+import {createEpisodeSampler} from './pressure-episodes.mjs';
+import {loadTrainingPool} from '../analysis/pressure/training-snapshot-pool.mjs';
+import {drillWitness} from '../analysis/tech-catch/extract-remilia-22b-snapshots.mjs';
+import {remilia22bOpponent} from './specialist-drill.mjs';
+
+test('a verified Remilia rebound rewards the punish and detects idle after forced air-guard landing', async () => {
+  const pool=await loadTrainingPool(new URL('../output/analysis/grpo-snapshots-v4-4.json',import.meta.url));
+  const initial=pool.rows.filter(row=>row.category==='remilia_22b').map(row=>pool.restore(row).state)
+    .find(s=>s.players[0].actionId===158 && s.players[1].actionId===564);
+  const data=await loadMatchData(5,6);
+  const witness=drillWitness(initial,'remilia_564_punish',data);
+  for (const [words,expected] of [[witness.words,.5],[Array(135).fill(0),-.25]]) {
+    let state=initial;
+    const shape=pressureReward(0,{remiliaReboundPunish:.5,remiliaReboundMiss:.25});
+    for (const word of words) {
+      const next=advance(state,word,remilia22bOpponent(state,1),data,{stats:shape});
+      shape.frame(state,next,false);
+      state=next;
+      if (state.players[1].actionId!==564) break;
+    }
+    assert.equal(shape.take(),expected);
+  }
+});
+
+test('okizeme filters held identities, sizes, hashes and ratings before reading and restores both reset modes', async t => {
+  const index=await protectedReplayIndex();
+  const pins=JSON.parse(await readFile(new URL('../analysis/combo/held-out-replays.json',import.meta.url)));
+  const pinned=index.rows.get(pins[0].id);
+  const good=[...index.rows.values()].find(row=>index.eligible(row) && row.ratings.every(r=>r>=2300));
+  const rows=[pinned, {...good,id:'set-alias',set:pinned.set}, {...good,id:'size-alias',bytes:pinned.bytes},
+    {...good,id:'hash-alias',sha256:pins[0].sha256}, {...good,id:'low-rating',ratings:[2299,2500]}, good];
+  const reads=[];
+  const pool=await extractOkizeme({limit:1,index:{...index,rows:new Map(rows.map(row=>[row.id,row])),
+    read(id) { reads.push(id); return index.read(id); }}});
+  assert.deepEqual(reads,[good.id]);
+  const [row]=pool.snapshots;
+  assert.equal(row.tag,'okizeme');
+  assert.deepEqual((await verifyGrpoRows([row])).pressure,{set:0,replayId:0,sha256:0});
+  assert.deepEqual(pool.audit.combo,{set:0,replayId:0,sha256:0});
+  const folder=await mkdtemp(join(tmpdir(),'okizeme-'));
+  t.after(()=>rm(folder,{recursive:true,force:true}));
+  const path=join(folder,'pool.json');
+  await writeFile(path,JSON.stringify(pool));
+  const sample=createEpisodeSampler(false);
+  for (const config of [{grpoPool:path,grpoIndex:0,grpoChar:5},{snapshotPool:path,oppChars:[row.opponent]}]) {
+    const {snapshot,opponent}=await sample({...config,seed:42});
+    assert.equal(opponent.type,'defense-sparring');
+    assert.equal(opponent.wakeupMix,true);
+    const [p,q]=[snapshot.state.players[row.side],snapshot.state.players[1-row.side]];
+    assert.equal(q.actionId,98);
+    assert.ok(Math.hypot(p.positionX-q.positionX,p.positionY-q.positionY)<=350);
+  }
+});
 
 function player(actionId, timer=0, hp=10000, sequenceId=0) {
   return {actionId, characterId:5, hp, sequenceId, currentFrame:2, mem:{2262:timer&255,2263:timer>>8}};
@@ -119,7 +175,8 @@ test('spell projectiles can land after recovery and blocked chip remains ineffec
 });
 
 test('shaping leads to exact additive shares and exempts successful uncovered charges', () => {
-  for (const [type,id,hit,expected] of [['charge',304,false,-.13],['charge',302,true,0],
+  for (const [type,id,hit,expected] of [['charge',304,false,-.13],['charge',304,true,0],
+    ['charge',302,false,-.13],['charge',302,true,0],
     ['tight',510,false,.071],['gap',510,false,-.19],['gap',511,false,-.19]]) {
     const totals=behaviorTotals(), observer=new BehaviorObserver(totals,0,true);
     const shape=pressureReward(0,{uncoveredCharge:.13,gapless236b:.071,gapped236:.19},undefined,observer);

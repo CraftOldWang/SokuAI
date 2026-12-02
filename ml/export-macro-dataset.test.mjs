@@ -5,8 +5,24 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { readBenchmarkExclusions } from '../analysis/pressure/training-snapshot-pool.mjs';
-import { summarizeAllMatchups } from './export-macro-dataset.mjs';
+import { encodeMacroStep, summarizeAllMatchups } from './export-macro-dataset.mjs';
 import { selectMacroReplays } from './replay-sets.mjs';
+
+test('a delayed guard escape sets the BC cancel flag even on an invalid WAIT row', () => {
+  const delayMask = new Uint8Array(55);
+  delayMask[0] = 1;
+  delayMask[8] = 4;
+  const masks = { delayMask, isCancelContext: true };
+  const command = { macro: 8, bucket: 2, dt: 4, reason: null };
+  const wait = { macro: 0, bucket: 0, dt: 1, reason: 'hold-effect-mismatch' };
+  assert.deepEqual(encodeMacroStep(command, masks), {
+    valid: true, cancel: true, multiple: false, flags: 3, target: 520,
+  });
+  assert.equal(encodeMacroStep(wait, masks).flags, 2);
+  assert.throws(() => encodeMacroStep(wait, { ...masks, isCancelContext: false }), /Invalid generated row/);
+  delayMask[8] |= 1;
+  assert.equal(encodeMacroStep(command, masks).flags, 7);
+});
 
 test('mirror perspectives and empty replays count once per source file', () => {
   const selected = [

@@ -4,7 +4,7 @@ import { canCycleCardNow, canScheduleCardCycle, MACRO_V4_CARD_DIM, writeMacroV4C
 import { advance } from '../battle/engine.mjs';
 import { cloneYoumuTrainingFrame } from '../battle/advance-frame.mjs';
 import { cloneForecastFrame, forecastTimeline } from './generic-macro-timeline.mjs';
-import { Ca as onGround, Ha as fighting, W as timeStop, ba as weatherOffset } from '../battle/game-rules.mjs';
+import { Ca as onGround, Ha as fighting, W as timeStop, y as readPlayerI16, ba as weatherOffset } from '../battle/game-rules.mjs';
 
 import { MACRO_NAMES, MACRO_COUNT, MACRO_OUTCOME, DELAY_BUCKETS, DELAY_COUNT, DEFAULT_HOLD_CADENCE, MACRO_EXTRA_DIM, CARD_ONLY_CADENCE } from './macro-vocabulary.mjs';
 export { MACRO_NAMES, MACRO_COUNT, DELAY_BUCKETS, DELAY_COUNT, DEFAULT_HOLD_CADENCE, MACRO_EXTRA_DIM, CARD_ONLY_CADENCE };
@@ -125,10 +125,10 @@ export function createCancelClock() {
   };
 }
 
-export function extractMacroExtraFeatures(state, side, { v4 = false, v3 = v4, actionable = v3, data = defaultData, cancelContactAge = 0 } = {}, out) {
+export function extractMacroExtraFeatures(state, side, { v5 = false, v4 = v5, v3 = v4, actionable = v3, data = defaultData, cancelContactAge = 0 } = {}, out) {
   const p = state.players[side];
   const legacyDim = MACRO_EXTRA_DIM + (v3 ? MYON_FEATURES : 0);
-  const result = out ?? new Float32Array(legacyDim + (v4 ? MACRO_V4_CARD_DIM : 0));
+  const result = out ?? new Float32Array(legacyDim + (v4 ? MACRO_V4_CARD_DIM : 0) + (v5 ? 4 : 0));
   if (out && v3) out.fill(0, MACRO_EXTRA_DIM, legacyDim);
   for (let slot = 0; slot < 4; slot++) {
     const variant = skillVariant(p, slot);
@@ -147,6 +147,12 @@ export function extractMacroExtraFeatures(state, side, { v4 = false, v3 = v4, ac
   result[15] = GROUND_TECH(p.actionId) ? short(p, TECH_CHOICE) / 2 : 0;
   if (v3) writeMyonFeatures(result, MACRO_EXTRA_DIM, state, side, data, cancelContactAge);
   if (v4) writeMacroV4CardFeatures(result, legacyDim, state, side);
+  if (v5) {
+    const cloneTimer = p.mem ? readPlayerI16(p, 2262) : 0;
+    const active = cloneTimer > 0;
+    result.set([+active, Math.max(0, Math.min(1, cloneTimer / 600)),
+      +(active && Boolean(p.mem?.[2264])), +(active || Boolean(p.mem?.[2257]))], legacyDim + MACRO_V4_CARD_DIM);
+  }
   return result;
 }
 
@@ -763,8 +769,9 @@ export function extractMacroMasks(state, side, options = {}) {
   macroMask.fill(0);
   delayMask.fill(0);
   macroMask[0] = delayMask[0] = 1;
+  const v4 = options.v4 || options.v5;
   const ctx = prepare(state, side, options.data ?? defaultData, shared,
-    options.actionable ?? (options.v3 || options.v4), options.advanceOptions, options.v4);
+    options.actionable ?? (options.v3 || v4), options.advanceOptions, v4);
   let isCancelContext = false;
   let legalMacroCount = 1;
   if (ctx.fighting) {
@@ -775,7 +782,7 @@ export function extractMacroMasks(state, side, options = {}) {
         continue;
       }
       if (isHold(macro)) continue;
-      if (!compile(ctx, macro, options.myonDeliveryGate ?? (options.v3 || options.v4))) continue;
+      if (!compile(ctx, macro, options.myonDeliveryGate ?? (options.v3 || v4))) continue;
       macroMask[macro] = 1;
       legalMacroCount++;
       for (let bucket = 0; bucket < DELAY_COUNT; bucket++) {
@@ -785,7 +792,7 @@ export function extractMacroMasks(state, side, options = {}) {
     }
   }
   const masks = { macroMask, delayMask, isCancelContext, legalMacroCount };
-  if (options.v4) masks.comboCardDecision = Boolean(macroMask[52] && ctx.cancel);
+  if (v4) masks.comboCardDecision = Boolean(macroMask[52] && ctx.cancel);
   return masks;
 }
 
@@ -802,7 +809,7 @@ const EMPTY_OUTCOME = { active: false, macroId: null, delayBucket: 0, elapsedFra
   committed: false, interrupted: false, interruptReason: null };
 
 export function createMacroExecutor({ side, holdCadence = DEFAULT_HOLD_CADENCE, data = defaultData,
-  v4 = false, v3 = v4, actionable = v3, myonDeliveryGate = v3, exactHold = true, advanceOptions }) {
+  v5 = false, v4 = v5, v3 = v4, actionable = v3, myonDeliveryGate = v3, exactHold = true, advanceOptions }) {
   if (side !== 0 && side !== 1) throw new RangeError('side must be 0 or 1');
   if (!Number.isInteger(holdCadence) || holdCadence < 1) throw new RangeError('holdCadence must be positive');
   const scratch = createScratch();

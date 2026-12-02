@@ -21,6 +21,40 @@ function start(id, distance = 55) {
 function agent(id, profile) {
   return createDefenseSparringAgent({side:1, charId:id, data, rng:makeRng(37), profile});
 }
+
+test('wakeup mix commits to a forward roll, back roll, neutral guard or wakeup attack', () => {
+  for (const [choice,expected] of [[0,197],[1,198],[2,199],[3,301],[4,311],[5,521]]) {
+    let state = start(5,160);
+    setAction(context(state,data,{}),state.players[1],98);
+    const bot = createDefenseSparringAgent({side:1,charId:5,data,rng:()=>(choice+.5)/6,
+      profile:{wakeupMix:true,mash:0}});
+    const actions = new Set();
+    for (let tick=0;tick<120;tick++) {
+      state=advance(state,0,bot.word(state),data,{});
+      actions.add(state.players[1].actionId);
+    }
+    assert.ok(actions.has(expected), `wakeup ${choice}: ${[...actions]}`);
+    if (choice>=2) assert.ok(actions.has(199));
+    if (choice===2) assert.ok(![...actions].some(id=>id>=300));
+  }
+});
+
+test('optional pressure punish dashes into far 2A recovery and interrupts 66A startup', () => {
+  for (const [move,distance] of [[311,195],[305,55]]) for (const enabled of [true,false]) {
+    let state = start(5,distance);
+    setAction(context(state,data,{}),state.players[0],move);
+    const bot = agent(5,{accuracy:1,mash:0,punish:0,escape:0,whiffPunish:enabled});
+    let hit=false, dash=false;
+    for (let tick=0;tick<36;tick++) {
+      state = advance(state,0,bot.word(state),data,{stats:{event(e) {
+        if (e.kind==='hit' && e.side===1 && e.actionId===move) hit=true;
+      }}});
+      dash ||= state.players[1].actionId === 200;
+    }
+    assert.equal(hit,enabled,`move ${move}, enabled ${enabled}`);
+    if (move===311) assert.equal(dash,enabled);
+  }
+});
 for (const id of characters) test('character ' + id + ' approaches and lands a gap jab', () => {
   const bot = agent(id,{mash:1, escape:0});
   let state = start(id,320);

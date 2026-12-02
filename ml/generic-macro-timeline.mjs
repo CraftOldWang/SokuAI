@@ -239,6 +239,32 @@ function overlay(state, side, word, raw, writes) {
 const short = (p, k) => (p.mem[k] | p.mem[k + 1] << 8) << 16 >> 16;
 const buttons = ['a', 'b', 'c', 'd', 'changeCard', 'spellcard'];
 
+// Guard waits use back or down-back through hitstop and stop at the first
+// change of guard action. The command itself may dispatch on the recovery tick.
+export function guardEscapeWaits(timeline, side, word) {
+  const initial = timeline.root.state;
+  const action = initial.players[side].actionId;
+  const waits = [{ node: timeline.root, wall: 0 }];
+  return function at(active) {
+    while (waits.length <= active) {
+      let { node, wall } = waits.at(-1);
+      let frozen;
+      do {
+        const { state } = node;
+        const p = state.players[side];
+        if (state.matchState !== fighting || state.currentRound !== initial.currentRound ||
+            p.actionId !== action || wall >= 180) return null;
+        frozen = p.hitstop > 0 || short(state.players[1 - side], timeStop) > 0;
+        node = timeline.child(node, word);
+        wall++;
+      } while (frozen);
+      waits.push({ node, wall });
+    }
+    const wait = waits[active];
+    return wait.node.state.players[side].actionId === action ? wait : null;
+  };
+}
+
 function quietOpponent(q, alreadyPolled) {
   if (q.actionId > 5 || q.hp <= 0 || q.roundLost) return false;
   if (alreadyPolled) return true;

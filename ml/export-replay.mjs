@@ -124,7 +124,7 @@ export async function simulate(args, replay, data, policy, opponentPolicy) {
   const combatAudit = args.audit && newAudit();
   let attackCards = 0;
   const options = economy || args.onEvent ? {stats:{event(e) {
-    args.onEvent?.(e);
+    args.onEvent?.(e, state);
     if (!economy) return;
     economy.event(e);
     p2Economy.event(e);
@@ -179,11 +179,12 @@ export async function simulate(args, replay, data, policy, opponentPolicy) {
     const seed = args.seed + rounds.length * 1000;
     const p1 = createAgent(policy, {
       side: 0, rng: makeRng(seed * 9973), actionRepeat: args.actionRepeat ?? (policy.arch === 'gru_macro' ? 1 : policy.actionRepeat),
-      temp: args.temp, btnTemp: args.btnTemp, delayTemp: args.delayTemp, data,
+      temp: args.temp, btnTemp: args.btnTemp, delayTemp: args.delayTemp, data, onMacro: args.onMacro,
     });
     const p2 = opponentPolicy
       ? createAgent(opponentPolicy, {
         side: 1, rng: makeRng(seed * 1315423911), temp: args.oppTemp, btnTemp: args.oppBtnTemp, data,
+        onMacro: args.onMacro,
       })
       : args.scriptId ? await loadGodDriver(data, args.scriptId, {seed, side: 1}) : await loadYoumuDriver(data, { seed, difficulty: args.difficulty, side: 1 });
 

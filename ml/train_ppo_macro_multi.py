@@ -100,6 +100,7 @@ def load_jobs(config, defaults, schedule):
 def run_jobs(jobs, schedule, chunk_updates, device, stop, results):
     def turn(job, end=None, lock=None):
         args = job.args
+        print(f"Macro PPO job: {job.name}", flush=True)
         continuing = job.resume is not None
         if continuing:
             args = ppo.args_for_run([*job.flags, "--resume-ckpt", str(job.resume)])

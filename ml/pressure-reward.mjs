@@ -1,15 +1,26 @@
-import { rewardIndex } from './behavior-telemetry.mjs';
+import { chargeNormal, pressureOutcomes, rewardIndex } from './behavior-telemetry.mjs';
 import { cloneSpell, crush, guard, hitstun, spellAction, spellWindows } from './youmu-combat-audit.mjs';
 import { hasCoverShot } from './myon.mjs';
 
 // Engine block costs belong to the victim. Hit and counterHit belong to
 // the attacker; hit.actionId is the victim's action before hitstun.
 export function pressureReward(side, coefficients = {}, data, observer) {
-  const limits = {guardCrush:3, spiritDamage:1000, counterHit:5, escapeCatch:3, graze:25, wastedSpell:6};
+  const limits = {guardCrush:3, spiritDamage:1000, counterHit:5, escapeCatch:3, graze:25, wastedSpell:6,
+    chargedGuardCrush:Infinity, ordinaryGuardCrush:Infinity, limit100SpiritWaste:Infinity,
+    remiliaReboundPunish:Infinity, remiliaReboundMiss:Infinity};
   if (coefficients.block) limits.block = 30;
   if (coefficients.counterTaken) limits.counterTaken = 5;
   for (const key of ['uncoveredCharge','gapless236b','gapped236']) if (coefficients[key]) limits[key] = Infinity;
   const totals = Object.fromEntries(Object.keys(limits).map(key => [key,0]));
+  const splitCrush = coefficients.chargedGuardCrush != null;
+  const outcomes = pressureOutcomes(side, key => {
+    if (key === 'chargedGuardCrush' || key === 'ordinaryGuardCrush') {
+      totals[key]++;
+      if (splitCrush) add('guardCrush', 1, 1, key, key === 'chargedGuardCrush' ? coefficients[key] : coefficients.guardCrush);
+    } else {
+      add(key, 1, key === 'remiliaReboundPunish' ? 1 : -1);
+    }
+  });
   const grazed = new Set();
   let reward = 0, pendingBlock = false;
   const spells = spellWindows(side, (id, char) => spellAction(id) && !cloneSpell(id, char), (cast, old, p) => {
@@ -22,15 +33,16 @@ export function pressureReward(side, coefficients = {}, data, observer) {
   });
   const links = coefficients.uncoveredCharge || coefficients.gapless236b || coefficients.gapped236
     ? pressureLinks(side, add, coefficients) : null;
-  function add(key, amount, scale = 1) {
+  function add(key, amount, scale = 1, share = key, coefficient = coefficients[key]) {
     const n = Math.min(Math.max(amount,0),Math.max(0,limits[key]-totals[key]));
     // Report all observed events, even after their reward budget is exhausted.
     totals[key] += amount;
-    const delta = n * (coefficients[key] ?? 0) * scale;
+    const delta = n * (coefficient ?? 0) * scale;
     reward += delta;
-    if (observer?.active && delta) observer.reward(rewardIndex[key], delta);
+    if (observer?.active && delta) observer.reward(rewardIndex[share], delta);
   }
   return {totals, event(e) {
+    outcomes.event(e);
     spells.event(e);
     links?.event(e);
     // The engine immediately follows a projectile blockedContact with
@@ -38,7 +50,7 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     if (pendingBlock && !(e.side === side && e.kind === 'projectileBlocked')) add('block',1);
     pendingBlock = false;
     if (e.side !== side) {
-      if (e.kind === 'guardCrush') {
+      if (e.kind === 'guardCrush' && !splitCrush) {
         add('guardCrush',1);
       }
       if (e.kind === 'spiritBlocked') add('spiritDamage',e.amount);
@@ -56,6 +68,7 @@ export function pressureReward(side, coefficients = {}, data, observer) {
       if (e.actionId >= 208 && e.actionId <= 212 || e.actionId >= 220 && e.actionId <= 226) add('escapeCatch',1);
     }
   }, frame(before, after, roundEnd, terminal = roundEnd) {
+    outcomes.frame(before, after, terminal);
     spells.frame(before, after, terminal);
     links?.frame(before, after, terminal);
     if (terminal) grazed.clear();
@@ -71,7 +84,6 @@ export function pressureReward(side, coefficients = {}, data, observer) {
 function pressureLinks(side, add, coefficients) {
   const events = [];
   let charge, link, priorBlock;
-  const chargeMove = id => id === 302 || id === 304;
   const special = id => id === 510 || id === 511;
   return {
     event(e) { events.push(e); },
@@ -81,7 +93,7 @@ function pressureLinks(side, add, coefficients) {
       const id = p.actionId, previous = old.actionId;
       if (p.characterId !== 5) { events.length = 0; return; }
       const covered = () => after.objectManagers?.[side] && hasCoverShot(after,side);
-      if (coefficients.uncoveredCharge && chargeMove(id) && (id !== previous || !charge)) {
+      if (coefficients.uncoveredCharge && chargeNormal(id) && (id !== previous || !charge)) {
         charge = {id, covered:covered(), charged:false, success:false};
       }
       if (charge) {

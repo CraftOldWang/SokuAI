@@ -8,6 +8,7 @@ export const rewardKeys = [
   'limit100', 'comboDrop', 'techCatch', 'punish', 'guardCrush', 'spiritDamage',
   'counterHit', 'escapeCatch', 'graze', 'wastedSpell', 'block', 'counterTaken',
   'uncoveredCharge', 'gapless236b', 'gapped236',
+  'chargedGuardCrush', 'ordinaryGuardCrush', 'limit100SpiritWaste', 'remiliaReboundPunish', 'remiliaReboundMiss',
 ];
 export const rewardIndex = Object.fromEntries(rewardKeys.map((key, i) => [key, i]));
 export const counterKeys = [
@@ -17,7 +18,8 @@ export const counterKeys = [
   'fightingFrames', 'lowSpiritFlightFrames',
   'clone602Casts', 'clone602ActiveFrames', 'clone602Damage', 'clone602GuardCrushes',
   'clone605Casts', 'clone605ActiveFrames', 'clone605Damage', 'clone605GuardCrushes',
-  'airJ6cContacts',
+  'airJ6cContacts', 'charged6ATotal', 'uncoveredCharged6A', 'chargedGuardCrush', 'ordinaryGuardCrush',
+  'limit100SpiritWaste', 'remiliaReboundPunish', 'remiliaReboundMiss', 'spell603_604Whiffs',
 ];
 const C = Object.fromEntries(counterKeys.map((key, i) => [key, i]));
 const buckets = ['other', 'lua', 'anchor', 'selfplay', 'human-bc', 'defense-sparring',
@@ -37,6 +39,71 @@ const stun = id => id >= 50 && id <= 99 || id === 143 || id === 145;
 const spell = id => id === 603 || id === 604;
 const special = id => id === 510 || id === 511;
 
+export const chargeNormal = id => id === 302 || id === 304;
+
+// The crush event names only the victim. The engine emits the causing
+// blockedContact immediately after resolving that collision, including its object.
+export function pressureOutcomes(side, report) {
+  const crushes = [];
+  const inRecovery = p => p.actionId === 564 || p.actionId === 560 && p.sequenceId === 5;
+  const passive = id => [0,1,2,3,5,201,203].includes(id);
+  const attemptsPunish = id => id >= 300 || [4,7,200,202,208].includes(id);
+  let pending, spiritDrained = false, spent = false, victim, damage = false, traded = false, rebound;
+  return {
+    event(e) {
+      if (e.side !== side) {
+        if (e.kind === 'spiritBlocked') spiritDrained = e.amount > 0;
+        else if (e.kind === 'comboHit' && e.amount > 0) traded = true;
+        else if (e.kind === 'guardCrush') {
+          pending = {contact:e, spiritDrained};
+          crushes.push(pending);
+        } else if (e.kind === 'blockedContact') {
+          spiritDrained = false;
+          if (pending) pending.contact = e;
+          pending = undefined;
+        }
+      } else if (e.kind === 'spiritSpent' && e.amount > 0 && e.actionId >= 400 && e.actionId < 600) {
+        spent = true;
+      } else if (e.kind === 'hit') victim = e.actionId;
+      else if (e.kind === 'comboHit' && e.amount > 0) damage = true;
+    },
+    frame(before, after, terminal) {
+      const old = before.players[side], p = after.players[side];
+      const foe = before.players[1-side], q = after.players[1-side];
+      for (const {contact, spiritDrained} of crushes) {
+        const charged = p.characterId === 5 && !spiritDrained && !contact.object && [old,p].some(player =>
+          chargeNormal(player.actionId) && player.sequenceId === 1 &&
+          (contact.actionId == null || contact.actionId === player.actionId));
+        report(charged ? 'chargedGuardCrush' : 'ordinaryGuardCrush');
+      }
+      if (p.characterId === 5 && spent && foe.realLimit >= 100 && foe.actionId >= 50 && foe.actionId <= 99) {
+        report('limit100SpiritWaste');
+      }
+      // 560 sequence 5 is landing recovery. A wall, block or timeout leads to 564.
+      if (p.characterId === 5 && q.characterId === 6 && (inRecovery(foe) || inRecovery(q))) {
+        rebound ??= {reachable:false, attempted:false, punished:false};
+        const near = Math.abs(old.positionX - foe.positionX) <= 350 && Math.abs(old.positionY - foe.positionY) <= 150;
+        if (inRecovery(foe)) {
+          rebound.reachable ||= near && !old.hitstop && passive(old.actionId);
+          if (near && !rebound.punished && damage && !traded && victim === foe.actionId) {
+            report('remiliaReboundPunish');
+            rebound.punished = true;
+          }
+          // Forced falling and landing after air guard still leave a later grounded opening.
+          rebound.attempted ||= traded || attemptsPunish(old.actionId) || attemptsPunish(p.actionId);
+          if (!inRecovery(q) && rebound.reachable && !rebound.attempted && !rebound.punished && passive(p.actionId)) {
+            report('remiliaReboundMiss');
+          }
+        }
+      }
+      if (terminal || !inRecovery(q)) rebound = undefined;
+      crushes.length = 0;
+      pending = victim = undefined;
+      spiritDrained = spent = damage = traded = false;
+    },
+  };
+}
+
 export class BehaviorObserver {
   constructor(totals, side, youmu) {
     this.totals = totals;
@@ -46,8 +113,10 @@ export class BehaviorObserver {
     this.active = false;
     this.discount = 0;
     this.uncoveredStart = false;
+    this.outcomes = pressureOutcomes(side, key => this.totals[C[key]]++);
     this.cloneFrame = cloneWindows(side, (id, field, amount) => this.totals[C[`clone${id}${field}`]] += amount);
     this.spells = spellWindows(side, spell, () => this.totals[C.spell603_604Total]++, cast => {
+      if (!cast.blocked && !cast.effective) this.totals[C.spell603_604Whiffs]++;
       if (cast.chip && !cast.effective) this.totals[C.spell603_604ChipOnly]++;
     });
     this.blockedAction = this.link = this.linkAge = 0;
@@ -87,6 +156,7 @@ export class BehaviorObserver {
       else this.oppCrush = true;
     }
     if (!this.youmu) return;
+    this.outcomes.event(e);
     this.spells.event(e);
     // A defender can exit guard and block again within the same frame.
     if (e.side !== this.side && e.kind === 'guardExited' && (this.link === 307 || this.link === 415)) {
@@ -134,14 +204,16 @@ export class BehaviorObserver {
     if (!this.youmu) return;
 
     const entering = id !== previous || p.currentFrame < old.currentFrame && p.sequenceId === 0;
-    if (id === 304) {
+    this.outcomes.frame(before, after, roundEnd);
+    if (chargeNormal(id)) {
       if (entering) {
         const close = Math.abs(p.positionX - q.positionX) <= 180;
         this.uncoveredStart = (close || guard(foe.actionId) || stun(foe.actionId)) &&
           !hasCoverShot(after, this.side);
-      } else if (old.sequenceId === 0 && p.sequenceId === 1) {
-        this.totals[C.charged3ATotal]++;
-        if (this.uncoveredStart) this.totals[C.uncoveredCharged3A]++;
+      }
+      if ((entering || old.sequenceId === 0) && p.sequenceId === 1) {
+        this.totals[id === 304 ? C.charged3ATotal : C.charged6ATotal]++;
+        if (this.uncoveredStart) this.totals[id === 304 ? C.uncoveredCharged3A : C.uncoveredCharged6A]++;
       }
     }
     this.cloneFrame(before, after, roundEnd, this.oppCrush);

@@ -7,6 +7,7 @@ import random
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,7 @@ from torch.nn import functional as F
 
 from train_bc import build_vocab, map_actions
 from train_bc_gru import RecurrentEncoder, configure_gru_precision, episode_windows, gru_json_metadata, model_dimensions, positive_int
-from training_throttle import add_limits, apply_limits
+from training_throttle import add_limits, apply_limits, idle, nonnegative
 
 ROOT = Path(__file__).resolve().parents[1]
 MACROS = 55
@@ -27,13 +28,19 @@ GENERIC_MACRO_V3_SCHEMA = "generic-macro-v3"
 GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM = 115, 91
 MACRO_V4_SCHEMA = "youmu-allchar-macro-v4"
 MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM = 138, 190
+MACRO_V5_SCHEMA = "youmu-allchar-macro-v5"
+MACRO_V5_SELF_DIM, MACRO_V5_ENV_DIM = 142, 215
+YOUMU_CARD_SCHEMAS = {
+    MACRO_V4_SCHEMA: (4, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM),
+    MACRO_V5_SCHEMA: (5, MACRO_V5_SELF_DIM, MACRO_V5_ENV_DIM),
+}
 CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM = 257, 5, 8
 MAX_GPU_PRELOAD_BYTES = 1_000_000_000
 
 
 def has_card_tokens(metadata):
-    return (metadata.get("macro_schema") in (GENERIC_MACRO_V3_SCHEMA, MACRO_V4_SCHEMA) or
-            metadata.get("feature_version") == 4)
+    return (metadata.get("macro_schema") in (GENERIC_MACRO_V3_SCHEMA, *YOUMU_CARD_SCHEMAS) or
+            metadata.get("feature_version") in (4, 5))
 
 
 class MacroEncoder(RecurrentEncoder):
@@ -78,39 +85,85 @@ def macro_json_metadata(checkpoint, version):
     metadata = {**gru_json_metadata(checkpoint, version), "arch": "gru_macro", "actionRepeat": 1,
                 "macroCount": MACROS, "delayBuckets": DELAYS, "holdCadence": checkpoint.get("hold_cadence", 4),
                 "actionableDecisions": checkpoint.get("actionable_decisions", False)}
+    if checkpoint.get("feature_version") == 5 and checkpoint.get("skip_forced_observation"):
+        metadata["skipForcedObservation"] = True
     if has_card_tokens(checkpoint):
         metadata.update(cardVocabSize=checkpoint["card_vocab_size"], handSlots=checkpoint["hand_slots"],
                         cardEmbedDim=checkpoint["card_embed_dim"])
     return metadata
 
 
+def pack_actor(actor, meta=None, version="rollout"):
+    state = actor.state_dict()
+    metadata = b""
+    if meta is not None:
+        model = macro_json_metadata(meta, version)
+        model["tensors"] = [(key, list(tensor.shape)) for key, tensor in state.items()]
+        metadata = json.dumps(model, separators=(",", ":")).encode()
+    flat = torch.cat([tensor.reshape(-1) for tensor in state.values()]).cpu()
+    return len(metadata).to_bytes(4, "little") + metadata + flat.numpy().astype("<f4", copy=False).tobytes()
+
+
+def check_demo_provenance(path, meta, verified_routes_sha256=None):
+    routes = path / "routes.json"
+    if verified_routes_sha256 is not None:
+        data = routes.read_bytes()
+        if sha256(data).hexdigest() != verified_routes_sha256:
+            raise ValueError("Verified demo routes SHA-256 mismatch")
+        proof = json.loads(data)
+        records = proof["routes"]
+        key = lambda row: (row["replayId"], str(row["group"]), row["side"], row["round"])
+        if (proof["audit"]["heldOutOverlap"] != 0 or not records or
+                list(map(key, records)) != list(map(key, meta["episodes"])) or
+                {row["replayId"] for row in records} != set(meta["replayIds"])):
+            raise ValueError("Verified demo routes do not match dataset provenance")
+        return
+    pins = json.loads((ROOT / "analysis/combo/held-out-replays.json").read_bytes())
+    combo = json.loads((ROOT / "output/analysis/combo-benchmark-baseline.json").read_bytes())
+    protected = [*pins, *combo["heldReplays"], *combo["snapshots"]]
+    ids = {row.get("id", row.get("replay")) for row in protected}
+    groups = {str(row["set"]) for row in protected} | set(map(str, combo["heldSets"]))
+    hashes = {row["sha256"] for row in protected}
+    records = [*meta["episodes"], *(json.loads(routes.read_bytes())["routes"] if routes.is_file() else [])]
+    if (ids.intersection(meta["replayIds"]) or any(row.get("replayId") in ids or
+            str(row.get("group")) in groups or row.get("sha256") in hashes for row in records)):
+        raise ValueError("Demo data overlaps a held-out benchmark replay")
+
+
 class Dataset:
-    def __init__(self, args, init_meta=None, *, data_path=None, base=None):
+    def __init__(self, args, init_meta=None, *, data_path=None, base=None, demo=False, validation_sources=()):
         self.path = args.data if data_path is None else data_path
         meta = json.loads((self.path / "meta.json").read_text(encoding="utf-8"))
+        if demo:
+            check_demo_provenance(self.path, meta, getattr(args, "verified_demo_routes_sha256", None))
         count = meta["totalMacroSteps"]
         schema = meta.get("schema", meta.get("macroSchema"))
-        v3, v4 = schema == "youmu-allchar-macro-v3", schema == MACRO_V4_SCHEMA
+        v3 = schema == "youmu-allchar-macro-v3"
+        youmu_cards = schema in YOUMU_CARD_SCHEMAS
         generic_v3 = schema == GENERIC_MACRO_V3_SCHEMA
-        card_tokens = v4 or generic_v3
-        self_dim = GENERIC_MACRO_V3_SELF_DIM if generic_v3 else MACRO_V4_SELF_DIM if v4 else 100 if v3 else SELF_DIM
+        card_tokens = youmu_cards or generic_v3
         generic = generic_v3 or schema == GENERIC_MACRO_V2_SCHEMA
         if generic and (meta.get("macroMode") != "generic" or type(meta.get("charId")) is not int or meta["charId"] not in range(20)):
             raise ValueError("Invalid generic macro character metadata")
-        all_chars = generic or v3 or v4 or schema == "youmu-allchar-macro-v2"
-        env_dim = MACRO_V4_ENV_DIM if v4 else 102 if v3 else GENERIC_MACRO_ENV_DIM if all_chars else ENV_DIM
+        all_chars = generic or v3 or youmu_cards or schema == "youmu-allchar-macro-v2"
+        if youmu_cards:
+            version, self_dim, env_dim = YOUMU_CARD_SCHEMAS[schema]
+        else:
+            version = 3 if v3 or generic_v3 else 2
+            self_dim = GENERIC_MACRO_V3_SELF_DIM if generic_v3 else 100 if v3 else SELF_DIM
+            env_dim = 102 if v3 else GENERIC_MACRO_ENV_DIM if all_chars else ENV_DIM
         layout = meta.get("oppActLayout", "frequency")
         if layout != ("fixed-1024-unk0" if all_chars else "frequency"):
             raise ValueError("Unknown opponent action layout")
         if schema not in {GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, "youmu-mirror-macro-v1", "youmu-mirror-macro-v2",
-                          "youmu-allchar-macro-v2", "youmu-allchar-macro-v3", MACRO_V4_SCHEMA} or (
+                          "youmu-allchar-macro-v2", "youmu-allchar-macro-v3", *YOUMU_CARD_SCHEMAS} or (
             meta["selfDim"], meta["envDim"], meta["macroCount"], meta["delayBuckets"]
         ) != (self_dim, env_dim, MACROS, DELAYS):
             raise ValueError("Unsupported macro dataset schema")
         if card_tokens and (meta.get("macroSchema", schema), meta.get("featureVersion"),
                             meta.get("cardVocabSize"), meta.get("handSlots"),
-                            meta.get("cardEmbedDim", CARD_EMBED_DIM if v4 else None)) != (
-                                schema, 4 if v4 else 3, CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM):
+                            meta.get("cardEmbedDim", CARD_EMBED_DIM if schema == MACRO_V4_SCHEMA else None)) != (
+                                schema, version, CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM):
             raise ValueError("Invalid macro card metadata")
 
         def read(name, dtype, *width):
@@ -170,13 +223,19 @@ class Dataset:
         if base is not None and self.replay_ids & base.replay_ids:
             raise ValueError("Extra dataset contains replays already present in the base dataset")
         eligible_groups = [group for group in groups if base is None or group not in base.groups]
-        if len(eligible_groups) < args.val_groups or len(groups) <= args.val_groups:
+        if not demo and (len(eligible_groups) < args.val_groups or len(groups) <= args.val_groups):
             raise ValueError("Need at least one opponent group outside the validation split")
         random.Random(args.seed).shuffle(eligible_groups)
-        self.val_groups = sorted(eligible_groups[:args.val_groups])
+        self.val_groups = [] if demo else sorted(eligible_groups[:args.val_groups])
         excluded = set(self.val_groups) | (set(base.val_groups) if base is not None else set())
-        train = [ep for ep in episodes if ep["group"] not in excluded]
+        for source in validation_sources:
+            excluded.update(source.val_groups)
+        held_replays = set().union(*(source.val_replays for source in validation_sources))
+        train = [ep for ep in episodes if ep["group"] not in excluded and ep["replayId"] not in held_replays]
+        if not train:
+            raise ValueError("No training episodes outside validation")
         val = [ep for ep in episodes if ep["group"] in self.val_groups]
+        self.val_replays = {ep["replayId"] for ep in val}
         self.train_windows = episode_windows(train, args.seq_len, args.stride)
         self.val_windows = episode_windows(val, args.seq_len, args.seq_len)
         train_rows = np.concatenate([np.arange(ep["start"], ep["start"] + ep["length"]) for ep in train])
@@ -186,7 +245,7 @@ class Dataset:
         self.frames = int(dt.sum())
         has_choice = macro_masks.sum(axis=1) > 1
         eligible_train = train_rows[valid[train_rows] & has_choice[train_rows]]
-        if not len(eligible_train):
+        if not len(eligible_train) and not (demo and np.any(valid[train_rows] & multiple[train_rows])):
             raise ValueError("No supervised decisions with multiple choices")
         self.single_option = int((~has_choice).sum())
         self.class_counts = np.bincount(macro[eligible_train], minlength=MACROS)
@@ -194,8 +253,8 @@ class Dataset:
         weights = np.ones(MACROS, dtype=np.float32)
         weights[nonempty] = np.minimum(4, (self.class_counts.max() / self.class_counts[nonempty]) ** args.class_weight_pow)
         weights[0] *= args.wait_weight
-        self.weights = weights / np.average(weights, weights=self.class_counts)
-        sample_start, sample_length = self.val_windows[0]
+        self.weights = weights / np.average(weights, weights=self.class_counts) if nonempty.any() else weights
+        sample_start, sample_length = (self.train_windows if demo else self.val_windows)[0]
         sample = slice(sample_start, sample_start + sample_length)
         self.parity_sample = (own[sample].copy(), env[sample].copy(), actions[sample].copy(), macro[sample].copy(),
                               *(ids[sample].copy() for ids in cards))
@@ -204,8 +263,8 @@ class Dataset:
         opp_vocab = init_meta["opp_vocab"] if init_meta is not None else (
             {i: i + 1 for i in range(1024)} if all_chars else build_vocab(actions[train_rows, 1]))
         self.metadata = {"arch": "gru_macro", "hidden_dim": 256, "self_dim": self_dim, "env_dim": env_dim, "macro_schema": schema, "opp_act_layout": layout,
-                         "delay": 0, "mask_prev_input": False, "myon_delivery_gate": meta.get("myonDeliveryGate", v3 or v4),
-                         "feature_version": 4 if v4 else 3 if v3 or generic_v3 else 2, "use_action_mask": True,
+                         "delay": 0, "mask_prev_input": False, "myon_delivery_gate": meta.get("myonDeliveryGate", v3 or youmu_cards),
+                         "feature_version": version, "use_action_mask": True,
                          "self_vocab": self_vocab, "opp_vocab": opp_vocab,
                          "macro_count": MACROS, "delay_buckets": DELAYS, "hold_cadence": meta["holdCadence"],
                          "actionable_decisions": bool(meta.get("actionable", False))}
@@ -214,6 +273,8 @@ class Dataset:
         if card_tokens:
             self.metadata.update(card_vocab_size=CARD_EMBED_VOCAB, hand_slots=HAND_SLOTS, card_embed_dim=CARD_EMBED_DIM)
         if init_meta is not None:
+            if demo:
+                self.metadata["hidden_dim"] = init_meta["hidden_dim"]
             if any(key not in init_meta or self.metadata[key] != init_meta[key] for key in self.metadata):
                 raise ValueError("Initialization checkpoint and dataset metadata disagree")
             self.metadata = dict(init_meta)
@@ -327,13 +388,13 @@ class Dataset:
             copy_stream.synchronize()
 
 
-def get_losses(model, batch, shifts, class_weights=None):
+def get_losses(model, batch, shifts, class_weights=None, *, demo=False):
     own, env, own_act, opp_act, macro, delay, masks, delay_bits, valid, cancel, multiple, *cards, padding = batch
     macro_logits, delay_logits, _ = model(own, env, own_act, opp_act, macro, *cards)
     macro_logits = macro_logits.masked_fill(masks == 0, -1e9)
     delay_logits = delay_logits.masked_fill(((delay_bits.unsqueeze(-1) >> shifts) & 1) == 0, -1e9)
     supervised = padding & valid & ((masks != 0).sum(dim=-1) > 1)
-    cancel = supervised & cancel
+    cancel = (padding & valid if demo else supervised) & cancel
     delay_supervised = cancel & multiple
     macro_loss = F.cross_entropy(macro_logits.transpose(1, 2), macro, reduction="none")
     delay_loss = F.cross_entropy(delay_logits.transpose(1, 2), delay, reduction="none")
@@ -422,7 +483,9 @@ def verify_js(model, dataset, model_path, device, packed_actor=None):
                           "macro": macro.tolist(), "cards": [ids.tolist() for ids in cards]}).encode()
     node = subprocess.run(["node", "--input-type=module", "-e", script, str(model_path.resolve())], cwd=ROOT,
                           input=len(payload).to_bytes(4, "little") + payload + (packed_actor or b""),
-                          capture_output=True, check=True)
+                          capture_output=True)
+    if node.returncode:
+        raise RuntimeError(f"JS parity process exited {node.returncode}: {node.stderr.decode(errors='replace')}")
     exported = json.loads(node.stdout)
     errors = [float(np.abs(torch_logits.squeeze(0).cpu().numpy() - js_logits).max())
               for torch_logits, js_logits in zip(expected, exported, strict=True)]
@@ -432,16 +495,20 @@ def verify_js(model, dataset, model_path, device, packed_actor=None):
     return {"steps": len(macro), "macroMaxAbsDiff": errors[0], "delayMaxAbsDiff": errors[1]}
 
 
-def training_batches(dataset, extra, args, device, rng):
+def training_batches(dataset, extra, args, device, rng, demo=None, *, with_source=False):
     sources = [(dataset, rng.permutation(dataset.train_windows))]
     if extra is not None:
         windows = np.concatenate([rng.permutation(extra.train_windows) for _ in range(args.extra_repeat)])
         sources.append((extra, windows))
+    if demo is not None:
+        windows = np.concatenate([rng.permutation(demo.train_windows) for _ in range(args.demo_repeat)])
+        sources.append((demo, windows))
     batches = [source.batches(windows, args, device) for source, windows in sources]
     order = np.repeat(np.arange(len(sources)), [math.ceil(len(windows) / args.batch_size) for _, windows in sources])
     try:
         for source in rng.permutation(order):
-            yield next(batches[source])
+            batch = next(batches[source])
+            yield (batch, sources[source][0] is demo) if with_source else batch
     finally:
         for batch in batches:
             batch.close()
@@ -451,6 +518,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=ROOT / "output/ml-data/youmu-mirror-macro-v1")
     parser.add_argument("--init-ckpt", type=Path, help="Warm start with the checkpoint's weights, normalizers and vocabularies")
+    parser.add_argument("--demo-data", type=Path, help="Supervised combo episodes mixed into training")
+    parser.add_argument("--verified-demo-routes-sha256", help="SHA-256 from an independent training-only demo audit")
+    parser.add_argument("--demo-repeat", type=positive_int, default=1)
+    parser.add_argument("--demo-weight", type=nonnegative, default=1., help="Loss multiplier for demo batches")
     parser.add_argument("--extra-data", type=Path, help="Additional dataset with a separate validation split")
     parser.add_argument("--extra-repeat", type=positive_int, default=1)
     parser.add_argument("--min-val-top1", type=float, help="Minimum base validation top-1 for checkpoint selection")
@@ -473,9 +544,17 @@ def main():
                         help="Preload datasets up to 1 GB on CUDA when no CUDA memory fraction is set")
     parser.add_argument("--pin-memory", action=argparse.BooleanOptionalAction, default=True,
                         help="Prefetch CUDA batches from pinned host memory when streaming")
+    parser.add_argument("--minibatch-sleep-ms", type=nonnegative, default=0.,
+                        help="Idle milliseconds after each optimizer minibatch")
+    parser.add_argument("--epoch-sleep", type=nonnegative, default=0.,
+                        help="Idle seconds between epochs")
     add_limits(parser, positive_int)
     parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
+    if args.verified_demo_routes_sha256 is not None and (not args.demo_data or
+            len(args.verified_demo_routes_sha256) != 64 or
+            any(char not in "0123456789abcdef" for char in args.verified_demo_routes_sha256)):
+        parser.error("--verified-demo-routes-sha256 requires --demo-data and a lowercase SHA-256")
     if args.out_tag is not None and (not args.out_tag or Path(args.out_tag).name != args.out_tag or args.out_tag in (".", "..")):
         parser.error("--out-tag must be a filename stem")
     if args.stride > args.seq_len or not (args.lr > 0 and args.delay_loss_weight >= 0 and
@@ -489,10 +568,13 @@ def main():
     init_meta = {key: value for key, value in init.items() if key != "model_state"} if init is not None else None
     dataset = Dataset(args, init_meta)
     extra = Dataset(args, init_meta, data_path=args.extra_data, base=dataset) if args.extra_data else None
+    demo = (Dataset(args, dataset.metadata, data_path=args.demo_data, demo=True,
+                    validation_sources=tuple(source for source in (dataset, extra) if source is not None))
+            if args.demo_data and args.demo_weight else None)
     generic = dataset.metadata.get("macro_mode") == "generic"
     if generic and args.tag is None:
         args.tag = f'char{dataset.metadata["char_id"]}'
-    default_tag = {MACRO_V4_ENV_DIM: "allchar_macro_v4", 102: "allchar_macro_v3", 91: "allchar_macro_v2"}
+    default_tag = {MACRO_V5_ENV_DIM: "allchar_macro_v5", MACRO_V4_ENV_DIM: "allchar_macro_v4", 102: "allchar_macro_v3", 91: "allchar_macro_v2"}
     args.tag = args.tag or default_tag.get(dataset.metadata["env_dim"], "macro_v1")
     print(f"Verified {dataset.train_steps + dataset.val_steps} decisions ({dataset.valid} labeled), "
           f"{dataset.frames} frames; train={dataset.train_steps}, val={dataset.val_steps}, val groups={dataset.val_groups}", flush=True)
@@ -505,13 +587,13 @@ def main():
     configure_gru_precision(device)
     apply_limits(args, device)
     rng = np.random.default_rng(args.seed)
-    dataset_bytes = sum(array.nbytes for source in (dataset, extra) if source is not None for array in source.arrays)
+    dataset_bytes = sum(array.nbytes for source in (dataset, extra, demo) if source is not None for array in source.arrays)
     preloaded = (device.type == "cuda" and args.preload_gpu and args.gpu_mem_fraction is None
                  and dataset_bytes <= MAX_GPU_PRELOAD_BYTES)
     if preloaded:
-        dataset.preload(device)
-        if extra is not None:
-            extra.preload(device)
+        for source in (dataset, extra, demo):
+            if source is not None:
+                source.preload(device)
     weights = torch.from_numpy(dataset.weights).to(device)
     selection = args.checkpoint_metric
     if selection == "auto":
@@ -537,12 +619,14 @@ def main():
         start = time.perf_counter()
         model.train()
         total = torch.zeros(4, device=device)
-        for batch in training_batches(dataset, extra, args, device, rng):
-            sums, _ = get_losses(model, batch, shifts, weights)
+        for batch, is_demo in training_batches(dataset, extra, args, device, rng, demo, with_source=True):
+            sums, _ = get_losses(model, batch, shifts, weights, demo=is_demo)
             optimizer.zero_grad(set_to_none=True)
-            combined_loss(sums, args.delay_loss_weight).backward()
+            loss = combined_loss(sums, args.delay_loss_weight)
+            (loss * args.demo_weight if is_demo else loss).backward()
             optimizer.step()
             total += sums.detach()
+            idle(args.minibatch_sleep_ms / 1000, device)
         train_loss = combined_loss(total, args.delay_loss_weight).item()
         stats = evaluate(model, dataset, args, device, shifts)
         extra_stats = evaluate(model, extra, args, device, shifts) if extra is not None else None
@@ -563,6 +647,8 @@ def main():
               f"attack F1 {stats['attack_macro_f1']:.4f} cancel {stats['cancel_macro_top1']:.4f} "
               f"delay {stats['cancel_delay_top1']:.4f}"
               + (f" | extra macro {extra_stats['macro_top1']:.4f}" if extra_stats is not None else ""), flush=True)
+        if epoch < args.epochs:
+            idle(args.epoch_sleep, device)
 
     if best_score[0] < 0:
         raise RuntimeError("No fine-tuned epoch met the base validation threshold")
@@ -578,15 +664,19 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
     pt, model_path, metrics = (args.out_dir / f"{stem}{suffix}" for suffix in (".pt", ".json", "_metrics.json"))
     runtime_meta = dict(dataset.metadata)
-    if init is not None and runtime_meta["feature_version"] == 4:
+    if init is not None and runtime_meta["feature_version"] in (4, 5):
         runtime_meta["skip_forced_observation"] = True
     torch.save({**runtime_meta, "model_state": best_state}, pt)
-    metadata = macro_json_metadata(dataset.metadata, stem)
+    metadata = macro_json_metadata(runtime_meta, stem)
     with model_path.open("w", encoding="utf-8") as file:
         json.dump({**metadata, "weights": {key: value.numpy().tolist() for key, value in best_state.items()}},
                   file, separators=(",", ":"), allow_nan=False)
     model.load_state_dict(best_state)
     parity = verify_js(model, dataset, model_path, device)
+    if runtime_meta["feature_version"] == 5:
+        packed = pack_actor(model, runtime_meta, stem)
+        parity["binary"] = verify_js(model, dataset, model_path, device, packed)
+        model_path.with_suffix(".bin").write_bytes(packed)
     report = {"arch": "gru_macro", "device": str(device), "seed": args.seed, "trainSteps": dataset.train_steps,
               "valSteps": dataset.val_steps, "valGroups": dataset.val_groups, "seqLen": args.seq_len,
               "stride": args.stride, "batchSize": args.batch_size, "delayLossWeight": args.delay_loss_weight,
@@ -596,6 +686,9 @@ def main():
               "singleOptionRowsExcluded": dataset.single_option,
               "bestEpoch": best_epoch, "bestValMetrics": best_metrics, "epochs": history, "parity": parity,
               "elapsedSeconds": time.perf_counter() - started}
+    if demo is not None:
+        report.update(demoTrainSteps=demo.train_steps, demoWindows=len(demo.train_windows),
+                      demoRepeat=args.demo_repeat, demoWeight=args.demo_weight)
     if baseline is not None:
         report["initialValidation"] = baseline
     if extra is not None:

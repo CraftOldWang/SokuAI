@@ -9,6 +9,7 @@ import {
   extractActionMaskV2,
   extractEnvFeatures,
   MACRO_V3_SCHEMA, MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM, extractEnvFeaturesV2, macroEnvFeatures,
+  MACRO_V5_SCHEMA, MACRO_V5_SELF_DIM, MACRO_V5_ENV_DIM,
   MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM, CARD_EMBED_VOCAB, CARD_EMBED_DIM, HAND_SLOTS, extractHandCardTokens,
   GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM,
   extractSelfFeatures,
@@ -150,7 +151,7 @@ export function readPolicyWeights(packet) {
   };
 }
 
-export function loadFlatGRUPolicy({tensors, ...metadata}, buffer) {
+function flatModelSource({tensors, ...metadata}, buffer) {
   const floats = new Float32Array(buffer);
   const packedWeights = {};
   let offset = 0;
@@ -168,7 +169,11 @@ export function loadFlatGRUPolicy({tensors, ...metadata}, buffer) {
   }
   if (offset !== floats.length) throw Error('Unexpected trailing actor weights');
   for (const key of normalizationKeys) metadata[key] = Float32Array.from(metadata[key]);
-  return loadGRUPolicy({...metadata, packedWeights});
+  return {...metadata, packedWeights};
+}
+
+export function loadFlatGRUPolicy(model, buffer) {
+  return loadGRUPolicy(flatModelSource(model, buffer));
 }
 
 const normalizationKeys = ['selfMean', 'selfStd', 'envMean', 'envStd'];
@@ -303,14 +308,15 @@ export function loadGRUPolicy(modelJson) {
     throw Error('Generic macro schema requires gru_macro and macroMode generic');
   const v3 = macro && (schema === MACRO_V3_SCHEMA || schema == null && featureVersion === 3);
   const v4 = macro && (schema === MACRO_V4_SCHEMA || schema == null && featureVersion === 4);
-  const hasCardTokens = v4 || genericV3;
+  const v5 = macro && (schema === MACRO_V5_SCHEMA || schema == null && featureVersion === 5);
+  const hasCardTokens = v5 || v4 || genericV3;
   const dims = genericV3 ? [GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM] :
-    v4 ? [MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM] : v3 ? [MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM] : macro && featureVersion === 2 ? [SELF_DIM_V2 + 16, envDim === 91 ? 91 : ENV_DIM_V2] :
+    v5 ? [MACRO_V5_SELF_DIM, MACRO_V5_ENV_DIM] : v4 ? [MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM] : v3 ? [MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM] : macro && featureVersion === 2 ? [SELF_DIM_V2 + 16, envDim === 91 ? 91 : ENV_DIM_V2] :
     { 1: [SELF_DIM, ENV_DIM], 2: [SELF_DIM_V2, ENV_DIM_V2] }[featureVersion];
-  if (!dims || dims[0] !== selfDim || dims[1] !== envDim) {
+  if (!dims || dims[0] !== selfDim || dims[1] !== envDim || (featureVersion === 5 && !v5)) {
     throw new Error(`Unsupported GRU observation schema v${featureVersion} (${selfDim}, ${envDim})`);
   }
-  const fixedOpponent = macro && (modelJson.oppActLayout === 'fixed-1024-unk0' || envDim === 91 || v3 || v4);
+  const fixedOpponent = macro && (modelJson.oppActLayout === 'fixed-1024-unk0' || envDim === 91 || v3 || v4 || v5);
   if (fixedOpponent && (raw['opp_act_emb.weight'].length !== 1025 ||
       !Array.from({length:1024}, (_, id) => oppVocab[id] === id + 1).every(Boolean))) {
     throw new Error('Invalid fixed opponent action vocabulary');
@@ -320,7 +326,7 @@ export function loadGRUPolicy(modelJson) {
   const [selfMean, selfStd, envMean, envStd] = normalization(modelJson);
   const cardEmbedDim = CARD_EMBED_DIM;
   const cardWidth = hasCardTokens ? HAND_SLOTS * cardEmbedDim : 0;
-  if (hasCardTokens && (featureVersion !== (v4 ? 4 : 3) || modelJson.cardVocabSize !== CARD_EMBED_VOCAB || modelJson.handSlots !== HAND_SLOTS ||
+  if (hasCardTokens && (featureVersion !== (v5 ? 5 : v4 ? 4 : 3) || modelJson.cardVocabSize !== CARD_EMBED_VOCAB || modelJson.handSlots !== HAND_SLOTS ||
       (modelJson.cardEmbedDim ?? (v4 ? cardEmbedDim : undefined)) !== cardEmbedDim ||
       ![raw['self_card_emb.weight'], raw['opp_card_emb.weight']].every(table => table?.length === CARD_EMBED_VOCAB &&
         table.every(row => row?.length === cardEmbedDim)) ||
@@ -388,7 +394,7 @@ export function loadGRUPolicy(modelJson) {
 
   const charId = modelJson.charId ?? 5;
   if (modelJson.macroMode === 'generic' && (!macro || modelJson.charId == null ||
-      (!genericV3 && (featureVersion !== 2 || v3 || v4))))
+      (!genericV3 && (featureVersion !== 2 || v3 || v4 || v5))))
     throw Error('Generic macro models require a character ID and compatible features');
   if (!Number.isInteger(charId) || charId < 0 || charId >= 20) throw Error('Invalid model charId');
   const result = { forward, arch:'gru', charId, hiddenDim, delay, maskPrevInput:Boolean(modelJson.maskPrevInput),
@@ -399,9 +405,9 @@ export function loadGRUPolicy(modelJson) {
   // This schema's observation is built from fighter, environment and action
   // features before applying the legality mask to the output heads.
   const macroMaskIndependent = genericSchema;
-  return { ...result, arch: 'gru_macro', selfDim, envDim, v3, ...(v4 ? {v4} : {}),
+  return { ...result, arch: 'gru_macro', selfDim, envDim, v3, ...(v4 ? {v4} : {}), ...(v5 ? {v5} : {}),
     ...(hasCardTokens ? {hasCardTokens, cardVocabSize: CARD_EMBED_VOCAB, cardEmbedDim, handSlots: HAND_SLOTS} : {}),
-    macroMode:modelJson.macroMode, macroSchema:v4 ? MACRO_V4_SCHEMA : v3 ? MACRO_V3_SCHEMA : schema, myonDeliveryGate: modelJson.myonDeliveryGate ?? (v3 || v4),
+    macroMode:modelJson.macroMode, macroSchema:v5 ? MACRO_V5_SCHEMA : v4 ? MACRO_V4_SCHEMA : v3 ? MACRO_V3_SCHEMA : schema, myonDeliveryGate: modelJson.myonDeliveryGate ?? (v3 || v4 || v5),
     macroMaskIndependent,
     delayLogits(output, macroId) {
       delayInput.set(output);
@@ -420,13 +426,20 @@ function erf(x) {
   return Math.sign(x) * (1 - polynomial * Math.exp(-x * x));
 }
 
-async function readModelSource(path) {
+async function readModelSource(path, shared = false) {
   const { readFile } = await import('node:fs/promises');
+  if (String(path).endsWith('.bin')) {
+    const {model, bytes} = readPolicyWeights(await readFile(path));
+    const buffer = shared ? new SharedArrayBuffer(bytes.length) : new ArrayBuffer(bytes.length);
+    new Uint8Array(buffer).set(bytes);
+    return flatModelSource(model, buffer);
+  }
   return JSON.parse(await readFile(path, 'utf8'));
 }
 
 export async function loadSharedModelSource(path) {
-  const {weights, ...model} = await readModelSource(path);
+  const {weights, ...model} = await readModelSource(path, true);
+  if (model.packedWeights) return model;
   if (model.arch === 'youmu-2c-jump') return model;
   for (const key of normalizationKeys) {
     const values = model[key];
@@ -453,7 +466,7 @@ export async function decodeModel(model, loadBase) {
     if ((model.actionRepeat ?? 1) !== 1 || (model.delay ?? 0) !== 0) throw new Error('Macro policies require one engine tick per word and causal observations');
     const policy = loadGRUPolicy(model);
     return attachMacroRuntime({ ...policy, actionRepeat: 1,
-      actionableDecisions: model.actionableDecisions ?? (policy.v3 || policy.v4 || policy.macroMode==='generic'),
+      actionableDecisions: model.actionableDecisions ?? (policy.v3 || policy.v4 || policy.v5 || policy.macroMode==='generic'),
       holdCadence: model.holdCadence, skipForcedObservation: Boolean(model.skipForcedObservation) });
   }
   if (model.arch === 'youmu-2c-jump') {
@@ -469,7 +482,7 @@ export async function decodeModel(model, loadBase) {
 export function createAgent(policy, {
   side, rng, actionRepeat = policy.actionRepeat ?? 1, temp, btnTemp,
   delayTemp, sampleBtns = true, btnThresh = 0.5, data, advanceOptions,
-  profiler, lazyMask = false,
+  profiler, lazyMask = false, onMacro,
 }) {
   if (!Number.isSafeInteger(actionRepeat) || actionRepeat < 1) {
     throw new Error('actionRepeat must be a positive integer');
@@ -480,7 +493,7 @@ export function createAgent(policy, {
   if (policy.arch === 'gru_macro') {
     if (actionRepeat !== 1) throw new Error('Macro policies require actionRepeat=1');
     return createMacroAgent(policy, { side, rng, temp: temp ?? 0.5, delayTemp: delayTemp ?? temp ?? btnTemp ?? 0.5,
-      data, advanceOptions, profiler, lazyMask });
+      data, advanceOptions, profiler, lazyMask, onMacro });
   }
   const chooseExit = policy.twoCJump ? createTwoCController(policy.twoCJump, rng) : null;
   const selfHist = [];
@@ -581,12 +594,13 @@ export function createMacroRanking(count, temp, rng) {
   };
 }
 
-function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOptions, profiler, lazyMask }) {
+function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOptions, profiler, lazyMask, onMacro }) {
   const { createCancelClock, createMacroExecutor, extractMacroMasks, extractMacroExtraFeatures, hasMacroDecision, MACRO_COUNT,
     MACRO_EXTRA_DIM, DELAY_BUCKETS, isKnownForcedTick, createLazyPlanSession } = policy.macroRuntime;
   const actionable = policy.actionableDecisions;
-  const v3 = policy.v3 || !!policy.v4;
-  const options = { data, charId:policy.charId, macroSchema:policy.macroSchema, actionable, advanceOptions, v3, v4:policy.v4, myonDeliveryGate: policy.myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
+  const v4 = !!(policy.v4 || policy.v5);
+  const v3 = policy.v3 || v4;
+  const options = { data, charId:policy.charId, macroSchema:policy.macroSchema, actionable, advanceOptions, v3, v4, v5:policy.v5, myonDeliveryGate: policy.myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
   const executorOptions = { ...options, side, exactHold: v3, holdCadence: policy.holdCadence };
   let executor = createMacroExecutor(executorOptions);
   const clock = v3 && createCancelClock();
@@ -647,6 +661,7 @@ function createMacroAgent(policy, { side, rng, temp, delayTemp, data, advanceOpt
             const index = bits === 1 ? 0 : sampleMasked(logits,
               i => (bits & (1 << i)) !== 0, delayTemp, rng);
             executor.startMacro(state, macroId, DELAY_BUCKETS[index]);
+            onMacro?.(side, state, macroId);
             agent.macroDecisions++;
             agent.macroCounts[macroId]++;
             if (macroId === 51 && player.hand.cards[0]?.id >= 100) agent.attackCardChoices++;

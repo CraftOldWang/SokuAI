@@ -376,6 +376,23 @@ const OWN_PROJECTILE_CLUSTERS = 2, OWN_CLUSTER_DIM = 8;
 export const MACRO_V4_ENV_DIM = MACRO_V3_ENV_DIM +
   OPP_PROJECTILE_CLUSTERS * OPP_CLUSTER_DIM + OWN_PROJECTILE_CLUSTERS * OWN_CLUSTER_DIM;
 
+export const MACRO_V5_SCHEMA = 'youmu-allchar-macro-v5';
+export const MACRO_V5_SELF_DIM = MACRO_V4_SELF_DIM + 4;
+const V5_OPP_CLUSTER_DIM = 15, V5_OWN_CLUSTER_DIM = 10;
+const V5_OWN_START = MACRO_V3_ENV_DIM + OPP_PROJECTILE_CLUSTERS * V5_OPP_CLUSTER_DIM;
+const V5_COMBAT_START = V5_OWN_START + OWN_PROJECTILE_CLUSTERS * V5_OWN_CLUSTER_DIM;
+export const MACRO_V5_ENV_DIM = V5_COMBAT_START + 3;
+
+export const YOUMU_MACRO_LAYOUTS = Object.freeze({
+  [MACRO_V3_SCHEMA]: { selfDim: MACRO_V3_SELF_DIM, envDim: MACRO_V3_ENV_DIM, featureVersion: 3 },
+  [MACRO_V4_SCHEMA]: { selfDim: MACRO_V4_SELF_DIM, envDim: MACRO_V4_ENV_DIM, featureVersion: 4 },
+  [MACRO_V5_SCHEMA]: { selfDim: MACRO_V5_SELF_DIM, envDim: MACRO_V5_ENV_DIM, featureVersion: 5 },
+});
+
+// Ground-slam approach/bounce, ground knockdown and the three get-ups.
+// The round-loss branch (99) has no combat wakeup choice.
+const KNOCKDOWN_OR_WAKEUP = new Set([88, 89, 96, 97, 98, 197, 198, 199]);
+
 const CARD_LOCK_OFFSET = 2102;
 const VAPOR_SHUFFLED_OFFSET = 1228;
 const MAX_CLUSTER_LOG_COUNT = Math.log1p(24);
@@ -436,7 +453,7 @@ export function writeMacroV4CardFeatures(out, offset, state, side) {
     +canCycleCardNow(state, side)], offset + HAND_SLOTS * 7);
 }
 
-function projectileClusters(state, side, data, own) {
+function projectileClusters(state, side, data, own, v5) {
   const owner = own ? side : 1 - side;
   const manager = state.objectManagers?.[owner];
   if (!manager) return [];
@@ -472,6 +489,11 @@ function projectileClusters(state, side, data, own) {
         clash: 0, ungrazeable: false, damage: 0, approaching: 0, age: Infinity, active: false };
       groups.set(obj.actionId, group);
     }
+    if (v5) {
+      group.maxDurability = Math.max(group.maxDurability ?? 0, durability);
+      group.totalDurability = (group.totalDurability ?? 0) + durability;
+      group.maxPriority = Math.max(group.maxPriority ?? -Infinity, priority);
+    }
     group.points.push({ dx, dy });
     if (distance < group.nearest.distance) group.nearest = { dx, dy, distance };
     group.vx += vx;
@@ -500,10 +522,10 @@ function clusterRadius(points) {
   return radius;
 }
 
-function writeProjectileClusters(out, offset, state, side, data, own) {
+function writeProjectileClusters(out, offset, state, side, data, own, v5 = false) {
   const maxClusters = own ? OWN_PROJECTILE_CLUSTERS : OPP_PROJECTILE_CLUSTERS;
-  const clusterDim = own ? OWN_CLUSTER_DIM : OPP_CLUSTER_DIM;
-  const clusters = projectileClusters(state, side, data, own).slice(0, maxClusters);
+  const clusterDim = v5 ? (own ? V5_OWN_CLUSTER_DIM : V5_OPP_CLUSTER_DIM) : (own ? OWN_CLUSTER_DIM : OPP_CLUSTER_DIM);
+  const clusters = projectileClusters(state, side, data, own, v5).slice(0, maxClusters);
   for (const [index, cluster] of clusters.entries()) {
     const count = cluster.points.length;
     const base = [1, Math.log1p(count) / MAX_CLUSTER_LOG_COUNT,
@@ -513,6 +535,11 @@ function writeProjectileClusters(out, offset, state, side, data, own) {
     const extra = own ? [strength, +cluster.active] : [clusterRadius(cluster.points) / 600, strength,
       +cluster.ungrazeable, Math.min(1, cluster.damage / 1000), Math.min(1, cluster.approaching / 20),
       Math.min(1, cluster.age / 120)];
+    if (v5) {
+      extra.push(Math.min(1, cluster.maxDurability / 16));
+      if (!own) extra.push(Math.min(1, Math.log1p(cluster.totalDurability) / Math.log1p(64)));
+      extra.push(Math.max(-1, Math.min(1, cluster.maxPriority / 16)));
+    }
     out.set([...base, ...extra], offset + index * clusterDim);
   }
 }
@@ -526,15 +553,16 @@ export function remainingPoseTicks(data, p) {
 export function macroEnvFeatures(state, side, width, data) {
   const base = extractEnvFeaturesV2(state, side);
   if (width === ENV_DIM_V2) return base;
+  const v5 = width === MACRO_V5_ENV_DIM;
   const v4 = width === MACRO_V4_ENV_DIM;
   const v3 = width === MACRO_V3_ENV_DIM;
-  if (width !== ENV_DIM_V2 + OPP_CHAR_COUNT && !v3 && !v4) throw new RangeError('Unsupported macro environment width');
+  if (width !== ENV_DIM_V2 + OPP_CHAR_COUNT && !v3 && !v4 && !v5) throw new RangeError('Unsupported macro environment width');
   const id = state.players[1 - side].characterId;
   if (!Number.isInteger(id) || id < 0 || id >= OPP_CHAR_COUNT) throw new RangeError('Invalid opponent character');
   const features = new Float32Array(width);
   features.set(base);
   features[ENV_DIM_V2 + id] = 1;
-  if (v3 || v4) {
+  if (v3 || v4 || v5) {
     const q = state.players[1-side], a = q.actionId;
     const wall = Math.min(q.positionX - STAGE_MIN_X, STAGE_MAX_X - q.positionX);
     const ground = onGround({state,data},q);
@@ -544,6 +572,15 @@ export function macroEnvFeatures(state, side, width, data) {
       guard ? (remainingPoseTicks(data,q)+q.hitstop)/40 : 0,
       +((ground ? a>=150 && a<=157 : a===158) && (q.maxSpirit>=200 || playerTimer(q,playerWeatherOffset)===0) && !q.mem[2062]),
       playerTimer(q,1186)/120], 91);
+  }
+  if (v5) {
+    writeProjectileClusters(features, MACRO_V3_ENV_DIM, state, side, data, false, true);
+    writeProjectileClusters(features, V5_OWN_START, state, side, data, true, true);
+    const opp = state.players[1 - side], action = opp.actionId;
+    features.set([+(isHitKnock(action) && (opp.realLimit ?? 0) >= 100),
+      +KNOCKDOWN_OR_WAKEUP.has(action),
+      +(action >= 500 && action < 700 && !opp.poseCancellable && opp.collisionType === 0)], V5_COMBAT_START);
+    return finiteFeatures(features);
   }
   if (v4) {
     writeProjectileClusters(features, MACRO_V3_ENV_DIM, state, side, data, false);

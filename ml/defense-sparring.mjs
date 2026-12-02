@@ -1,6 +1,7 @@
 import { advance, startMatch } from '../battle/engine.mjs';
 import { Ca as grounded, W as timeStop, y as short } from '../battle/game-rules.mjs';
 import { techDefense } from './specialist-drill.mjs';
+import { chargeNormal } from './behavior-telemetry.mjs';
 import { hasCoverShot } from './myon.mjs';
 
 const guard = id => id >= 150 && id <= 166;
@@ -117,6 +118,7 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     reset();
     return {reset, word:state => defend(state,side)};
   }
+  if (profile === 'okizeme' || profile === 'wakeupMix') profile = {wakeupMix:true};
   const turtle = profile === 'iron_turtle';
   if (turtle) profile = {accuracy:.98, mash:.001, punish:.005, escape:.001};
   else if (typeof profile !== 'object' || !profile) throw Error('Unknown sparring profile');
@@ -139,8 +141,25 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
     const youmu = q.characterId===5;
     const back = p.positionX === q.positionX ? (p.direction === 1 ? 4 : 8) : p.positionX > q.positionX ? 8 : 4;
     const forward = back ^ 12, distance = Math.abs(p.positionX - q.positionX);
+    if (settings.wakeupMix) {
+      if ([95,96,97,98].includes(p.actionId)) {
+        m.wakeup ??= Math.floor(rng() * 6);
+        m.words.length = 0;
+        if (m.wakeup < 2) return (m.wakeup === 0 ? forward : back) | (p.prevWord & A ? 32 : A);
+        return 0;
+      }
+      if (m.wakeup !== undefined) {
+        if ([197,198,199].includes(p.actionId)) return back;
+        const choice = m.wakeup;
+        m.wakeup = undefined;
+        if (p.actionId <= 5) {
+          if (choice === 5) { m.words = [2,forward|2|C]; return forward; }
+          return choice === 4 ? 2|A : choice === 3 ? A : back;
+        }
+      }
+    }
     const blocking = guard(p.actionId), normal = melee(q.actionId);
-    const chargeAction = youmu && (q.actionId === 302 || q.actionId === 304);
+    const chargeAction = youmu && chargeNormal(q.actionId);
     const newMove = q.actionId !== m.action || q.currentFrame < m.animation;
     const projectileBlock = m.blockedProjectile;
     const newBlock = blocking && (!m.wasGuard || p.hitstop > m.hitstop || projectileBlock);
@@ -246,6 +265,22 @@ export function createDefenseSparringAgent({side, charId, data, rng, profile = {
       m.nextAttempt = state.frame + candidate.tick;
       return jabDirection(back,candidate.input) | A;
     };
+    if (settings.whiffPunish && youmu && normal && !incoming && !nearbyBullet && q.positionY < 90 &&
+        distance <= 240 && !q.collisionType && (free || p.actionId === 200 || p.actionId === 204)) {
+      const missed = m.sawActive && (!attack.active || hurtBoxes &&
+        !overlaps(p,hurtBoxes,q,attack.pose.hitBoxes));
+      let gap = false;
+      if (q.actionId === 305 && !m.sawActive && candidate && attack.pose) {
+        const poses = data.actionSequences(5,305).sequences[q.sequenceId].poses;
+        const windup = poses.slice(q.poseId, poses.indexOf(attack.pose)).reduce((n,pose)=>n+pose.duration,0) - q.poseFrame;
+        gap = windup >= candidate.tick;
+      }
+      if (missed || gap) {
+        if (p.actionId === 200 && distance <= 185) return p.prevWord & A ? forward : forward|A;
+        if (candidate) return startJab();
+        return forward | D;
+      }
+    }
     if (m.dashUntil >= state.frame && !hitstun(q.actionId)) {
       if (p.actionId >= 202 && p.actionId <= 203 || p.actionId === 214 || p.actionId >= 225 && p.actionId <= 226) {
         m.grazedAt ??= state.frame;

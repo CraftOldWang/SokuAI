@@ -99,6 +99,9 @@ def summary_cards(metrics):
         ("Avg Update Time", average_label, '<span lang="zh-CN">平均每轮耗时</span>'),
         ("Selected Update", display(metrics.get("selectedUpdate")), "Checkpoint selection"),
     ]
+    if metrics.get("macroSchema") and all(isinstance(metrics.get(k), int) for k in ("selfDim", "envDim")):
+        cards.append(("Observation schema", html.escape(metrics["macroSchema"]),
+                      f'{int(metrics["selfDim"])} self / {int(metrics["envDim"])} environment'))
     rolling_metrics = [
         ("Rolling Win Rate", "rollingWinRate", max, True),
     ]

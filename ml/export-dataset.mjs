@@ -350,7 +350,18 @@ async function appendFile(dstStream, srcPath) {
 
 export async function selectCharacterReplays(args) {
   let rows, sets, heldRows = [], heldSizes;
-  if (args.excludePinnedBeforeRead) {
+  if (args.verifiedManifest) {
+    const data = await readFile(args.manifest);
+    if (createHash('sha256').update(data).digest('hex') !== args.verifiedManifest) {
+      throw Error('Verified training manifest SHA-256 mismatch');
+    }
+    ({ replays: rows } = JSON.parse(data));
+    if (!Array.isArray(rows) || rows.some(row => !row.verified?.ok || row.set == null ||
+        !/^[a-f0-9]{64}$/.test(row.sha256) || !Number.isSafeInteger(row.bytes) || row.bytes <= 0)) {
+      throw Error('Expected verified training replay provenance');
+    }
+    sets = new Set();
+  } else if (args.excludePinnedBeforeRead) {
     const pinned = await readBenchmarkExclusions();
     const manifest = JSON.parse(await readFile(args.manifest, 'utf8'));
     const extra = args.benchmarkReport ? await readPartition(args.manifest, args.benchmarkReport) : undefined;
@@ -373,8 +384,12 @@ export async function selectCharacterReplays(args) {
     });
     if (!sides.length) continue;
     const path = fileOf(row);
+    if (args.verifiedManifest && (await stat(path)).size !== row.bytes) {
+      throw Error('Verified training replay size mismatch: ' + row.id);
+    }
     if (heldSizes && (heldSizes.has(row.bytes) || heldSizes.has((await stat(path)).size))) continue;
     const bytes = await readFile(path), hash = digest(bytes);
+    if (args.verifiedManifest && hash !== row.sha256) throw Error('Verified training replay SHA-256 mismatch: ' + row.id);
     if (seen.has(hash) || heldHashes.has(hash)) continue;
     const replay = parseReplayBinary(bytes), players = [replay.player1, replay.player2];
     if (bytes.length !== row.bytes || replay.frameCount !== row.verified.frameCount ||

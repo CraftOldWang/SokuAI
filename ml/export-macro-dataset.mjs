@@ -12,11 +12,11 @@ import { loadMacroMatchData } from './macro-match-data.mjs';
 import { advance, loadMatchData } from '../battle/engine.mjs';
 import { Ha as fighting, Ma as initialize } from '../battle/game-rules.mjs';
 import { DEFAULT_REPLAY_ROOT, parseReplayBinary } from './export-dataset.mjs';
-import { MACRO_V3_SCHEMA, MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM, MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM,
+import { MACRO_V5_SCHEMA, YOUMU_MACRO_LAYOUTS,
   GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM,
   CARD_EMBED_VOCAB, CARD_EMBED_DIM, HAND_SLOTS, ENV_DIM_V2, SELF_DIM_V2, extractHandCardTokens, macroEnvFeatures, extractSelfFeaturesV2 } from './features.mjs';
 // Prime the worker's combined provider before loading macro defaults.
-if (process.argv[2] === '--worker' && ['all','v3','v4'].includes(process.argv[5])) await loadMacroMatchData(true);
+if (process.argv[2] === '--worker' && ['all','v3','v4','v5'].includes(process.argv[5])) await loadMacroMatchData(true);
 const { createCancelClock, createMacroExecutor, DEFAULT_HOLD_CADENCE, DELAY_BUCKETS, MACRO_COUNT, MACRO_EXTRA_DIM,
   MACRO_NAMES, CARD_ONLY_CADENCE, didCycleHand, extractMacroExtraFeatures, extractMacroMasks, hasMacroDecision } = await import('./macros.mjs');
 
@@ -121,11 +121,26 @@ function writer(folder, envDim, selfDim, files) {
   };
 }
 
+export function encodeMacroStep(label, masks) {
+  const valid = label.reason === null;
+  const cancel = masks.isCancelContext;
+  const delayBits = masks.delayMask[label.macro];
+  const multiple = (delayBits & (delayBits - 1)) !== 0;
+  if (!label.dt || label.dt > 65535 || !(delayBits & (1 << label.bucket)) ||
+      !cancel && masks.delayMask.some(bits => bits >= 2)) throw new Error('Invalid generated row');
+  return { valid, cancel, multiple, flags: Number(valid) | (Number(cancel) << 1) | (Number(multiple) << 2),
+    target: label.macro | label.bucket << 8 };
+}
+
+function youmuLayout(schema) {
+  return YOUMU_MACRO_LAYOUTS['youmu-allchar-macro-' + schema];
+}
+
 async function worker(manifestPath, folder, schema, myonDeliveryGate) {
   const genericMode = schema.startsWith('generic-');
   const genericV3 = schema.startsWith('generic-v3:');
   const charId = genericMode ? Number(schema.slice(genericV3 ? 'generic-v3:'.length : 'generic-'.length)) : undefined;
-  const v4 = schema === 'v4', v3 = schema === 'v3' || v4;
+  const v5 = schema === 'v5', v4 = schema === 'v4' || v5, v3 = schema === 'v3' || v4;
   const hasCardTokens = genericV3 || v4;
   const all = genericMode || v3 || schema === 'all', actionable = schema !== 'v1';
   if (hasCardTokens && endianness() !== 'LE') throw new Error('Macro card export requires little-endian typed arrays');
@@ -134,11 +149,12 @@ async function worker(manifestPath, folder, schema, myonDeliveryGate) {
   const items = JSON.parse(await readFile(manifestPath, 'utf8'));
   const summary = stats(), episodes = [];
   const data = genericMode ? await loadMatchData([...new Set([charId,...items.map(i=>i.oppCharId)])]) : await loadMacroMatchData(all);
-  const envDim = v4 ? MACRO_V4_ENV_DIM : v3 ? MACRO_V3_ENV_DIM : all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2;
-  const selfDim = genericV3 ? GENERIC_MACRO_V3_SELF_DIM : v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM;
+  const layout = youmuLayout(schema);
+  const envDim = layout?.envDim ?? (all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2);
+  const selfDim = layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM);
   const out = writer(folder, envDim, selfDim, hasCardTokens ? CARD_FILES : FILES);
   const self = new Float32Array(selfDim), acts = new Int16Array(2);
-  const maskOptions = { data, generic:genericMode, charId, actionable, v3, v4, exactHold:v3, myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
+  const maskOptions = { data, generic:genericMode, charId, actionable, v3, v4, v5, exactHold:v3, myonDeliveryGate, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
   if (genericV3) maskOptions.macroSchema = GENERIC_MACRO_V3_SCHEMA;
   maskOptions.executor = genericMode ? generic.createMacroExecutor : createMacroExecutor;
   maskOptions.labelEvent = genericMode ? (old,p)=>generic.labelGenericEvent(old,p,maskOptions) : (old,p)=>realizedEvent(old,p,actionable,v4);
@@ -167,13 +183,7 @@ async function worker(manifestPath, folder, schema, myonDeliveryGate) {
             !(masks.macroMask[52] && tape.get(1).event?.macro === 52);
           const label = forced ? { macro: 0, bucket: 0, ...forcedSpan(tape, side, hasChoice) } :
             inverse(tape, side, data, masks, actionable);
-          const valid = label.reason === null;
-          const cancel = masks.isCancelContext;
-          const delayBits = masks.delayMask[label.macro];
-          const multiple = (delayBits & (delayBits - 1)) !== 0;
-          const flags = Number(valid) | (Number(cancel) << 1) | (Number(multiple) << 2);
-          const target = label.macro | label.bucket << 8;
-          if (!label.dt || label.dt > 65535 || valid && !(delayBits & (1 << label.bucket))) throw new Error('Invalid generated row');
+          const { valid, cancel, multiple, flags, target } = encodeMacroStep(label, masks);
           self.set(extractSelfFeaturesV2(state, side));
           self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
           const env = macroEnvFeatures(state, side, envDim, data);
@@ -260,13 +270,18 @@ async function main(argv) {
     limit: 0, concurrency: Math.min(12, availableParallelism()), mirrorsOnly: true, featureVersion: 2, schema: 'v1' };
   const keys = { '--out': 'outDir', '--replays': 'replaysRoot', '--limit': 'limit', '--concurrency': 'concurrency',
     '--schema': 'schema', '--feature-version': 'featureVersion' };
+  if (argv.includes('--v5')) {
+    if (argv.includes('--schema')) throw Error('Choose --v5 or --schema');
+    argv = argv.flatMap(arg => arg === '--v5' ? ['--schema', 'v5'] : [arg]);
+  }
   const schemaArg = argv.indexOf('--schema');
+  if (schemaArg >= 0 && argv[schemaArg+1] === MACRO_V5_SCHEMA) argv[schemaArg+1] = 'v5';
   const versionArg = argv.indexOf('--feature-version');
   const genericV3 = argv.includes('--generic-macro-v3');
   if (genericV3 && argv.includes('--generic-macro')) throw Error('Choose one generic macro version');
   const genericMode = genericV3 || argv.includes('--generic-macro');
   const all = genericMode || argv.includes('--all-matchups') ||
-    schemaArg >= 0 && ['v3','v4'].includes(argv[schemaArg+1]) || versionArg >= 0 && [3,4].includes(Number(argv[versionArg+1]));
+    schemaArg >= 0 && ['v3','v4','v5'].includes(argv[schemaArg+1]) || versionArg >= 0 && [3,4,5].includes(Number(argv[versionArg+1]));
   if (genericMode) {
     args.concurrency = 1;
     args.targetChar = NaN;
@@ -274,7 +289,14 @@ async function main(argv) {
     keys['--target-char'] = 'targetChar';
     keys['--min-elo'] = 'minElo';
     keys['--manifest'] = 'replaysRoot';
+    keys['--verified-manifest-sha256'] = 'verifiedManifest';
     argv = argv.filter(v => !['--generic-macro', '--generic-macro-v3', '--allow-unrated'].includes(v));
+  }
+  if (!genericMode && argv[schemaArg+1] === 'v5') {
+    args.targetChar = 5;
+    keys['--min-elo'] = 'minElo';
+    keys['--manifest'] = 'replaysRoot';
+    keys['--verified-manifest-sha256'] = 'verifiedManifest';
   }
   const gateArg = argv.indexOf('--myon-gate');
   let gate;
@@ -294,16 +316,17 @@ async function main(argv) {
   for (let i = 0; i < argv.length; i += 2) {
     const key = keys[argv[i]], value = argv[i + 1];
     if (!key || !value) throw new Error(`Invalid option ${argv[i]}`);
-    args[key] = ['schema','playerFilter'].includes(key) ? value : key === 'minElo' || typeof args[key] === 'number' ? Number(value) : resolve(value);
+    args[key] = ['schema','playerFilter','verifiedManifest'].includes(key) ? value : key === 'minElo' || typeof args[key] === 'number' ? Number(value) : resolve(value);
   }
   if (!Number.isSafeInteger(args.limit) || args.limit < 0 || !Number.isSafeInteger(args.concurrency) || args.concurrency < 1) {
     throw new Error('Invalid limit or concurrency');
   }
-  if (versionArg >= 0 && ![2,3,4].includes(args.featureVersion)) throw new Error('Unsupported macro feature version');
+  if (versionArg >= 0 && ![2,3,4,5].includes(args.featureVersion)) throw new Error('Unsupported macro feature version');
   if (!genericMode && args.featureVersion >= 3 && schemaArg < 0) args.schema = `v${args.featureVersion}`;
-  const v4 = args.schema === 'v4', v3 = args.schema === 'v3';
-  const featureVersion = v4 ? 4 : v3 || genericV3 ? 3 : 2;
-  if (!['v1', 'v2', 'v3', 'v4'].includes(args.schema)) throw new Error('Unsupported macro schema');
+  const v5 = args.schema === 'v5', v4 = args.schema === 'v4' || v5, v3 = args.schema === 'v3';
+  const layout = youmuLayout(args.schema);
+  const featureVersion = layout?.featureVersion ?? (genericV3 ? 3 : 2);
+  if (!['v1', 'v2', 'v3', 'v4', 'v5'].includes(args.schema)) throw new Error('Unsupported macro schema');
   if (versionArg >= 0 && featureVersion !== args.featureVersion) throw new Error('Macro schema and feature version disagree');
   if (args.schema === 'v2' && !argv.includes('--out')) args.outDir = resolve('output/ml-data/youmu-mirror-macro-v2');
   if (!['any','default'].includes(args.playerFilter)) throw new Error('Invalid player filter');
@@ -312,6 +335,14 @@ async function main(argv) {
     if (!argv.includes('--out')) args.outDir = resolve('output/ml-data/youmu-allchar-macro-' + (v3 || v4 ? args.schema : 'v1'));
   }
   const start = performance.now();
+  if (args.verifiedManifest && (!(genericV3 || v5) || args.benchmarkReport || !argv.includes('--manifest') ||
+    !/^[a-f0-9]{64}$/.test(args.verifiedManifest))) {
+    throw Error('Verified manifest SHA-256 requires a pre-audited generic V3 or Youmu V5 --manifest');
+  }
+  if (v5 && (argv.includes('--manifest') || args.minElo !== undefined) &&
+    (!args.verifiedManifest || !Number.isFinite(args.minElo) || args.minElo < 0 || args.playerFilter !== 'any')) {
+    throw Error('Youmu V5 Elo selection requires --manifest, --verified-manifest-sha256, --min-elo and any-player selection');
+  }
   if (genericMode) {
     if (args.minElo !== undefined && (!Number.isFinite(args.minElo) || args.minElo < 0)) throw Error('Invalid --min-elo');
     if (args.allowUnrated && args.minElo === undefined) throw Error('--allow-unrated requires --min-elo');
@@ -359,12 +390,12 @@ async function main(argv) {
     }
     const elapsedMs = Math.round(performance.now() - start);
     const schema = genericMode ? (genericV3 ? GENERIC_MACRO_V3_SCHEMA : GENERIC_MACRO_V2_SCHEMA) :
-      v4 ? MACRO_V4_SCHEMA : v3 ? MACRO_V3_SCHEMA : all ? 'youmu-allchar-macro-v2' : `youmu-mirror-macro-${args.schema}`;
+      layout ? 'youmu-allchar-macro-' + args.schema : all ? 'youmu-allchar-macro-v2' : `youmu-mirror-macro-${args.schema}`;
     const meta = { schema, actionable: args.schema !== 'v1', myonDeliveryGate, featureVersion,
-      selfDim: genericV3 ? GENERIC_MACRO_V3_SELF_DIM : v4 ? MACRO_V4_SELF_DIM : v3 ? MACRO_V3_SELF_DIM : SELF_DIM,
-      envDim: v4 ? MACRO_V4_ENV_DIM : v3 ? MACRO_V3_ENV_DIM : all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2,
+      selfDim: layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM),
+      envDim: layout?.envDim ?? (all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2),
       ...(hasCardTokens ? {macroSchema: schema, cardVocabSize: CARD_EMBED_VOCAB, handSlots: HAND_SLOTS} : {}),
-      ...(genericV3 ? {arch: 'gru_macro', cardEmbedDim: CARD_EMBED_DIM} : {}),
+      ...(genericV3 || v5 ? {arch: 'gru_macro', cardEmbedDim: CARD_EMBED_DIM} : {}),
       macroCount: MACRO_COUNT, macroNames: MACRO_NAMES, delayBuckets: DELAY_BUCKETS, holdCadence: DEFAULT_HOLD_CADENCE,
       ...(args.schema !== 'v1' ? { cardOnlyCadence: CARD_ONLY_CADENCE } : {}),
       targetEncoding: 'macro=low-byte, delay-index=high-byte', totalMacroSteps: total.steps, totalFightingFrames: total.frames,
@@ -374,7 +405,9 @@ async function main(argv) {
       ...total,
     };
     if (genericMode) Object.assign(meta,{macroMode:'generic',charId:args.targetChar});
-    if (heldSets) Object.assign(meta,{minElo:args.minElo, heldOutSets:heldSets});
+    if (heldSets) Object.assign(meta,{minElo:args.minElo});
+    if (args.verifiedManifest) meta.selectionManifestSha256 = args.verifiedManifest;
+    else if (heldSets) meta.heldOutSets = heldSets;
     if (all) {
       meta.oppActLayout = 'fixed-1024-unk0';
       Object.assign(meta, summarizeAllMatchups(episodes, selected, args.playerFilter));

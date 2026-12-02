@@ -49,6 +49,17 @@ def test_grouped_snapshot_ppo_completes_and_keeps_the_critic_on_ordinary_steps(t
 
     plain, baseline = run("ordinary", [])
     guided, model = run("grouped", ["--grpo-pool", str(pool), "--grpo-ratio", ".5", "--grpo-group-size", "4", "--grpo-horizon", "130"])
+    from test_ppo_macro import short_macro_dataset
+    demos = short_macro_dataset(tmp_path / "demo", "youmu-allchar-macro-v4", ["combo"])
+    okizeme = tmp_path / "okizeme.json"
+    subprocess.run(["node", "analysis/pressure/extract-okizeme-snapshots.mjs", "--out", str(okizeme), "--limit", "1"],
+                   cwd=ROOT, check=True, timeout=60)
+    opponent = json.loads(okizeme.read_bytes())["snapshots"][0]["opponent"]
+    assisted, _ = run("supervised", ["--demo-data", str(demos), "--demo-coef", ".3", "--demo-batch-size", "2",
+                                     "--opp-chars", str(opponent), "--grpo-pool", str(okizeme), "--grpo-ratio", ".5", "--grpo-group-size", "4",
+                                     "--grpo-horizon", "130"])
+    assert assisted["demo_loss"] > 0 and 0 <= assisted["demo_acc"] <= 1
+    assert assisted["grpo"]["perTag"]["okizeme"]["trajectories"] == 4 and "demo_loss" not in guided
     grpo = guided["grpo"]
     assert "grpo" not in plain
     assert grpo["groups"] == 1

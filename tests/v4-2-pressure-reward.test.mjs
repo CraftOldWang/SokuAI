@@ -3,10 +3,94 @@ import test from 'node:test';
 import { advance, loadMatchData, startMatch } from '../battle/engine.mjs';
 import { Eb as context, Ha as fighting, sa as setAction, ua as drawCard } from '../battle/game-rules.mjs';
 import { pressureReward } from '../ml/pressure-reward.mjs';
+import { BehaviorObserver, behaviorTotals, counterKeys } from '../ml/behavior-telemetry.mjs';
 import { startYoumuDeckMatch } from '../ml/youmu-decks.mjs';
 
 const data = await loadMatchData(5,5);
 const base = startMatch(data);
+
+for (const [id,attack,wrongGuard] of [[302,24,10],[304,26,8]]) {
+  test(`charged ${id} uses the override only on its own instant crush`, () => {
+    for (const bonus of [undefined,0,.25]) {
+      const shape = pressureReward(0,{guardCrush:2,chargedGuardCrush:bonus});
+      const counts = behaviorTotals(), observer = new BehaviorObserver(counts,0,true);
+      observer.begin();
+      let state = startMatch(data);
+      state.players[0].positionX = 1180;
+      state.players[1].positionX = 1235;
+      for (let tick=0; tick<65; tick++) {
+        const next = advance(state,attack,wrongGuard,data,{stats:{event(e) {
+          shape.event(e);
+          observer.event(e,state);
+        }}});
+        shape.frame(state,next,false);
+        observer.frame(state,next,false);
+        state = next;
+      }
+      assert.equal(shape.totals.chargedGuardCrush,1);
+      assert.equal(shape.take(),bonus ?? 2);
+      for (const key of ['chargedGuardCrush', id===302?'charged6ATotal':'charged3ATotal',
+        id===302?'uncoveredCharged6A':'uncoveredCharged3A']) assert.equal(counts[counterKeys.indexOf(key)],1);
+      const charged = {...state,players:[{...state.players[0],actionId:id,sequenceId:1},state.players[1]]};
+      for (let i=0;i<3;i++) {
+        shape.event({side:1,kind:'guardCrush'});
+        shape.event({side:1,kind:'blockedContact',actionId:801,object:{manager:0,handle:42}});
+        shape.frame(charged,charged,false);
+      }
+      assert.equal(shape.totals.ordinaryGuardCrush,3);
+      assert.equal(shape.take(),4); // One shared budget of three, including the charged contact.
+    }
+  });
+}
+
+test('limit waste uses the positive attack spend and the defender at frame start', () => {
+  const counts = behaviorTotals(), observer = new BehaviorObserver(counts,0,true);
+  const shape = pressureReward(0,{limit100SpiritWaste:.3},undefined,observer);
+  observer.begin();
+  observer.discount = 1;
+  for (const [move,limit,stun,amount,expected] of [
+    [415,100,98,100,true],[510,110,50,100,true],[560,100,95,200,true],
+    [603,100,98,100,false],[699,100,98,100,false],[214,100,98,100,false],
+    [412,99,98,100,false],[411,100,150,100,false],[411,100,98,0,false]]) {
+    const state = (realLimit, actionId) => ({players:[{characterId:5,actionId:move},{realLimit,actionId}]});
+    const before = state(limit,stun), after = state(100,98);
+    const event = {kind:'spiritSpent',side:0,actionId:move,amount};
+    shape.event(event);
+    observer.event(event,before);
+    shape.frame(before,after,false);
+    observer.frame(before,after,false);
+    assert.equal(shape.take(),expected ? -.3 : 0);
+  }
+  assert.equal(counts[counterKeys.indexOf('limit100SpiritWaste')],3);
+});
+
+test('Remilia rebound pays once on a clean hit or charges a reachable passive miss', () => {
+  for (const [mode,expected] of [['hit',.5],['idle',-.25],['back',-.25],['attempt',0],
+    ['trade',0],['far',0],['otherChar',0],['truncated',0],['startup',0],['landing',-.25]]) {
+    const counts = behaviorTotals(), observer = new BehaviorObserver(counts,0,true);
+    const shape = pressureReward(0,{remiliaReboundPunish:.5, remiliaReboundMiss:.25});
+    observer.begin();
+    const move = mode==='landing'||mode==='startup'?560:564;
+    const state = (self,opp) => ({players:[{characterId:5,actionId:self,positionX:100,positionY:0},
+      {characterId:mode==='otherChar'?0:6,actionId:opp,sequenceId:mode==='landing'?5:0,
+        positionX:mode==='far'?910:230,positionY:0}]});
+    const action = mode==='back'?5:['attempt','hit','trade'].includes(mode)?300:0;
+    const step = (before,after,terminal=false) => {
+      shape.frame(before,after,terminal);
+      observer.frame(before,after,terminal);
+    };
+    step(state(0,560),state(action,move));
+    if (mode==='hit'||mode==='trade') {
+      const events=[{side:0,kind:'hit',actionId:move},{side:0,kind:'comboHit',amount:100}];
+      if (mode==='trade') events.push({side:1,kind:'comboHit',amount:100});
+      for (const e of events) {shape.event(e); observer.event(e);}
+    }
+    step(state(action,move),state(action,mode==='truncated'?move:0),true);
+    assert.equal(shape.take(),expected,mode);
+    assert.equal(counts[counterKeys.indexOf('remiliaReboundPunish')],Number(expected>0));
+    assert.equal(counts[counterKeys.indexOf('remiliaReboundMiss')],Number(expected<0));
+  }
+});
 
 function trial(distance, side, coefficients, initial = structuredClone(base)) {
   let state = initial;

@@ -31,8 +31,9 @@ from pipeline_telemetry import WORKER_TELEMETRY, resources, summarize
 from training_throttle import add_limits, apply_limits, idle, nonnegative, subprocess_priority_flags
 from train_bc_macro import (CARD_EMBED_DIM, CARD_EMBED_VOCAB, DELAYS, ENV_DIM, HAND_SLOTS, MACROS,
                             GENERIC_MACRO_V2_SCHEMA, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM,
-                            MACRO_V4_ENV_DIM, MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, ROOT, SELF_DIM,
-                            MacroEncoder, MacroGRU as YoumuMacroGRUNet, has_card_tokens, macro_json_metadata, verify_js)
+                            MACRO_V4_ENV_DIM, MACRO_V4_SCHEMA, MACRO_V4_SELF_DIM, MACRO_V5_ENV_DIM, MACRO_V5_SCHEMA,
+                            YOUMU_CARD_SCHEMAS, ROOT, SELF_DIM,
+                            Dataset, combined_loss, get_losses, MacroEncoder, MacroGRU as YoumuMacroGRUNet, has_card_tokens, macro_json_metadata, pack_actor, verify_js)
 from train_ppo_gru import BINARY_HEADER, BinaryWorkerGroup, SingleFrameBatch, as_chunks, map_actions, read_exact, snapshot, write_binary
 
 MODEL_DIR = ROOT / "output/ml-models"
@@ -92,6 +93,10 @@ def args_for_run(argv=None):
     p = argparse.ArgumentParser(description=__doc__, parents=[resume_parser])
     p.add_argument("--reset-best-on-resume", action="store_true",
                    help="Start fresh checkpoint selection and rolling episode windows after changing the training mix")
+    p.add_argument("--full-match-frames", type=positive_int,
+                   help="Use a BO3 curriculum with this total fighting-frame limit")
+    p.add_argument("--schedule-start-update", type=positive_int, default=1,
+                   help="First update at the initial LR and KL coefficients")
     p.add_argument("--bc-ckpt", type=Path)
     p.add_argument("--opp-char-dropout", type=probability, default=0., help="Per-training-episode opponent character masking probability")
     p.add_argument("--checkpoint-interval", type=int, default=20, help="Updates between resume checkpoints (0 disables periodic saves)")
@@ -104,6 +109,7 @@ def args_for_run(argv=None):
     p.add_argument("--gapless-236b-bonus", type=nonnegative, default=0.)
     p.add_argument("--gapped-236-penalty", type=nonnegative, default=0.)
     p.add_argument("--grpo-pool", type=Path)
+    p.add_argument("--grpo-pool-sha256", help="Digest from an independent training-only pool audit")
     p.add_argument("--grpo-ratio", type=probability, default=0., help="Additional grouped macro steps relative to the ordinary rollout, rounded up to complete groups")
     p.add_argument("--grpo-group-size", type=int, choices=range(4, 9), default=6)
     p.add_argument("--grpo-horizon", type=positive_int, default=180)
@@ -122,6 +128,7 @@ def args_for_run(argv=None):
     p.add_argument("--snapshot-horizon", type=positive_int, default=180, help="Game frames per demonstration episode")
     p.add_argument("--snapshot-ratio", type=float, default=0., help="Probability of starting from a demonstration")
     p.add_argument("--combo-pool", type=Path, help="Compact training snapshots for the always-tech combo drill")
+    p.add_argument("--combo-pool-sha256", help="Digest from an independent training-only pool audit")
     p.add_argument("--combo-ratio", type=float, default=0., help="Probability of starting a combo drill")
     p.add_argument("--combo-horizon", type=positive_int, default=200, help="Maximum game frames per combo drill")
     p.add_argument("--specialist-pool", type=Path, help="Tech, low-spirit guard and whiff snapshots")
@@ -132,7 +139,16 @@ def args_for_run(argv=None):
     p.add_argument("--limit100-bonus", type=float, default=0., help="One-time reward for reaching 100 limit in a drill")
     p.add_argument("--combo-drop-penalty", type=float, default=0., help="Penalty when a defender recovers below 100 limit")
     p.add_argument("--sparring-ratio", type=float, default=0., help="Probability of choosing the defense specialist, independently of the reset")
-    p.add_argument("--bc-aux-coef", type=float, default=0., help="Forward KL weight for the masked joint macro and delay policy")
+    p.add_argument("--bc-aux-coef", "--bc-aux", type=float, default=0., help="Forward KL weight for the masked joint macro and delay policy")
+    p.add_argument("--charged-guard-crush-bonus", type=nonnegative, help="Override the shared guard crush bonus for charged 3A/6A")
+    p.add_argument("--limit100-spirit-waste-penalty", type=nonnegative, default=0.)
+    p.add_argument("--remilia-rebound-punish-bonus", type=nonnegative, default=0.)
+    p.add_argument("--remilia-rebound-miss-penalty", type=nonnegative, default=0.)
+    p.add_argument("--wakeup-mix", action="store_true", help="Mix rolls, guard and mash on sparring wakeup")
+    p.add_argument("--whiff-punish", action="store_true", help="Chase pressure whiffs and interrupt 66A gaps")
+    p.add_argument("--demo-data", type=Path)
+    p.add_argument("--demo-coef", type=nonnegative, default=0.)
+    p.add_argument("--demo-batch-size", type=positive_int, default=64)
     p.add_argument("--guard-crush-bonus", type=float, default=0., help="Reward per opposing guard crush, up to 3 per episode")
     p.add_argument("--spirit-dmg-coef", type=float, default=0., help="Reward per point of blocked spirit damage, up to 1000 per episode")
     p.add_argument("--counter-hit-bonus", type=float, default=0., help="Reward per counter-hit, up to 5 per episode")
@@ -223,6 +239,18 @@ def args_for_run(argv=None):
         p.error("Invalid specialist horizon or reward coefficients")
     if args.combo_ratio and not args.combo_pool:
         p.error("--combo-ratio requires --combo-pool")
+    if args.full_match_frames and (
+        args.full_match_frames > 65535 or args.lua_prob + args.human_opp_prob > 1 or
+        args.snapshot_ratio + args.combo_ratio + args.specialist_ratio + args.sparring_ratio > 1
+    ):
+        p.error("Invalid BO3 curriculum frame limit or sampling probabilities")
+    if args.schedule_start_update > 1 and (not resume_path or args.schedule_start_update > saved["update"] + 1):
+        p.error("The schedule must start by the first update of this run")
+    for kind in ("combo", "grpo"):
+        digest = getattr(args, f"{kind}_pool_sha256")
+        if digest is not None and (not getattr(args, f"{kind}_pool") or len(digest) != 64 or
+                                   any(c not in "0123456789abcdef" for c in digest)):
+            p.error(f"--{kind}-pool-sha256 requires a pool and a lowercase SHA-256 digest")
     if args.combo_horizon > 65535 or any(not math.isfinite(v) or v < 0 for v in (args.limit100_bonus, args.combo_drop_penalty)):
         p.error("Invalid combo horizon or reward coefficients")
     if (args.grpo_ratio and not args.grpo_pool or args.grpo_horizon > 65535 or
@@ -235,7 +263,14 @@ def args_for_run(argv=None):
         args.pressure_reward["block"] = args.block_bonus
     if args.counter_taken_penalty:
         args.pressure_reward["counterTaken"] = args.counter_taken_penalty
-    new_shaping = {"uncoveredCharge": args.uncovered_charge_penalty, "gapless236b": args.gapless_236b_bonus,
+    if args.charged_guard_crush_bonus is not None:
+        args.pressure_reward["chargedGuardCrush"] = args.charged_guard_crush_bonus
+    if args.demo_coef and not args.demo_data:
+        p.error("--demo-coef requires --demo-data")
+    new_shaping = {"limit100SpiritWaste": args.limit100_spirit_waste_penalty,
+                   "remiliaReboundPunish": args.remilia_rebound_punish_bonus,
+                   "remiliaReboundMiss": args.remilia_rebound_miss_penalty,
+                   "uncoveredCharge": args.uncovered_charge_penalty, "gapless236b": args.gapless_236b_bonus,
                    "gapped236": args.gapped_236_penalty}
     args.pressure_reward.update({key: value for key, value in new_shaping.items() if value})
     if any(not math.isfinite(v) or v < 0 for v in (*args.pressure_reward.values(), args.bc_aux_coef)):
@@ -251,17 +286,6 @@ ROLLOUT_HEADER = struct.Struct("<Id")
 UPDATE_P1_WEIGHTS = 5
 ROLLOUT = 6
 WEIGHT_ACK = struct.Struct("<Bd")
-
-
-def pack_actor(actor, meta=None):
-    state = actor.state_dict()
-    metadata = b""
-    if meta is not None:
-        model = macro_json_metadata(meta, "rollout")
-        model["tensors"] = [(key, list(tensor.shape)) for key, tensor in state.items()]
-        metadata = json.dumps(model, separators=(",", ":")).encode()
-    flat = torch.cat([tensor.reshape(-1) for tensor in state.values()]).cpu()
-    return PACKET_SIZE.pack(len(metadata)) + metadata + flat.numpy().astype("<f4", copy=False).tobytes()
 
 
 class MacroThreadPool:
@@ -355,8 +379,8 @@ class MacroWorkers(BinaryWorkerGroup):
         super().__init__(workers, envs_per_worker, self_dim, env_dim)
         self.env_dim = env_dim
         generic_v3 = macro_schema == GENERIC_MACRO_V3_SCHEMA
-        card_tokens = generic_v3 or env_dim == MACRO_V4_ENV_DIM
-        self.tag = b"MGV3" if generic_v3 else {91: b"MCV2", 102: b"MCV3", MACRO_V4_ENV_DIM: b"MCV4"}.get(env_dim, b"")
+        card_tokens = generic_v3 or env_dim in (MACRO_V4_ENV_DIM, MACRO_V5_ENV_DIM)
+        self.tag = b"MGV3" if generic_v3 else {91: b"MCV2", 102: b"MCV3", MACRO_V4_ENV_DIM: b"MCV4", MACRO_V5_ENV_DIM: b"MCV5"}.get(env_dim, b"")
         self.thread_pool = workers[0].pool if isinstance(workers[0], MacroThreadWorker) else None
         k = envs_per_worker
         fields = [
@@ -737,6 +761,7 @@ class Opponents:
         self.names, self.weights = zip(*args.lua_difficulties)
         self.bc_path = bc_path
         self.v4 = getattr(args, "macro_v4", False)
+        self.youmu_cards = self.v4 or getattr(args, "macro_v5", False)
         self.anchor_chars = {path: model_character(path) for path in args.anchor_models}
         for path, char in self.anchor_chars.items():
             if type(char) is not int or char not in range(20):
@@ -802,34 +827,48 @@ class Opponents:
                                   ("combo", args.combo_pool, args.combo_ratio),
                                   ("pressure", args.snapshot_pool, args.snapshot_ratio)):
             if ratio:
-                resources.append(("pool", str(path.resolve()), {
+                options = {
                     "specialist": kind == "specialist", "combo": kind == "combo",
-                    "generic": kind == "combo" and (args.p1_char is not None or self.v4),
-                }))
+                    "generic": kind == "combo" and (args.p1_char is not None or self.youmu_cards),
+                }
+                if kind == "combo" and args.combo_pool_sha256 is not None:
+                    options["verifiedSha256"] = args.combo_pool_sha256
+                resources.append(("pool", str(path.resolve()), options))
         return resources
 
-    def choose(self, seed, demonstration=False):
+    def choose(self, seed, demonstration=False, sparring=False):
         rng = random.Random((self.args.seed << 32) ^ seed ^ 0x123)
         chars = self.snapshot_chars if demonstration else self.allowed
-        if not demonstration and self.args.human_opp_prob and rng.random() < self.args.human_opp_prob:
+        bo3 = getattr(self.args, "full_match_frames", None) and not demonstration
+        if bo3 and sparring:
+            return {"type": "defense-sparring", "oppCharId": rng.choice(chars)}
+        draw = rng.random() if bo3 else None
+        if not demonstration and self.args.human_opp_prob and (
+            draw if bo3 else rng.random()
+        ) < self.args.human_opp_prob:
             char, path = rng.choice(self.humans)
             return {"type": "neural", "pool": "human-bc", "oppCharId": char, "modelPath": str(path),
                     "name": path.stem, "temp": self.args.opp_temp, "btnTemp": self.args.opp_temp}
-        if self.args.sparring_ratio and rng.random() < self.args.sparring_ratio:
+        if not bo3 and self.args.sparring_ratio and rng.random() < self.args.sparring_ratio:
             return {"type": "defense-sparring", "oppCharId": rng.choice(chars)}
         own_char = getattr(self.args, "p1_char", None)
         league = list(self.snapshots) or [self.bc_path]
-        if own_char is not None or self.v4:
-            learner_char = 5 if self.v4 else own_char
+        if own_char is not None or self.youmu_cards:
+            learner_char = 5 if self.youmu_cards else own_char
             eligible = [(p, self.anchor_chars[p]) for p in self.args.anchor_models if self.anchor_chars[p] in chars]
             if learner_char in chars:
                 eligible.extend((p, learner_char) for p in league)
-            if rng.random() >= self.args.lua_prob and eligible:
+            use_league = (draw >= self.args.human_opp_prob + self.args.lua_prob if bo3 else
+                          rng.random() >= self.args.lua_prob)
+            if use_league and eligible:
                 path, char = rng.choice(eligible)
                 return {"type": "neural", "pool": "anchor" if path in self.anchor_chars else "selfplay",
                         "modelPath": str(path), "oppCharId": char, "name": path.stem, "temp": self.args.opp_temp}
             char = rng.choice(chars)
-            if char == 5 and not self.v4:
+            if bo3 and char == 5:
+                difficulty = rng.choices(self.names, self.weights)[0]
+                return {"type": "lua", "oppCharId": char, "scriptId": f"local-youmu-{difficulty}"}
+            if char == 5 and not self.youmu_cards:
                 return {"type": "lua", "oppCharId": char, "difficulty": rng.choices(self.names, self.weights)[0]}
             return {"type": "lua", "oppCharId": char, "scriptSeed": rng.getrandbits(32)}
         if rng.random() < self.args.lua_prob or 5 not in chars:
@@ -860,26 +899,36 @@ def episode_config(args, pool, seed, env_dim):
         opponent = {"type": "always-tech"}
         options.update(comboPool=str(args.combo_pool.resolve()), comboHorizon=args.combo_horizon,
                        limit100Bonus=args.limit100_bonus, comboDropPenalty=args.combo_drop_penalty)
+        if args.combo_pool_sha256 is not None:
+            options["comboPoolSha256"] = args.combo_pool_sha256
     elif draw < args.snapshot_ratio + args.combo_ratio + args.specialist_ratio:
         opponent = {"type": "specialist"}
         options.update(specialistPool=str(args.specialist_pool.resolve()), specialistHorizon=args.specialist_horizon,
                        techCatchBonus=args.tech_catch_bonus, punishBonus=args.punish_bonus)
     else:
-        opponent = pool.choose(seed)
+        if full_match_frames := getattr(args, "full_match_frames", None):
+            sparring = draw < args.snapshot_ratio + args.combo_ratio + args.specialist_ratio + args.sparring_ratio
+            opponent = pool.choose(seed, sparring=sparring)
+            if not sparring:
+                options.update(fullMatch=True, maxFrames=full_match_frames)
+        else:
+            opponent = pool.choose(seed)
         if args.all_chars and args.p1_char is None:
             rng = random.Random(seed)
             p1_slot = rng.randrange(4)
-            if env_dim not in (102, MACRO_V4_ENV_DIM):
+            if env_dim not in (102, MACRO_V4_ENV_DIM, MACRO_V5_ENV_DIM):
                 options["p1DeckId"] = p1_slot
-            if opponent.get("pool") != "human-bc" and (env_dim not in (102, MACRO_V4_ENV_DIM) or opponent["type"] != "neural"):
+            if opponent.get("pool") != "human-bc" and (env_dim not in (102, MACRO_V4_ENV_DIM, MACRO_V5_ENV_DIM) or opponent["type"] != "neural"):
                 options["p2DeckId"] = rng.randrange(5 if opponent.get("oppCharId") in (6, 18) else 4)
         if args.p1_deck is not None:
             options["p1Deck"] = args.p1_deck
+    if args.wakeup_mix or args.whiff_punish:
+        options.update(wakeupMix=args.wakeup_mix, whiffPunish=args.whiff_punish)
     options["pressureReward"] = args.pressure_reward
     if args.self_crush_penalty or args.low_spirit_flight_penalty:
         options.update(selfCrushPenalty=args.self_crush_penalty, lowSpiritFlightPenalty=args.low_spirit_flight_penalty)
-    return {**options, "oppChars": pool.allowed, "seed": seed, "gamma": args.gamma, "maxFrames": args.max_frames,
-            "winBonus": args.win_bonus, "dmgTakenWeight": args.dmg_taken_weight, "opponent": opponent}
+    return {"oppChars": pool.allowed, "seed": seed, "gamma": args.gamma, "maxFrames": args.max_frames,
+            "winBonus": args.win_bonus, "dmgTakenWeight": args.dmg_taken_weight, "opponent": opponent, **options}
 
 
 def opponent_cost(config):
@@ -1232,9 +1281,27 @@ def grouped_policy_loss(args, actor, ref, trajectories, device, shifts, kl_coef)
     return args.grpo_coef * (policy + kl_coef * kl + args.bc_aux_coef * forward)
 
 
+class DemoBatches:
+    def __init__(self, args, meta):
+        self.options = SimpleNamespace(seq_len=args.chunk_len, stride=args.chunk_len, batch_size=args.demo_batch_size,
+                                       pin_memory=False, val_groups=0, seed=args.seed, class_weight_pow=0., wait_weight=1.)
+        self.data = Dataset(self.options, meta, data_path=args.demo_data, demo=True)
+
+    def loss(self, actor, shifts):
+        windows = self.data.train_windows
+        ids = torch.randint(len(windows), (self.options.batch_size,), generator=training_rng(torch.device("cpu")))
+        selected = windows[ids.numpy()]
+        options = SimpleNamespace(**vars(self.options))
+        options.seq_len = int(selected[:, 1].max())
+        batch = next(self.data.batches(selected, options, shifts.device))
+        sums, (logits, _, macro, _, valid, _, _) = get_losses(actor, batch, shifts, demo=True)
+        correct = ((logits.argmax(-1) == macro) & valid).sum()
+        return combined_loss(sums, 1.), correct, valid.sum()
+
+
 def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, delay_masks, actions, old_lp,
              advantage, target, prev_done, actor_initial, critic_initial, ref_output, shifts, kl_coef,
-             ref_log_probs=None, grouped=()):
+             ref_log_probs=None, grouped=(), demo=None):
     def chunks(x):
         return as_chunks(x, args.chunk_len)
 
@@ -1247,6 +1314,7 @@ def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, dela
         cached_macro, cached_delay, cached_all = (chunks(x) if x is not None else None for x in ref_log_probs)
     actor_initial, critic_initial = actor_initial.flatten(0, 1), critic_initial.flatten(0, 1)
     totals = advantage.new_zeros(7)
+    demo_totals = advantage.new_zeros(3) if demo else None
     grad_total, grad_max = advantage.new_zeros(()), advantage.new_zeros(())
     minibatches = 0
     generator = training_rng(advantage.device)
@@ -1284,6 +1352,10 @@ def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, dela
             if args.bc_aux_coef:
                 aux = bc_forward_kl(actor, ref, active, frozen, macro_log, ref_macro, durations, shifts, ref_delays)
                 loss = loss + args.bc_aux_coef * aux
+            if demo is not None:
+                demo_loss, correct, count = demo.loss(actor, shifts)
+                loss = loss + args.demo_coef * demo_loss
+                demo_totals += torch.stack((demo_loss.detach(), correct, count))
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norm = nn.utils.clip_grad_norm_(params, args.max_grad_norm, error_if_nonfinite=True)
@@ -1306,7 +1378,11 @@ def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, dela
                 optimizer.step()
                 idle(getattr(args, "minibatch_sleep_ms", 0.) / 1000, advantage.device)
     means = totals / (len(advantage) * args.ppo_epochs)
-    return torch.cat((means, torch.stack((grad_total / minibatches, grad_max)))).tolist()
+    result = torch.cat((means, torch.stack((grad_total / minibatches, grad_max)))).tolist()
+    if demo is not None:
+        loss_sum, correct, count = demo_totals.tolist()
+        result.extend((loss_sum / minibatches, correct / max(1, count)))
+    return result
 
 
 def average(episodes, field):
@@ -1545,6 +1621,8 @@ class GroupedRollouts:
     def configs(self, index, group, seeds):
         args = self.args
         return iter({"grpoPool": str(args.grpo_pool.resolve()), "grpoIndex": index, "grpoChar": self.char,
+                     **({"grpoPoolSha256": args.grpo_pool_sha256} if args.grpo_pool_sha256 is not None else {}),
+                     "wakeupMix": args.wakeup_mix, "whiffPunish": args.whiff_punish,
                      "grpoGroup": group, "grpoHorizon": args.grpo_horizon,
                      "seed": seed, "gamma": args.gamma, "maxFrames": args.max_frames,
                      "dmgTakenWeight": args.dmg_taken_weight, "winBonus": args.win_bonus,
@@ -1648,7 +1726,7 @@ class GroupedRollouts:
             for row, score, advantage in zip(group, returns, advantages):
                 row.score, row.advantage = score, float(advantage)
             trajectories.extend(group)
-            tag = by_tag.setdefault(anchor["category"], [0, 0, []])
+            tag = by_tag.setdefault(anchor.get("tag", anchor["category"]), [0, 0, []])
             tag[0] += 1
             tag[1] += zero_variance
             tag[2].extend(group)
@@ -1672,6 +1750,7 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
         js_rollout = args.rollout_infer_device == "js"
         rollout_device = torch.device("cpu") if args.rollout_infer_device == "cpu" else device
         cpu_offload = rollout_device != device
+        demo = DemoBatches(args, meta) if args.demo_coef else None
         staging = RolloutStaging(meta, n, rollout_device)
         batch = staging.batch
         rollout_obs = tuple(torch.empty((horizon, *x.shape), dtype=x.dtype, device=rollout_device) for x in batch.tensors)
@@ -1776,7 +1855,9 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
     timed_waits = args.rollout_sleep_ms > 0 or (
         args.pipeline and args.infer_coalesce_ms > 0 and rollout_inference_target(args, worker_count) > 1)
     run_start = time.perf_counter()
-    report = {"arch": "gru_macro", "tag": args.out_tag, "pipeline": args.pipeline, "gamma": args.gamma,
+    report = {**({"macroSchema": MACRO_V5_SCHEMA, "featureVersion": 5,
+                  "selfDim": meta["self_dim"]} if meta.get("macro_schema") == MACRO_V5_SCHEMA else {}),
+              "arch": "gru_macro", "tag": args.out_tag, "pipeline": args.pipeline, "gamma": args.gamma,
               "workerMode": args.worker_mode, "rolloutInferDevice": "js" if js_rollout else rollout_device.type,
               "gaeLambda": args.gae_lambda, "numEnvs": n, "rolloutSteps": horizon, "luaProb": args.lua_prob,
               "envDim": meta["env_dim"], "anchorModels": [str(path) for path in args.anchor_models],
@@ -1792,6 +1873,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
               "comboHorizon": args.combo_horizon, "limit100Bonus": args.limit100_bonus, "comboDropPenalty": args.combo_drop_penalty,
               "luaDifficulties": dict(args.lua_difficulties), "selectedUpdate": selected_update if best_state else start_update - 1,
               "elapsedSeconds": elapsed_before, "updates": updates}
+    if demo is not None:
+        report.update(demoData=str(args.demo_data), demoCoef=args.demo_coef, demoBatchSize=args.demo_batch_size)
     if js_rollout:
         report["initialWeightSyncMs"] = initial_sync * 1000
         report["initialWeightCopyMs"] = initial_copy
@@ -1823,7 +1906,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                                  "weightSync", "throttle"), 0.)
         timings["scatter"] = 0.
         workers.start_update()
-        fraction = (update - 1) / max(1, args.total_updates - 1)
+        schedule_start = getattr(args, "schedule_start_update", 1)
+        fraction = (update - schedule_start) / max(1, args.total_updates - schedule_start)
         lr = args.lr + (args.lr_end - args.lr) * fraction
         kl_coef = args.kl_coef + (args.kl_coef_end - args.kl_coef) * fraction
         for group in optimizer.param_groups:
@@ -1939,7 +2023,9 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
             ref_args = {"ref_log_probs": ref_log_probs} if js_rollout else {}
             if grouped:
                 ref_args["grouped"] = grouped
-            policy_loss, value_loss, entropy, kl, clip, aux, approx_kl, grad_norm, max_grad_norm = optimize(
+            if demo is not None:
+                ref_args["demo"] = demo
+            policy_loss, value_loss, entropy, kl, clip, aux, approx_kl, grad_norm, max_grad_norm, *demo_stats = optimize(
                 args, actor, critic, ref, optimizer, params, obs, masks, delay_masks, actions, old_lp,
                 advantage, target, resets, actor_initial, critic_initial, reference, shifts, kl_coef, **ref_args)
             if cpu_offload:
@@ -2001,6 +2087,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                  "resetWorkerMeanSec": mean_reset_worker,
                  "rolloutResetSec": timings["reset"], "ppoUpdateSec": timings["ppo"], "otherSec": timings["other"],
                  "timingBreakdown": timings}
+        if demo_stats:
+            stats.update(zip(("demo_loss", "demo_acc"), demo_stats))
         if grpo_stats is not None:
             stats["grpo"] = grpo_stats
         for field, keys in [("pool", ("lua", "anchor", "selfplay", *drill_opponents)), ("oppCharId", range(20))]:
@@ -2032,6 +2120,15 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                     result["episodes"] += 1
                     result["wins"] += item["winner"] == "neural_p1"
             behavior_stats["rivalResults"] = rival_results
+            if getattr(args, "full_match_frames", None):
+                full_matches = [item for item in completed if item.get("roundWins")]
+                behavior_stats["fullMatches"] = {
+                    "completed": sum(max(item["roundWins"]) == 2 for item in full_matches),
+                    "frameCapped": sum(max(item["roundWins"]) < 2 for item in full_matches),
+                    "macroStepsInFinishedEpisodes": sum(item["macroSteps"] for item in full_matches),
+                    "byPool": {name: sum(item["pool"] == name for item in full_matches)
+                               for name in ("lua", "human-bc", "anchor", "selfplay")},
+                }
             stats["behavior"] = behavior_stats
         row = metrics.append(stats, selected_update if best_state else update,
                              elapsed_before + time.perf_counter() - run_start)
@@ -2069,7 +2166,7 @@ def parity_sample(meta, folder=None):
     if meta.get("macro_mode") == "generic" and folder is None:
         version = "v3-" if meta.get("macro_schema") == GENERIC_MACRO_V3_SCHEMA else ""
         folder = ROOT / "output/ml-data" / f'generic-macro-{version}{meta["char_id"]}'
-    default_folders = {MACRO_V4_ENV_DIM: MACRO_V4_SCHEMA, 102: "youmu-allchar-macro-v3", 91: "youmu-allchar-macro-v1"}
+    default_folders = {MACRO_V5_ENV_DIM: MACRO_V5_SCHEMA, MACRO_V4_ENV_DIM: MACRO_V4_SCHEMA, 102: "youmu-allchar-macro-v3", 91: "youmu-allchar-macro-v1"}
     folder = folder or ROOT / "output/ml-data" / default_folders.get(env_dim, "youmu-mirror-macro-v2")
     own = np.fromfile(folder / "self.f32", dtype="<f4", count=64 * self_dim).reshape(-1, self_dim)
     env = np.fromfile(folder / "env.f32", dtype="<f4", count=64 * env_dim).reshape(-1, env_dim)
@@ -2099,14 +2196,14 @@ def prepare_training(args, device):
         raise ValueError("Choose a matching generic BC checkpoint for --p1-char")
     else:
         args.p1_char = None
-    legacy_widths = ((SELF_DIM, ENV_DIM), (SELF_DIM, 91), (100, 102), (MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM))
+    legacy_widths = ((SELF_DIM, ENV_DIM), (SELF_DIM, 91), (100, 102), *(dims[1:] for dims in YOUMU_CARD_SCHEMAS.values()))
     if ckpt.get("arch") != "gru_macro" or (not generic_v3 and widths not in legacy_widths) or ckpt["delay_buckets"] != DELAYS:
         raise ValueError("Expected a supported Macro BC checkpoint with standard delay buckets")
     if (ckpt["env_dim"] == 102) != (ckpt.get("macro_schema") == "youmu-allchar-macro-v3"):
         raise ValueError("Macro V3 schema and observation widths disagree")
-    v4 = schema == MACRO_V4_SCHEMA
-    if (ckpt["env_dim"] == MACRO_V4_ENV_DIM) != v4 or (feature_version == 4) != v4:
-        raise ValueError("Macro V4 schema and observation widths disagree")
+    for name, (version, own_width, env_width) in YOUMU_CARD_SCHEMAS.items():
+        if (widths == (own_width, env_width)) != (schema == name) or (feature_version == version) != (schema == name):
+            raise ValueError(f"Macro V{version} schema and observation widths disagree")
     if has_card_tokens(ckpt) and (ckpt.get("card_vocab_size"), ckpt.get("hand_slots"), ckpt.get("card_embed_dim")) != (
             CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM):
         raise ValueError("Invalid macro checkpoint card metadata")
@@ -2125,11 +2222,12 @@ def prepare_training(args, device):
     bc_json = (args.bc_json or args.bc_ckpt.with_suffix(".json")).resolve()
     if not bc_json.is_file():
         raise FileNotFoundError(f"Self-play seed policy JSON missing: {bc_json}")
-    args.all_chars = meta["env_dim"] in (91, 102, MACRO_V4_ENV_DIM)
-    args.macro_v4 = v4
+    args.all_chars = meta["env_dim"] in (91, 102, MACRO_V4_ENV_DIM, MACRO_V5_ENV_DIM)
+    args.macro_v4 = schema == MACRO_V4_SCHEMA
+    args.macro_v5 = schema == MACRO_V5_SCHEMA
     if args.p1_char is not None and args.out_tag is None:
         args.out_tag = f"generic_{args.p1_char}_ppo_macro" + ("_v3" if generic_v3 else "")
-    default_tags = {MACRO_V4_ENV_DIM: "ppo_allchar_macro_v4", 102: "ppo_allchar_macro_v3", 91: "ppo_allchar_macro_v2"}
+    default_tags = {MACRO_V5_ENV_DIM: "ppo_allchar_macro_v5", MACRO_V4_ENV_DIM: "ppo_allchar_macro_v4", 102: "ppo_allchar_macro_v3", 91: "ppo_allchar_macro_v2"}
     args.out_tag = args.out_tag or default_tags.get(meta["env_dim"], "ppo_macro_v1")
     args.model_stem = args.out_tag if args.p1_char is not None or args.out_tag.startswith("youmu_") else f"youmu_{args.out_tag}"
     pool = Opponents(args, bc_json)
@@ -2164,12 +2262,12 @@ def run_workers(args, device, stop, meta, actor, critic, ref, pool, end_update, 
     with TrainingMetrics(args.out_dir / f"{stem}_metrics.json") as metrics:
         try:
             worker_args = [str(args.envs_per_worker), str(meta["env_dim"]),
-                           str(meta.get("myon_delivery_gate", meta["env_dim"] in (102, MACRO_V4_ENV_DIM))).lower(),
+                           str(meta.get("myon_delivery_gate", meta["env_dim"] in (102, MACRO_V4_ENV_DIM, MACRO_V5_ENV_DIM))).lower(),
                            "--chars", worker_chars, "--pipeline-telemetry",
                            *(["--behavior-telemetry"] if behavior else []),
                            *(["--p1-char", str(args.p1_char)] if args.p1_char is not None else []),
-                           *(["--macro-schema", GENERIC_MACRO_V3_SCHEMA]
-                             if meta.get("macro_schema") == GENERIC_MACRO_V3_SCHEMA else [])]
+                           *(["--macro-schema", meta["macro_schema"]]
+                             if meta.get("macro_schema") in (GENERIC_MACRO_V3_SCHEMA, MACRO_V5_SCHEMA) else [])]
             command = node_worker_command(args)
             def start_worker(arguments):
                 return subprocess.Popen([*command, *arguments], cwd=ROOT, stdin=subprocess.PIPE,
@@ -2186,7 +2284,10 @@ def run_workers(args, device, stop, meta, actor, critic, ref, pool, end_update, 
                 if "--behavior-telemetry" in grouped_args:
                     grouped_args.remove("--behavior-telemetry")
                 if threaded:
-                    preload = [("pool", str(args.grpo_pool.resolve()), {"grpo": True})]
+                    options = {"grpo": True}
+                    if args.grpo_pool_sha256 is not None:
+                        options["verifiedSha256"] = args.grpo_pool_sha256
+                    preload = [("pool", str(args.grpo_pool.resolve()), options)]
                     grouped_args = ["1", *grouped_args, "--preload", json.dumps(preload)]
                 grouped_host = start_worker(grouped_args)
                 grouped_thread_pool = MacroThreadPool(grouped_host, 1) if threaded else None

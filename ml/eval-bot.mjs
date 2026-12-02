@@ -163,7 +163,7 @@ export async function main(argv = process.argv.slice(2)) {
     const economy = spiritSummary(matchResults);
     const {fightingFrames} = economy;
     const summary = {mode:'bo3', model:portablePath(args.model), opponent, p1Char, oppChar,
-      ...(policy.v4 ? {featureVersion, macroSchema:policy.macroSchema, myonDeliveryGate:policy.myonDeliveryGate} : {}),
+      ...(policy.v4 || policy.v5 ? {featureVersion, macroSchema:policy.macroSchema, myonDeliveryGate:policy.myonDeliveryGate} : {}),
       difficulty:oppPolicy ? null : args.difficulty, deckMode:args.deck, decks, matches:args.matches,
       completeMatches:matchResults.length, wins:sum(r=>Number(r.win)), seed:args.seed, temp:args.temp,
       oppTemp:args.oppTemp, oppBtnTemp:args.oppBtnTemp, maxFramesPerRound:args.maxFrames,
@@ -283,7 +283,7 @@ export async function main(argv = process.argv.slice(2)) {
     difficulty: oppPolicy ? null : args.difficulty,
     version: policy.version,
     featureVersion,
-    ...(policy.v3 || policy.v4 ? {macroSchema:policy.macroSchema, myonDeliveryGate:policy.myonDeliveryGate} : {}),
+    ...(policy.v3 || policy.v4 || policy.v5 ? {macroSchema:policy.macroSchema, myonDeliveryGate:policy.myonDeliveryGate} : {}),
     deckMode: args.p1Deck !== undefined ? 'custom' : decks[0].length ? 'default' : 'empty',
     decks,
     delayFrames: policy.delay,

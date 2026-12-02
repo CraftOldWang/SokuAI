@@ -9,6 +9,7 @@ REWARD_KEYS = (
     "limit100", "comboDrop", "techCatch", "punish", "guardCrush", "spiritDamage",
     "counterHit", "escapeCatch", "graze", "wastedSpell", "block", "counterTaken",
     "uncoveredCharge", "gapless236b", "gapped236",
+    "chargedGuardCrush", "ordinaryGuardCrush", "limit100SpiritWaste", "remiliaReboundPunish", "remiliaReboundMiss",
 )
 COUNTER_KEYS = (
     "totalMacros", "completed", "interrupted", "invalidCancel", "charged3ATotal",
@@ -17,7 +18,8 @@ COUNTER_KEYS = (
     "fightingFrames", "lowSpiritFlightFrames",
     "clone602Casts", "clone602ActiveFrames", "clone602Damage", "clone602GuardCrushes",
     "clone605Casts", "clone605ActiveFrames", "clone605Damage", "clone605GuardCrushes",
-    "airJ6cContacts",
+    "airJ6cContacts", "charged6ATotal", "uncoveredCharged6A", "chargedGuardCrush", "ordinaryGuardCrush",
+    "limit100SpiritWaste", "remiliaReboundPunish", "remiliaReboundMiss", "spell603_604Whiffs",
 )
 BUCKETS = ("other", "lua", "anchor", "selfplay", "human-bc", "defense-sparring",
            "always-tech", "tech_reactive", "iron_turtle", "remilia_22b", "easy", "normal", "hard", "super", "human")

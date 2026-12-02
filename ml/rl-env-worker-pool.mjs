@@ -2,6 +2,7 @@ import { Worker } from 'node:worker_threads';
 import { loadMatchAssets } from '../battle/engine.mjs';
 import { loadSharedTrainingPool } from '../analysis/pressure/training-snapshot-pool.mjs';
 import { loadSharedModelSource, readPolicyWeights } from './policy-runtime.mjs';
+import { ENV_DIM_V2, GENERIC_MACRO_ENV_DIM, MACRO_V5_ENV_DIM, MACRO_V5_SCHEMA } from './features.mjs';
 import { readBinaryPackets } from './read-binary-packets.mjs';
 
 // Each message has a little-endian uint32 worker ID and payload length.
@@ -14,8 +15,12 @@ if (!Number.isSafeInteger(count) || count < 1 || count >= closeId) throw Error('
 const preloadFlag = argv.indexOf('--preload');
 const preload = preloadFlag === -1 ? [] : JSON.parse(argv.splice(preloadFlag, 2)[1]);
 const charFlag = argv.indexOf('--chars');
+const schemaFlag = argv.indexOf('--macro-schema');
+const defaultEnvDim = schemaFlag !== -1 && argv[schemaFlag + 1] === MACRO_V5_SCHEMA ? MACRO_V5_ENV_DIM :
+  argv.includes('--p1-char') ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2;
+const envDim = argv[1] && !argv[1].startsWith('--') ? Number(argv[1]) : defaultEnvDim;
 const chars = charFlag !== -1 ? argv[charFlag + 1]?.split(',').map(Number) :
-  Number(argv[1] ?? (argv.includes('--p1-char') ? 91 : 71)) === 71 ? [5] :
+  envDim === ENV_DIM_V2 ? [5] :
     Array.from({length:20}, (_, i) => i);
 const assets = await loadMatchAssets(chars);
 const models = new Map(), pools = new Map();
