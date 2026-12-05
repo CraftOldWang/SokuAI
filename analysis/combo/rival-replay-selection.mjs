@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readSplit, highRoot, output, readJson, sha256 } from './split.mjs';
@@ -90,9 +90,10 @@ export async function readRivalSelection(path, charId) {
     assert.deepEqual(identity(row), identity(original), row.id);
     const file = resolve(dirname(path), row.file);
     assert.equal(file, resolve(dirname(sourcePath(row.source)), original.file));
+    if (overlaps(row)) continue;
+    assert.equal((await stat(file)).size,row.bytes,row.id);
     const digest = sha256(await readFile(file));
     assert.equal(row.sha256, digest, row.id);
-    if (overlaps(row)) continue;
     assert.ok(!byId.has(row.id) && !hashes.has(digest), 'Duplicate eligible replay ' + row.id);
     const entry = {...row, file, eligibleSides:eligibleSides(row, charId)};
     byId.set(row.id, entry);

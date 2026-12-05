@@ -374,7 +374,9 @@ export async function selectCharacterReplays(args) {
   }
   const fileOf = row => resolve(dirname(args.manifest), row.file);
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-  const heldHashes = new Set(await Promise.all(heldRows.map(async row => digest(await readFile(fileOf(row))))));
+  // Size also excludes renamed byte-identical copies before the first payload read.
+  if (heldRows.length) heldSizes = new Set(heldRows.map(row => row.bytes));
+  const heldHashes = new Set(heldRows.map(row => row.sha256).filter(Boolean));
   const selected = [], seen = new Set();
   for (const row of rows) {
     const sides = [0, 1].filter(side => {

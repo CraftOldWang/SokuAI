@@ -1,6 +1,7 @@
 import { chargeNormal, pressureOutcomes, rewardIndex } from './behavior-telemetry.mjs';
 import { cloneSpell, crush, guard, hitstun, spellAction, spellWindows } from './youmu-combat-audit.mjs';
 import { hasCoverShot } from './myon.mjs';
+export {normalMatchReward, normalRewardTable, rewardProfiles} from './normal-match-reward.mjs';
 
 // Engine block costs belong to the victim. Hit and counterHit belong to
 // the attacker; hit.actionId is the victim's action before hitstun.
@@ -10,7 +11,7 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     remiliaReboundPunish:Infinity, remiliaReboundMiss:Infinity};
   if (coefficients.block) limits.block = 30;
   if (coefficients.counterTaken) limits.counterTaken = 5;
-  for (const key of ['uncoveredCharge','gapless236b','gapped236']) if (coefficients[key]) limits[key] = Infinity;
+  for (const key of ['uncoveredCharge','gapless236b','gapped236','rawChargeAttempt','rawAttackSpell']) if (coefficients[key]) limits[key] = Infinity;
   const totals = Object.fromEntries(Object.keys(limits).map(key => [key,0]));
   const splitCrush = coefficients.chargedGuardCrush != null;
   const outcomes = pressureOutcomes(side, key => {
@@ -29,9 +30,11 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     const cost = selected?.id === cardId ? selected.cost : data?.cardTable(p.characterId)?.get(cardId)?.cost;
     cast.costScale = cost >= 1 && cost <= 5 ? cost / 5 : 1;
   }, cast => {
-    if (!cast.effective) add('wastedSpell',1,-cast.costScale * (cast.blocked ? .65 : 1));
-  });
-  const links = coefficients.uncoveredCharge || coefficients.gapless236b || coefficients.gapped236
+    const raw = coefficients.rawAttackSpell && cast.characterId === 5 && [603,604].includes(cast.id) && !cast.confirmed;
+    if (raw) add('rawAttackSpell',1,cast.trueHit ? -.25 : -1);
+    if (!cast.effective) add('wastedSpell',1,-cast.costScale * (cast.blocked && !raw ? .65 : 1));
+  }, data);
+  const links = coefficients.rawChargeAttempt || coefficients.uncoveredCharge || coefficients.gapless236b || coefficients.gapped236
     ? pressureLinks(side, add, coefficients) : null;
   function add(key, amount, scale = 1, share = key, coefficient = coefficients[key]) {
     const n = Math.min(Math.max(amount,0),Math.max(0,limits[key]-totals[key]));
@@ -72,6 +75,8 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     spells.frame(before, after, terminal);
     links?.frame(before, after, terminal);
     if (terminal) grazed.clear();
+  }, finishEpisode() {
+    if (coefficients.rawAttackSpell) spells.finish();
   }, take() {
     if (pendingBlock) add('block',1);
     pendingBlock = false;
@@ -93,19 +98,22 @@ function pressureLinks(side, add, coefficients) {
       const id = p.actionId, previous = old.actionId;
       if (p.characterId !== 5) { events.length = 0; return; }
       const covered = () => after.objectManagers?.[side] && hasCoverShot(after,side);
-      if (coefficients.uncoveredCharge && chargeNormal(id) && (id !== previous || !charge)) {
+      if ((coefficients.rawChargeAttempt || coefficients.uncoveredCharge) && chargeNormal(id) && (id !== previous || !charge)) {
         charge = {id, covered:covered(), charged:false, success:false};
       }
       if (charge) {
         charge.charged ||= id === charge.id && p.sequenceId === 1 || previous === charge.id && old.sequenceId === 1;
-        charge.interruptedCharge ||= id === charge.id && p.currentFrame >= 3 && p.mem?.[2036] && (p.prevWord & 16);
+        if (charge.charged && !charge.attemptScored) {
+          charge.attemptScored = true;
+          if (coefficients.rawChargeAttempt && !charge.covered && !covered()) add('rawChargeAttempt',1,-1);
+        }
         charge.covered ||= covered();
         charge.success ||= events.some(e => e.actionId === charge.id &&
           (e.kind === 'comboHit' && e.side === side && hitstun(q.actionId) ||
             e.kind === 'blockedContact' && e.side !== side && crush(q.actionId)));
         charge.blocked ||= events.some(e => e.actionId === charge.id && e.kind === 'blockedContact' && e.side !== side);
         if (id !== charge.id || terminal) {
-          if ((charge.charged || charge.interruptedCharge && hitstun(id)) && !charge.covered && !charge.success &&
+          if (coefficients.uncoveredCharge && charge.charged && !charge.covered && !charge.success &&
               !charge.blocked && id !== charge.id) {
             add('uncoveredCharge',1,-1);
           }

@@ -1,0 +1,12 @@
+{
+  "damage": {"coefficient": 0.001, "capPerSide": null},
+  "match": {"coefficient": 10, "capPerSide": 1},
+  "punish": {"coefficient": 0.15, "capPerSide": 5},
+  "counterHit": {"coefficient": 0.10, "capPerSide": 5},
+  "guardCrush": {"coefficient": 0.20, "capPerSide": 3},
+  "spiritDamage": {"coefficient": 0.00025, "capPerSide": 1000},
+  "limit100": {"coefficient": 0.20, "capPerSide": 3},
+  "comboDrop": {"coefficient": -0.08, "capPerSide": 3},
+  "lowSpiritFlight": {"coefficient": -0.002, "capPerSide": 100, "profile": "clean_v2"},
+  "rawSpellWhiff": {"coefficient": -0.25, "capPerSide": 3, "profile": "clean_v2"}
+}

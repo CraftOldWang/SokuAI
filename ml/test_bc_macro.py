@@ -76,6 +76,23 @@ class PinnedBatchesTest(unittest.TestCase):
         self.assertFalse(any(t.name.startswith("bc-prefetch") for t in threading.enumerate()))
         torch.testing.assert_close(batch[0][0, 0].cpu(), torch.from_numpy(self.data.arrays[0][0]))
 
+    def test_extra_feature_batch_normalization(self):
+        self.data.metadata = {}
+        original = self.data.arrays
+        normalized = []
+        for side, array in zip(("self", "env"), original[:2]):
+            mean = array.mean(axis=0)
+            std = np.maximum(array.std(axis=0), 1e-3)
+            self.data.metadata.update({f"{side}_mean": mean, f"{side}_std": std})
+            normalized.append((array - mean) / std)
+        self.data.arrays = (*normalized, *original[2:])
+        expected = [tuple(t.cpu() for t in batch[:2]) for batch in self.data.batches(self.windows, self.args, self.device)]
+        self.data.arrays = original
+        self.data.mmap_features = True
+        for batch, want in zip(self.data.batches(self.windows, self.args, self.device), expected, strict=True):
+            for actual, reference in zip(batch[:2], want):
+                torch.testing.assert_close(actual.cpu(), reference, rtol=1e-6, atol=1e-6)
+
     def test_producer_exception_propagates_unchanged(self):
         failure = ValueError("gather failed on the second batch")
         original = np.take

@@ -8,7 +8,7 @@ export const rewardKeys = [
   'limit100', 'comboDrop', 'techCatch', 'punish', 'guardCrush', 'spiritDamage',
   'counterHit', 'escapeCatch', 'graze', 'wastedSpell', 'block', 'counterTaken',
   'uncoveredCharge', 'gapless236b', 'gapped236',
-  'chargedGuardCrush', 'ordinaryGuardCrush', 'limit100SpiritWaste', 'remiliaReboundPunish', 'remiliaReboundMiss',
+  'chargedGuardCrush', 'ordinaryGuardCrush', 'limit100SpiritWaste', 'remiliaReboundPunish', 'remiliaReboundMiss', 'rawAttackSpell', 'rawChargeAttempt',
 ];
 export const rewardIndex = Object.fromEntries(rewardKeys.map((key, i) => [key, i]));
 export const counterKeys = [
@@ -19,7 +19,7 @@ export const counterKeys = [
   'clone602Casts', 'clone602ActiveFrames', 'clone602Damage', 'clone602GuardCrushes',
   'clone605Casts', 'clone605ActiveFrames', 'clone605Damage', 'clone605GuardCrushes',
   'airJ6cContacts', 'charged6ATotal', 'uncoveredCharged6A', 'chargedGuardCrush', 'ordinaryGuardCrush',
-  'limit100SpiritWaste', 'remiliaReboundPunish', 'remiliaReboundMiss', 'spell603_604Whiffs',
+  'limit100SpiritWaste', 'remiliaReboundPunish', 'remiliaReboundMiss', 'spell603_604Whiffs', 'spell603_604Confirmed', 'spell603_604TrueHit', 'spell603_604GuardCrush',
 ];
 const C = Object.fromEntries(counterKeys.map((key, i) => [key, i]));
 const buckets = ['other', 'lua', 'anchor', 'selfplay', 'human-bc', 'defense-sparring',
@@ -105,7 +105,7 @@ export function pressureOutcomes(side, report) {
 }
 
 export class BehaviorObserver {
-  constructor(totals, side, youmu) {
+  constructor(totals, side, youmu, data) {
     this.totals = totals;
     this.side = side;
     this.youmu = youmu;
@@ -115,10 +115,15 @@ export class BehaviorObserver {
     this.uncoveredStart = false;
     this.outcomes = pressureOutcomes(side, key => this.totals[C[key]]++);
     this.cloneFrame = cloneWindows(side, (id, field, amount) => this.totals[C[`clone${id}${field}`]] += amount);
-    this.spells = spellWindows(side, spell, () => this.totals[C.spell603_604Total]++, cast => {
+    this.spells = spellWindows(side, spell, cast => {
+      this.totals[C.spell603_604Total]++;
+      this.totals[C.spell603_604Confirmed] += Number(cast.confirmed);
+    }, cast => {
+      this.totals[C.spell603_604TrueHit] += Number(cast.trueHit);
+      this.totals[C.spell603_604GuardCrush] += Number(cast.guardCrush);
       if (!cast.blocked && !cast.effective) this.totals[C.spell603_604Whiffs]++;
       if (cast.chip && !cast.effective) this.totals[C.spell603_604ChipOnly]++;
-    });
+    }, data);
     this.blockedAction = this.link = this.linkAge = 0;
     this.gap = this.contact = this.executionInterrupted = false;
     this.contactAction = 0;

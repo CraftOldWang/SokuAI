@@ -10,6 +10,28 @@ from render_dashboard import render_dashboard
 
 
 class DashboardTest(unittest.TestCase):
+    def test_published_models_and_bc_selection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            models = root / "model files"
+            models.mkdir()
+            (models / "youmu_ppo_metrics.json").write_text('{"updates":[]}')
+            bc = models / "youmu_bc_metrics.json"
+            bc.write_text(json.dumps({"bestEpoch": 2, "bestValMetrics": {"macro_top1": .75},
+                                      "epochs": [{"epoch": 1}, {"epoch": 2}]}))
+            model = models / "youmu_bc.json"
+            model.write_text("{}")
+            kwargs = dict(additional_metrics=[bc], published_models=[model], out_dir=root)
+            with self.assertRaises(FileNotFoundError):
+                render_dashboard("ppo", models, **kwargs)
+            model.with_suffix(".bin").write_bytes(b"x")
+            doc = render_dashboard("ppo", models, **kwargs)
+        self.assertIn('href="model%20files/youmu_bc.bin"', doc)
+        changes = json.loads(re.search(r'id="static-runs"[^>]*>(.*?)</script>', doc, re.S)[1])
+        self.assertEqual(changes["youmu_bc"]["arch"], "bc_macro")
+        self.assertEqual([row["update"] for row in changes["youmu_bc"]["updates"]], [1, 2])
+        self.assertIn("75.00%", changes["youmu_bc"]["cards"])
+
     def test_behavior_charts_support_mixed_records(self):
         rows = [{"update": 1}, {"update": 2, "behavior": {}}, {"update": 3, "behavior": {
             "byOpponent": {"5:normal": {"winRate": .5, "maskedEntropyNorm": .6,

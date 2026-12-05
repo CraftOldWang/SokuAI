@@ -34,7 +34,7 @@ const youmuAttacks = new Map([
 ]);
 for (let id = 320; id <= 329; id++) youmuAttacks.set(id, 28);
 
-function runtime(initial, side, data, schema) {
+function runtime(initial, side, data, schema, defensePlanVersion) {
   const charId = initial.players[side].characterId;
   const info = schemas[schema];
   if (!info) throw RangeError('Unsupported macro schema ' + schema);
@@ -43,7 +43,7 @@ function runtime(initial, side, data, schema) {
   if (v4 && charId !== 5) throw RangeError('Youmu macro requires Youmu (5)');
   const impl = v4 ? youmu : generic;
   const advanceOptions = v4 ? {} : genericAdvanceOptions;
-  const options = { side, data, charId, macroSchema: schema, actionable: true, v3: v4, v4, v5,
+  const options = { side, data, charId, defensePlanVersion, macroSchema: schema, actionable: true, v3: v4, v4, v5,
     exactHold: true, myonDeliveryGate: v4, holdCadence: DEFAULT_HOLD_CADENCE, advanceOptions };
   return { impl, options, advanceOptions, info, side, data };
 }
@@ -107,7 +107,7 @@ function runDecision(rt, node, masks, macroId, delayBucket, endFrame, clock) {
 export function replayMacroTrajectory(options, decisions, { recordRows = true } = {}) {
   const { state, side = 0, data, kind = openingKind(state, side), maxFrames = 420 } = options;
   const schema = options.schema ?? (state.players[side].characterId === 5 ? MACRO_V4_SCHEMA : GENERIC_MACRO_V3_SCHEMA);
-  const rt = runtime(state, side, data, schema);
+  const rt = runtime(state, side, data, schema, options.defensePlanVersion);
   const clock = rt.options.v4 ? youmu.createCancelClock() : null;
   let node = { state, combat: initialCombat(state, side, kind) };
   const rows = [], entries = [];
@@ -212,7 +212,7 @@ export async function mapCleistaRoute(options, route) {
   const prepared = options.prepared ?? await prepareCleistaSearch(options);
   const { state, side, data, kind } = prepared;
   const schema = options.schema ?? (state.players[side].characterId === 5 ? MACRO_V4_SCHEMA : GENERIC_MACRO_V3_SCHEMA);
-  const rt = runtime(state, side, data, schema);
+  const rt = runtime(state, side, data, schema, options.defensePlanVersion);
   const endFrame = state.frame + (options.maxFrames ?? 420);
   const { expected, steps } = referenceSteps(prepared, route);
   const moveTable = rt.impl === generic ? generic.genericMoveTable(state, side, rt.options) : null;
@@ -291,7 +291,7 @@ const columns = {
 };
 
 export async function exportCleistaDemos(outDir, demos, {
-  schema = demos[0]?.schema, valGroups = 1, audit,
+  schema = demos[0]?.schema, valGroups = 1, audit, trimTrailingWaits = false,
 } = {}) {
   const info = schemas[schema];
   if (endianness() !== 'LE' || !info || !demos.length) throw Error('Expected nonempty little-endian macro demos');
@@ -309,7 +309,8 @@ export async function exportCleistaDemos(outDir, demos, {
     const firstMove = demo.rows.findIndex(isMove);
     const lastMove = demo.rows.findLastIndex(isMove);
     if (firstMove === -1) throw Error('Demo has no combo decision at ' + anchorId);
-    for (const [index, row] of demo.rows.entries()) {
+    const trainingRows = trimTrailingWaits ? demo.rows.slice(0,lastMove+1) : demo.rows;
+    for (const [index, row] of trainingRows.entries()) {
       const m = row.target & 255, b = row.target >> 8, bits = row.delayMask[m];
       if (!legal(row, m, b) || !Number.isInteger(row.dt) || row.dt < 1 || row.dt > 65535 ||
         row.flags < 0 || row.flags > 7 || row.self.length !== info.selfDim || row.env.length !== info.envDim ||
@@ -331,9 +332,12 @@ export async function exportCleistaDemos(outDir, demos, {
     if (oldGroup !== undefined && oldGroup !== group) throw Error('Replay crosses opponent groups');
     replayGroups.set(replayId, group);
     perspectives.add(JSON.stringify([replayId, side]));
-    episodes.push({ start, length: demo.rows.length, frames, replayId, group, side, round, oppChar, valid,
-      outOfRange: demo.rows.filter(row => row.actions[1] < 0 || row.actions[1] > 1023).length });
-    summaries.push({ anchorId, tag, replayId, group, side, round, sha256, cleistaRoute: expected, decisions,
+    episodes.push({ start, length: trainingRows.length, frames, replayId, group, side, round, oppChar, valid,
+      outOfRange: trainingRows.filter(row => row.actions[1] < 0 || row.actions[1] > 1023).length });
+    summaries.push({ anchorId, tag, replayId, group, side, round, sha256, cleistaRoute: expected,
+      ...(charId === 5 ? {defensePlanVersion:demo.defensePlanVersion ?? 2} : {}),
+      decisions: trimTrailingWaits ? decisions.slice(0,lastMove+1) : decisions,
+      ...(trimTrailingWaits ? {settleWaits: decisions.length-lastMove-1} : {}),
       damage, hits, limit, spiritSpent, meterSpent, knockdown, kind, timingRobustness });
   }
   const groups = new Set(replayGroups.values());

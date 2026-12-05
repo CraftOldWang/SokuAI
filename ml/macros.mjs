@@ -1,3 +1,4 @@
+import { youmuReplayPlan } from './macro-timeline.mjs';
 import { deliveryAllowed, MYON_FEATURES, writeMyonFeatures } from './myon.mjs';
 import { loadDefaultMacroMatchData } from './macro-match-data.mjs';
 import { canCycleCardNow, canScheduleCardCycle, MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './features.mjs';
@@ -180,7 +181,8 @@ function createScratch() {
   return {
     flags: new Uint8Array(TIMELINE), locks: new Int16Array(TIMELINE), poses: new Uint8Array(TIMELINE),
     sequences: new Uint16Array(TIMELINE), spirit: new Int16Array(TIMELINE),
-    words: new Uint16Array(5), accepted: new Int8Array(DELAY_COUNT),
+    // A guard-held forecast can wait 180 wall frames during spell stop.
+    words: new Uint16Array(5), accepted: new Int16Array(DELAY_COUNT),
     planWords: new Uint16Array(DELAY_COUNT * 5), lengths: new Uint8Array(DELAY_COUNT),
     expected: new Int16Array(DELAY_COUNT),
   };
@@ -244,7 +246,7 @@ function recoveryBoundary(p, ground) {
     ground && id >= 300 && AIR_NORMAL.includes(id) || !ground && canLandWithin(p,1) && p.speedY < 0;
 }
 
-function prepare(state, side, data, ctx, actionable = false, advanceOptions, v4 = false) {
+function prepare(state, side, data, ctx, actionable = false, advanceOptions, v4 = false, defensePlanVersion = 2) {
   const p = state.players[side], opp = state.players[1 - side];
   ctx.p = p;
   ctx.side = side;
@@ -267,6 +269,7 @@ function prepare(state, side, data, ctx, actionable = false, advanceOptions, v4 
   ctx.charge = actionable ? meaningfulCharge(p) : chargeButton(p);
   ctx.actionable = actionable;
   ctx.v4 = v4;
+  ctx.defensePlanVersion = defensePlanVersion;
   ctx.timeline = ctx.fighting ? fillTimeline(ctx) : 0;
   ctx.airMoves = p.airDashCount < (ctx.weather === 10 ? 3 : 2) && !(p.speedY > 0 && p.positionY <= 100);
   ctx.hand = p.hand.cards;
@@ -726,6 +729,22 @@ function compileInstant(ctx, macro) {
 
 function compile(ctx, macro, myonDeliveryGate) {
   ctx.instant = false;
+  ctx.replayPlan = null;
+  const cardHeld = ctx.p.inputData.keyInput.spellcard || ctx.p.inputData.bufferedKeyInput.spellcard;
+  if (ctx.v4 && ctx.defensePlanVersion >= 2 && (ctx.guard && (macro >= 8 && macro <= 10 || macro >= 21 && macro <= 24) ||
+      ctx.skillCard && macro === 54 || ctx.card >= 0 && cardHeld && macro === 51)) {
+    const plan = youmuReplayPlan(ctx.state, ctx.side, ctx.data, macro);
+    if (!plan) return false;
+    ctx.replayPlan = plan;
+    ctx.accepted.fill(-1);
+    for (const [bucket, command] of plan.row.entries()) {
+      if (!command) continue;
+      ctx.accepted[bucket] = command.wait;
+      ctx.expected[bucket] = command.expected;
+      ctx.lengths[bucket] = 0;
+    }
+    return true;
+  }
   if (macro === 52 && ctx.v4) {
     if (!canPlanCardCycle(ctx.state, ctx.side)) return false;
     ctx.accepted.fill(-1);
@@ -771,7 +790,7 @@ export function extractMacroMasks(state, side, options = {}) {
   macroMask[0] = delayMask[0] = 1;
   const v4 = options.v4 || options.v5;
   const ctx = prepare(state, side, options.data ?? defaultData, shared,
-    options.actionable ?? (options.v3 || v4), options.advanceOptions, v4);
+    options.actionable ?? (options.v3 || v4), options.advanceOptions, v4, options.defensePlanVersion);
   let isCancelContext = false;
   let legalMacroCount = 1;
   if (ctx.fighting) {
@@ -788,7 +807,7 @@ export function extractMacroMasks(state, side, options = {}) {
       for (let bucket = 0; bucket < DELAY_COUNT; bucket++) {
         if (ctx.accepted[bucket] >= 0) delayMask[macro] |= 1 << bucket;
       }
-      if (ctx.cancel && macro !== 52) isCancelContext = true;
+      if (ctx.cancel && macro !== 52 || ctx.replayPlan?.cancel) isCancelContext = true;
     }
   }
   const masks = { macroMask, delayMask, isCancelContext, legalMacroCount };
@@ -809,7 +828,7 @@ const EMPTY_OUTCOME = { active: false, macroId: null, delayBucket: 0, elapsedFra
   committed: false, interrupted: false, interruptReason: null };
 
 export function createMacroExecutor({ side, holdCadence = DEFAULT_HOLD_CADENCE, data = defaultData,
-  v5 = false, v4 = v5, v3 = v4, actionable = v3, myonDeliveryGate = v3, exactHold = true, advanceOptions }) {
+  v5 = false, v4 = v5, v3 = v4, actionable = v3, myonDeliveryGate = v3, exactHold = true, advanceOptions, defensePlanVersion }) {
   if (side !== 0 && side !== 1) throw new RangeError('side must be 0 or 1');
   if (!Number.isInteger(holdCadence) || holdCadence < 1) throw new RangeError('holdCadence must be positive');
   const scratch = createScratch();
@@ -901,7 +920,7 @@ export function createMacroExecutor({ side, holdCadence = DEFAULT_HOLD_CADENCE, 
       throw new RangeError('Unknown macro ID or delay offset');
     }
     if (plan) throw new Error('A macro is already active');
-    const ctx = prepare(state, side, data, scratch, actionable, advanceOptions, v4);
+    const ctx = prepare(state, side, data, scratch, actionable, advanceOptions, v4, defensePlanVersion);
     const hold = holdAllowed(ctx, macroId);
     const legal = hold ? bucket === 0 : ctx.fighting && !isHold(macroId) &&
       compile(ctx, macroId, myonDeliveryGate) && ctx.accepted[bucket] >= 0;
@@ -914,6 +933,7 @@ export function createMacroExecutor({ side, holdCadence = DEFAULT_HOLD_CADENCE, 
       awaitAirAttack: hold && exactHold && isJumpStartup(ctx.id) && !airAttackOpen(ctx),
       startedPrefix: false, words: [], acceptAt: 0, card: null, handSize: ctx.hand.length, dashStart: false, instant: false };
     if (!hold) {
+      plan.command = ctx.replayPlan?.row[bucket];
       plan.expected = ctx.expected[bucket];
       plan.acceptAt = ctx.accepted[bucket];
       plan.words = Array.from(ctx.planWords.subarray(bucket * 5, bucket * 5 + ctx.lengths[bucket]));
@@ -959,6 +979,13 @@ export function createMacroExecutor({ side, holdCadence = DEFAULT_HOLD_CADENCE, 
     if (macro >= 25 && macro <= 27 && GROUND_TECH(p.actionId)) {
       plan.triggered = true;
       return (word = world(plan.words.at(-1), p.direction));
+    }
+    if (plan.command) {
+      const {wait, waitWord, words} = plan.command;
+      if (plan.elapsed < wait) return (word = waitWord ?? 0);
+      const index = plan.elapsed - wait;
+      plan.triggered = index === words.length - 1;
+      return (word = words[index] ?? 0);
     }
     if (plan.instant) {
       plan.triggered = true;

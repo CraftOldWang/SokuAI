@@ -314,10 +314,11 @@ test('high-Elo replay masks, delay buckets and live words match the step oracle'
   const { genericAdvanceOptions } = await import('./generic-macro-timeline.mjs');
   const corpus = new URL('../output/external-replays/soku-top10-high/', import.meta.url);
   const manifest = JSON.parse(await readFile(new URL('manifest.json', corpus)));
+  const fence = await (await import('../analysis/pressure/grpo-snapshot-pool.mjs')).protectedReplayIndex();
   const totals = { frames: 0, entries: 0, cancelFrames: 0, cancelLegal: 0, plans: 0, words: 0, committed: 0,
     oracleMs: 0, optimizedMs: 0, inheritedInterrupts: {}, replayWords: 0, replayCommitted: 0 };
   for (const charId of [2, 6, 7, 0]) {
-    const ranked = manifest.replays.filter(r => r.verified.ok && r.characters.includes(charId))
+    const ranked = manifest.replays.filter(r => fence.eligible(r) && r.characters.includes(charId))
       .sort((a,b) => b.ratings[b.characters.indexOf(charId)] - a.ratings[a.characters.indexOf(charId)]);
     const sets = new Set();
     for (const row of ranked) {

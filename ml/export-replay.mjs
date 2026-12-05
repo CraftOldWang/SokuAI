@@ -123,8 +123,10 @@ export async function simulate(args, replay, data, policy, opponentPolicy) {
   const macroCounts = Array(policy.macroRuntime?.MACRO_COUNT ?? 0).fill(0);
   const combatAudit = args.audit && newAudit();
   let attackCards = 0;
-  const options = economy || args.onEvent ? {stats:{event(e) {
+  let opponentDriver;
+  const options = economy || args.onEvent || args.decorateOpponent ? {stats:{event(e) {
     args.onEvent?.(e, state);
+    opponentDriver?.event?.(e);
     if (!economy) return;
     economy.event(e);
     p2Economy.event(e);
@@ -177,16 +179,19 @@ export async function simulate(args, replay, data, policy, opponentPolicy) {
 
   while (state.frame < frameLimit && !matchFinished(state)) {
     const seed = args.seed + rounds.length * 1000;
-    const p1 = createAgent(policy, {
+    const basePlayer = createAgent(policy, {
       side: 0, rng: makeRng(seed * 9973), actionRepeat: args.actionRepeat ?? (policy.arch === 'gru_macro' ? 1 : policy.actionRepeat),
       temp: args.temp, btnTemp: args.btnTemp, delayTemp: args.delayTemp, data, onMacro: args.onMacro,
     });
-    const p2 = opponentPolicy
+    const p1 = args.decoratePlayer?.(basePlayer, seed) ?? basePlayer;
+    const baseOpponent = opponentPolicy
       ? createAgent(opponentPolicy, {
         side: 1, rng: makeRng(seed * 1315423911), temp: args.oppTemp, btnTemp: args.oppBtnTemp, data,
         onMacro: args.onMacro,
       })
       : args.scriptId ? await loadGodDriver(data, args.scriptId, {seed, side: 1}) : await loadYoumuDriver(data, { seed, difficulty: args.difficulty, side: 1 });
+    opponentDriver = args.decorateOpponent?.(baseOpponent, seed);
+    const p2 = opponentDriver ?? baseOpponent;
 
     let frames = 0;
     while (state.matchState === fighting && frames < args.maxFrames && state.frame < frameLimit) {
@@ -204,7 +209,7 @@ export async function simulate(args, replay, data, policy, opponentPolicy) {
       p1.macroCounts.forEach((n,i) => { macroCounts[i] += n; });
       attackCards += p1.attackCardChoices;
     }
-    if (p2.errors?.length) throw new Error(p2.errors.join("\n"));
+    if (baseOpponent.errors?.length) throw new Error(baseOpponent.errors.join("\n"));
     rounds.push({ frames, p1Hp, p2Hp, ko, score: state.players.map(player => player.score) });
     if (!ko) {
       if (frames === args.maxFrames) stop = 'round-frame-limit';

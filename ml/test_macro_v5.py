@@ -22,6 +22,29 @@ def parity(label, measurements):
     print(f"{label}: macro {errors[0]:.9g}, delay {errors[1]:.9g}")
 
 
+def test_weighted_bc_mixes_each_source_and_repeats_only_primary():
+    from types import SimpleNamespace
+    from train_bc_macro import training_batches
+
+    class Source:
+        def __init__(self, name):
+            self.name = name
+            self.train_windows = np.array([[1, 2], [3, 2]])
+            self.val_windows = np.array([[98, 2]])
+
+        def batches(self, windows, args, device):
+            for start, _ in windows:
+                yield self.name, start
+
+    primary, a, b = map(Source, ("modern", "a", "b"))
+    args = SimpleNamespace(batch_size=1, primary_repeat=3, extra_repeat=1, extra_weight=.4)
+    from collections import Counter
+    rows = list(training_batches(primary, [a, b], args, "cpu", np.random.default_rng(7), weighted=True))
+    assert Counter((name, weight) for (name, start), _, weight in rows) == {
+        ("modern", 1.): 6, ("a", .4): 2, ("b", .4): 2}
+    assert all(start in (1, 3) and not demo for (_, start), demo, _ in rows)
+
+
 def test_replay_export_aliases(tmp_path):
     replays = tmp_path / "replays"
     replays.mkdir()
@@ -73,6 +96,22 @@ def trained(tmp_path_factory):
         "--epochs", "1", "--seq-len", "8", "--stride", "8", "--val-groups", "1",
         "--torch-threads", "1", "--device", "cpu", "--out-dir", folder)
     return folder, data, demos
+
+
+def test_primary_validation_with_classic_extra(trained, tmp_path):
+    _, primary, classic = trained
+    run(sys.executable, "ml/train_bc_macro.py", "--data", primary, "--extra-data", classic,
+        "--primary-repeat", "3", "--extra-weight", ".8", "--epochs", "1", "--seq-len", "8",
+        "--stride", "8", "--val-groups", "1", "--device", "cpu", "--torch-threads", "1",
+        "--out-dir", tmp_path)
+    report = json.loads((tmp_path / "youmu_bc_allchar_macro_v5_metrics.json").read_bytes())
+    modern = json.loads((primary / "meta.json").read_bytes())
+    extra = json.loads((classic / "meta.json").read_bytes())
+    val = set(report["valGroups"])
+    assert report["valSteps"] == sum(ep["length"] for ep in modern["episodes"] if ep["group"] in val)
+    assert report["combinedTrainSteps"] == 3 * report["trainSteps"] + sum(
+        ep["length"] for ep in extra["episodes"] if ep["group"] not in val)
+    assert "extraVal" not in report["epochs"][0] and np.isfinite(report["epochs"][0]["train_loss"])
 
 
 def test_cleista_bc_exports(trained, tmp_path, monkeypatch):

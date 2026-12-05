@@ -2,7 +2,7 @@ import { advance } from '../battle/engine.mjs';
 import { replayStepper } from '../battle/advance-frame.mjs';
 import { godDeck } from '../battle/god-ai-decks.mjs';
 import { GENERIC_MACRO_V3_SCHEMA, MACRO_V3_ENV_DIM, MACRO_V4_ENV_DIM, MACRO_V5_ENV_DIM } from './features.mjs';
-import { MAINSTREAM_YOUMU_DECKS, getMainstreamOpponentDeck, hasMainstreamOpponentDeck } from './opponent-decks.mjs';
+import { MAINSTREAM_YOUMU_DECKS, getMainstreamOpponentDeck, getModernOpponentDeck, hasMainstreamOpponentDeck } from './opponent-decks.mjs';
 import { Ha as fighting, Ma as initializeReplay } from '../battle/game-rules.mjs';
 
 export const DEFAULT_DECKS = [
@@ -20,6 +20,10 @@ export function mainstreamDeck(data, char, index = 0) {
 
 export function trainingDecks(data, envDim, opponent, config, rng, p1Char=5, genericV3=false) {
   const {p1Deck, p1DeckId, p2DeckId} = config;
+  if (config.modernDecks) {
+    if ([p1Deck,p1DeckId,p2DeckId,config.p2Deck].some(value=>value!==undefined)) throw Error('Modern training deck overrides conflict');
+    return [p1Char,opponent.char ?? 5].map(char=>getModernOpponentDeck(char,Math.floor(rng()*3)));
+  }
   if (p1Char !== 5 || genericV3) {
     const sample = char => mainstreamDeck(data, char, Math.floor(rng() * 3));
     const char = opponent.char ?? 5;
@@ -52,6 +56,22 @@ function explicitDeck(data, value, char) {
     throw Error('Expected a deck slot or 20 valid card IDs (at most four copies each)');
   }
   return cards;
+}
+
+// A replay snapshot can have already paid/discarded cards. Every visible card
+// must still fit in the original audited 20-card deck, in its original seat.
+export function verifySnapshotDecks(data, state, decks) {
+  if (!Array.isArray(decks) || decks.length!==2) throw Error('Expected the original decks for both snapshot seats');
+  return state.players.map((p,side)=>{
+    if (!Array.isArray(decks[side])) throw Error('Missing original snapshot deck');
+    const deck=explicitDeck(data,decks[side],p.characterId), remaining=[...deck];
+    for (const id of [...p.deck,...p.hand.cards.map(card=>card.id),...p.hand.used,...(p.destroyedCards??[])]) {
+      const index=remaining.indexOf(id);
+      if (index<0) throw Error('Snapshot cards disagree with their audited replay deck');
+      remaining.splice(index,1);
+    }
+    return deck;
+  });
 }
 
 function defaultOpponentDeck(data, char) {

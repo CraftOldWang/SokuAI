@@ -4,7 +4,9 @@ import argparse
 import html
 import json
 import math
+import os
 from pathlib import Path
+from urllib.parse import quote
 
 
 def read_json(path):
@@ -97,7 +99,7 @@ def summary_cards(metrics):
         ("Total Updates", str(len(updates)), ""),
         ("Total Elapsed Time", elapsed_label, '<span lang="zh-CN">总耗时</span>'),
         ("Avg Update Time", average_label, '<span lang="zh-CN">平均每轮耗时</span>'),
-        ("Selected Update", display(metrics.get("selectedUpdate")), "Checkpoint selection"),
+        ("Trainer-selected Update", display(metrics.get("selectedUpdate")), "Selection recorded in training metrics"),
     ]
     if metrics.get("macroSchema") and all(isinstance(metrics.get(k), int) for k in ("selfDim", "envDim")):
         cards.append(("Observation schema", html.escape(metrics["macroSchema"]),
@@ -257,6 +259,8 @@ svg text { fill: var(--muted); font-size: 17px; }
            border-radius: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .tooltip strong { display: block; }
 .benchmark { margin-bottom: 14px; }
+.benchmark summary { cursor: pointer; font-weight: 600; }
+.benchmark a { color: #64dcf4; }
 .benchmark h2, .guide h2 { margin-bottom: 8px; }
 .table-wrap { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -335,6 +339,13 @@ function series(key, label, color, side = "left", percent = false) {
 }
 
 function chartConfigs(updates, baseline, arch) {
+  if (arch === "bc_macro") return [
+    {title: "Validation accuracy", left: "Top-1 (%)", leftRange: [0, 100], xLabel: "Epoch",
+     series: [series("macro_top1", "Macro", 0, "left", true), series("attack_macro_top1", "Attack", 1, "left", true),
+              series("cancel_macro_top1", "Cancel", 2, "left", true), series("cancel_delay_top1", "Cancel delay", 3, "left", true)]},
+    {title: "Behavior cloning loss", left: "Loss", floor: 0, xLabel: "Epoch",
+     series: [series("train_loss", "Train", 0), series("val_loss", "Validation", 1)]},
+  ];
   const macro = arch === "gru_macro";
   const configs = [
     {
@@ -573,7 +584,7 @@ function drawChart(config, updates, chartIndex, container = charts) {
 
   const plot = element(panel, "div", "plot");
   const svg = svgNode(plot, "svg", {
-    viewBox: "0 0 704 294", role: "img", "aria-label": config.title + " by update",
+    viewBox: "0 0 704 294", role: "img", "aria-label": config.title + " by " + (config.xLabel || "update").toLowerCase(),
   });
   const {left, right, top, bottom} = axes;
   const first = updates[0]?.update ?? 1;
@@ -611,7 +622,7 @@ function drawChart(config, updates, chartIndex, container = charts) {
     const update = updates[index].update;
     svgNode(svg, "text", {x: x(update), y: bottom + 23, "text-anchor": "middle"}, update);
   }
-  svgNode(svg, "text", {x: (left + right) / 2, y: 286, "text-anchor": "middle"}, "Update");
+  svgNode(svg, "text", {x: (left + right) / 2, y: 286, "text-anchor": "middle"}, config.xLabel || "Update");
 
   for (const line of baselines) {
     const height = y(line.value, "left");
@@ -669,7 +680,7 @@ function drawChart(config, updates, chartIndex, container = charts) {
     cursor.setAttribute("x2", x(row.update));
     cursor.setAttribute("visibility", "visible");
     tooltip.replaceChildren();
-    element(tooltip, "strong", "", "Update " + row.update);
+    element(tooltip, "strong", "", (config.xLabel || "Update") + " " + row.update);
     for (const line of config.series) {
       const value = valueAt(row, line);
       let label = "—";
@@ -766,6 +777,18 @@ def chart_data_json(chart_data):
 
 def dashboard_run(tag, models_dir, metrics_path=None):
     metrics = read_metrics(metrics_path if metrics_path is not None else models_dir / f"youmu_{tag}_metrics.json")
+    if "epochs" in metrics and "updates" not in metrics:
+        best = metrics["bestValMetrics"]
+        cards = [("Epochs", len(metrics["epochs"])), ("Selected epoch", metrics["bestEpoch"]),
+                 ("Validation macro top-1", display(best["macro_top1"], percent=True)),
+                 ("Total elapsed time", display_elapsed(metrics.get("elapsedSeconds")))]
+        return {
+            "updates": [dict(row, update=row["epoch"]) for row in metrics["epochs"]],
+            "arch": "bc_macro", "baseline": {},
+            "cards": "".join(f'<div class="card"><h2>{label}</h2><strong>{value}</strong></div>'
+                             for label, value in cards),
+            "benchmark": '<p class="muted">Behavior cloning validation is shown above.</p>',
+        }
     evaluations = {}
     for name in dict.fromkeys(("v0", "v01", "ppo_v1")):
         path = models_dir / f"eval_vs_lua_{name}.json"
@@ -812,7 +835,7 @@ runPicker.addEventListener("change", () => {
 """
 
 
-def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None, additional_metrics=()):
+def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None, additional_metrics=(), published_models=(), out_dir=None):
     run = dashboard_run(tag, models_dir, metrics_path)
     controls, extra_script = "", ""
     if additional_metrics:
@@ -828,6 +851,23 @@ def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None, additiona
         controls = '<p><label>Training run <select id="static-run-picker">' + "".join(options) + "</select></label></p>"
         extra_script = ('<script type="application/json" id="static-runs">'
                         + chart_data_json(runs) + "</script>" + RUN_PICKER_SCRIPT)
+    if published_models:
+        rows = []
+        for model in published_models:
+            files = [model.with_suffix(suffix) for suffix in (".json", ".bin")]
+            links = []
+            for path in files:
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+                try:
+                    href = quote(Path(os.path.relpath(path, out_dir or models_dir)).as_posix())
+                except ValueError:  # Windows paths on different drives have no relative URL.
+                    href = path.resolve().as_uri()
+                links.append(f'<a href="{href}" download>{path.suffix[1:].upper()}</a>')
+            rows.append(f'<tr><th scope="row">{html.escape(model.stem)}</th><td>{" · ".join(links)}</td></tr>')
+        controls += ('<details class="panel benchmark"><summary>Published models</summary>'
+                     '<div class="table-wrap"><table><thead><tr><th>Checkpoint</th><th>Files</th></tr></thead>'
+                     '<tbody>' + ''.join(rows) + '</tbody></table></div></details>')
     return make_page(TAG=html.escape(tag), CARDS=run["cards"],
                      BENCHMARK=run["benchmark"], DATA=chart_data_json(run),
                      CONTROLS=controls, EXTRA_SCRIPT=extra_script,
@@ -843,13 +883,15 @@ def main():
                         help="Additional runs to include in a standalone dashboard")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--bo3-dir", type=Path, help="Directory of full-match evaluation JSON files")
+    parser.add_argument("--published-models", type=Path, nargs="+", default=(), help="Checkpoint filenames with matching JSON and binary exports")
     args = parser.parse_args()
     tag = args.tag or (args.metrics.stem.removeprefix("youmu_").removesuffix("_metrics")
                        if args.metrics is not None else "ppo_v1")
     models_dir = args.models_dir or (args.metrics.parent if args.metrics is not None else Path("output/ml-models"))
     out = args.out if args.out is not None else models_dir / f"{tag}_dashboard.html"
     try:
-        document = render_dashboard(tag, models_dir, args.metrics, args.bo3_dir, args.additional_metrics)
+        document = render_dashboard(tag, models_dir, args.metrics, args.bo3_dir, args.additional_metrics,
+                                    args.published_models, out.parent)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(document, encoding="utf-8")
     except (OSError, ValueError, KeyError) as error:

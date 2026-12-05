@@ -10,9 +10,9 @@ import { cloneYoumuTrainingFrame, replayStepper } from '../battle/advance-frame.
 import { Bb as matchFinished, Ha as fighting, W as timeStop } from '../battle/game-rules.mjs';
 import { alwaysTechWord, createComboDrill } from './combo-drill.mjs';
 import { godOpponent, isolateLua, loadGodDriver, trainingOpponents } from '../battle/god-ai.mjs';
-import { createDefenseSparringAgent } from './defense-sparring.mjs';
+import { createDefenseSparringAgent, normalDefenseProfiles } from './defense-sparring.mjs';
 import { remilia22bOpponent, specialistDrill } from './specialist-drill.mjs';
-import { pressureReward } from './pressure-reward.mjs';
+import { pressureReward, normalMatchReward, rewardProfiles } from './pressure-reward.mjs';
 import { BehaviorObserver, behaviorTotals, opponentCode, rewardIndex } from './behavior-telemetry.mjs';
 import { MACRO_OUTCOME } from './macro-vocabulary.mjs';
 import { spiritPenalty } from './spirit-economy.mjs';
@@ -23,7 +23,7 @@ import { MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM, MACRO_V4_SELF_DIM, MACRO_V4_ENV_DI
   ENV_DIM_V2, OPP_CHAR_COUNT, SELF_DIM_V2, extractActionIds, extractHandCardTokens, macroEnvFeatures, extractSelfFeaturesV2 } from './features.mjs';
 import { createAgent, loadFlatGRUPolicy, loadModel, makeRng, matchWinner, readPolicyWeights, sampleMasked } from './policy-runtime.mjs';
 import { readBinaryPackets } from './read-binary-packets.mjs';
-import { mainstreamDeck, startYoumuDeckMatch, trainingDecks } from './youmu-decks.mjs';
+import { mainstreamDeck, startYoumuDeckMatch, trainingDecks, verifySnapshotDecks } from './youmu-decks.mjs';
 
 const argv = process.argv.slice(2);
 const resources = new Map();
@@ -50,7 +50,7 @@ for (let i = 0; i < argv.length; i++) {
   i--;
 }
 const {values:flags,positionals} = parseArgs({args:argv,allowPositionals:true,options:{help:{type:'boolean'},'pipeline-telemetry':{type:'boolean'},'behavior-telemetry':{type:'boolean'},...Object.fromEntries(
-  ['p1-char','macro-schema','chars','specialist-pool','specialist-ratio','specialist-horizon','tech-catch-bonus','punish-bonus','human-opp-prob',
+  ['p1-char','macro-schema','chars','reward-profile','specialist-pool','specialist-ratio','specialist-horizon','tech-catch-bonus','punish-bonus','human-opp-prob',
     'self-crush-penalty','low-spirit-flight-penalty','block-bonus','counter-taken-penalty',
     'graze-bonus','wasted-spell-penalty','charged-guard-crush-bonus','limit100-spirit-waste-penalty',
     'remilia-rebound-punish-bonus','remilia-rebound-miss-penalty'].map(k=>[k,{type:'string'}]))}});
@@ -119,6 +119,7 @@ function finishTiming(start) {
 }
 const pressureDefaults = {};
 for (const [flag, key] of [['block-bonus','block'], ['counter-taken-penalty','counterTaken'],
+  ['raw-attack-spell-penalty','rawAttackSpell'], ['raw-charge-attempt-penalty','rawChargeAttempt'],
   ['graze-bonus','graze'], ['wasted-spell-penalty','wastedSpell'], ['charged-guard-crush-bonus','chargedGuardCrush'],
   ['limit100-spirit-waste-penalty','limit100SpiritWaste'], ['remilia-rebound-punish-bonus','remiliaReboundPunish'],
   ['remilia-rebound-miss-penalty','remiliaReboundMiss']]) {
@@ -245,7 +246,7 @@ async function createOpponent(config, seed, side) {
   const type = config?.type ?? 'lua';
   if (type === 'always-tech') return {type, char:config.oppCharId, name:type, word:state => alwaysTechWord(state, side)};
   if (type === 'remilia_22b') return {type, char:6, name:type, word:state => remilia22bOpponent(state, side)};
-  if (['defense-sparring','iron_turtle','tech_reactive'].includes(type)) {
+  if (['defense-sparring','iron_turtle','tech_reactive',...normalDefenseProfiles].includes(type)) {
     const char = config.oppCharId ?? 5;
     return {type, char, name:type, ...createDefenseSparringAgent({side, charId:char, data, rng:episodeRng(seed,'defender'),
       profile:type==='defense-sparring'?{wakeupMix:config.wakeupMix, whiffPunish:config.whiffPunish}:type})};
@@ -285,10 +286,10 @@ async function createOpponent(config, seed, side) {
 // checks. Rewards also read the old HP, tech fields and selected card.
 // Detach those fields before the owned engine mutates its fighters.
 function previousFighter(p) {
-  const { hp, spirit, hitstop, actionId, currentFrame, sequenceId, direction, collisionType,
+  const { hp, spirit, hitstop, characterId, poseId, actionId, currentFrame, sequenceId, direction, collisionType,
     poseCancellable, poseHighJumpCancellable, positionX, positionY, realLimit, untech } = p;
-  return { hp, spirit, hitstop, actionId, currentFrame, sequenceId, direction, collisionType,
-    poseCancellable, poseHighJumpCancellable, positionX, positionY, realLimit, untech,
+  return { hp, spirit, hitstop, characterId, poseId, actionId, currentFrame, sequenceId, direction, collisionType,
+    poseCancellable, poseHighJumpCancellable, positionX, positionY, realLimit, untech, comboCount:p.comboCount,
     mem: { [timeStop]: p.mem[timeStop], [timeStop + 1]: p.mem[timeStop + 1], 2036:p.mem[2036],
       2108: p.mem[2108], 2262:p.mem[2262], 2263:p.mem[2263] },
     hand: { cards: { length: p.hand.cards.length, 0: p.hand.cards[0] },
@@ -303,35 +304,41 @@ class Environment {
     if (!Number.isInteger(maxFrames) || maxFrames < 1 || maxFrames > 65535 || !(gamma > 0 && gamma <= 1) ||
         ![dmgTakenWeight, winBonus].every(Number.isFinite)) throw new Error('Invalid macro environment configuration');
     Object.assign(this, { gamma, maxFrames, dmgTakenWeight, winBonus, opponent, index });
+    this.profile = config.rewardProfile ?? flags['reward-profile'] ?? 'legacy';
+    if (!rewardProfiles.includes(this.profile)) throw Error('Unknown reward profile '+this.profile);
+    const named = this.profile !== 'legacy';
+    this.curriculumCategory = config.curriculumCategory;
     this.char = opponent.char ?? 5;
     if (config.opponent?.oppCharId !== undefined && config.opponent.oppCharId !== this.char) throw new Error('Opponent character mismatch');
     this.pool = config.opponent?.pool ?? (opponent.type === 'neural' ? 'selfplay' : opponent.type);
-    this.fullMatch = !snapshot && (config.fullMatch === true || opponent.humanBC);
+    this.fullMatch = !snapshot && (config.fullMatch === true || opponent.humanBC || named && config.fullMatch === undefined);
     this.actions = new Set();
     this.side = snapshot?.key.side ?? 0;
-    this.behavior = behavior && new BehaviorObserver(behavior, this.side, p1Char === 5);
+    this.behavior = behavior && new BehaviorObserver(behavior, this.side, p1Char === 5, data);
     if (behavior) opponentIds[index] = opponentCode(this.char, this.pool, opponent.difficulty);
     this.maskOppChar = config.maskOppChar === true && envDim >= ENV_DIM_V2 + OPP_CHAR_COUNT;
     this.snapshot = snapshot?.key;
     this.grpoGroup = config.grpoGroup;
     if (snapshot) {
       this.battle = snapshot.state;
+      if (config.modernDecks) this.decks = verifySnapshotDecks(data,this.battle,config.modernSnapshotDecks);
       this.state = this.battle;
-      if (config.comboPool) this.combo = createComboDrill(this.state, this.side, config, this.behavior);
-      if (config.specialistPool) this.specialist = specialistDrill(this.state,this.side,this.snapshot.category,config,this.behavior);
+      const drillConfig = named ? {} : config, drillObserver = named ? null : this.behavior;
+      if (config.comboPool) this.combo = createComboDrill(this.state, this.side, drillConfig, drillObserver);
+      if (config.specialistPool) this.specialist = specialistDrill(this.state,this.side,this.snapshot.category,drillConfig,drillObserver);
       if (this.grpoGroup !== undefined && (this.snapshot.category === '22b_crush' || this.snapshot.category === 'combo_confirm' && this.snapshot.tag !== 'okizeme')) {
-        this.combo = createComboDrill(this.state,this.side,config,this.behavior);
+        this.combo = createComboDrill(this.state,this.side,drillConfig,drillObserver);
       }
       if (this.grpoGroup !== undefined && this.snapshot.category === 'remilia_22b') {
         const category = this.state.players[1-this.side].actionId === 564 ? 'remilia_564_punish' : 'remilia_22b_defense';
-        this.specialist = specialistDrill(this.state,this.side,category,config,this.behavior);
+        this.specialist = specialistDrill(this.state,this.side,category,drillConfig,drillObserver);
       }
       this.maxFrames = config.grpoHorizon ?? (this.specialist ? config.specialistHorizon ?? 150 : this.combo ? config.comboHorizon ?? 200 : config.snapshotHorizon ?? 180);
       if (!Number.isInteger(this.maxFrames) || this.maxFrames < 1 || this.maxFrames > 65535) throw Error('Invalid snapshot horizon');
     } else {
       const deckRng = v3 || generic ? episodeRng(seed, 'decks') : undefined;
       const decks = trainingDecks(data, envDim, opponent, config, deckRng, p1Char, genericV3);
-      if (v4 && opponent.type === 'neural' && !opponent.humanBC && this.char !== 5 && config.p2DeckId === undefined) {
+      if (!config.modernDecks && v4 && opponent.type === 'neural' && !opponent.humanBC && this.char !== 5 && config.p2DeckId === undefined) {
         decks[1] = mainstreamDeck(data, this.char, Math.floor(deckRng() * 3));
       }
       if (v3 || generic) this.decks = decks;
@@ -342,14 +349,18 @@ class Environment {
     this.roundStart = 0;
     this.damage = [0, 0];
     this.roundWins = [0, 0];
-    if (config.pressureReward || Object.keys(pressureDefaults).length || snapshot || opponent.type === 'defense-sparring') {
+    if (named) {
+      this.normal = normalMatchReward(this.profile, this.side, data, this.state, this.snapshot, this.behavior);
+      this.liveDamage = [0, 0];
+    } else if (config.pressureReward || Object.keys(pressureDefaults).length || snapshot || opponent.type === 'defense-sparring') {
       this.shaping = pressureReward(this.side, {...pressureDefaults, ...config.pressureReward}, data, this.behavior);
     }
     this.liveOptions = this.shaping ? {...advanceOptions, stats:this.shaping} : advanceOptions;
     const crush = Number(config.selfCrushPenalty ?? flags['self-crush-penalty'] ?? 0);
     const flight = Number(config.lowSpiritFlightPenalty ?? flags['low-spirit-flight-penalty'] ?? 0);
-    if (crush !== 0 || flight !== 0) this.spiritCost = spiritPenalty(this.side, crush, flight, this.behavior);
-    if (this.specialist || this.spiritCost || opponent.event || this.behavior) this.liveOptions = {...advanceOptions, stats:{event:e=>{
+    if (!named && (crush !== 0 || flight !== 0)) this.spiritCost = spiritPenalty(this.side, crush, flight, this.behavior);
+    if (this.normal || this.specialist || this.spiritCost || opponent.event || this.behavior) this.liveOptions = {...advanceOptions, stats:{event:e=>{
+      this.normal?.event(e, this.battle);
       this.shaping?.event(e);
       this.specialist?.event(e);
       this.spiritCost?.event(e);
@@ -403,6 +414,7 @@ class Environment {
     if (measuring) p2WordMs += performance.now() - start;
     // Each observation keeps its own identity for state-keyed forecast caches
     // and executor/policy deduplication. Only this worker owns the engine state.
+    if (this.normal && state.matchState === fighting) this.normal.before(state);
     state.players = state.players.map(previousFighter);
     start = measuring && performance.now();
     this.stepBattle(this.side ? other : word, this.side ? word : other);
@@ -418,13 +430,18 @@ class Environment {
     const p1 = this.state.players[this.side], p2 = this.state.players[1-this.side];
     const dealt = state.players[1-this.side].hp - p2.hp;
     const taken = this.dmgTakenWeight * (state.players[this.side].hp - p1.hp);
-    let reward = (dealt - taken) / 1000;
+    let reward = this.normal ? 0 : (dealt - taken) / 1000;
     const roundEnd = this.state.matchState !== fighting || this.snapshot &&
       (this.state.currentRound !== this.snapshot.round || p1.hp <= 0 || p2.hp <= 0);
     if (this.behavior?.active) {
       this.behavior.frame(state, this.state, roundEnd, this.executor);
-      if (dealt) this.behavior.reward(rewardIndex.damageDealt, dealt / 1000);
-      if (taken) this.behavior.reward(rewardIndex.damageTaken, -taken / 1000);
+      if (!this.normal && dealt) this.behavior.reward(rewardIndex.damageDealt, dealt / 1000);
+      if (!this.normal && taken) this.behavior.reward(rewardIndex.damageTaken, -taken / 1000);
+    }
+    if (this.normal && state.matchState === fighting) {
+      this.liveDamage[0] += dealt;
+      this.liveDamage[1] += state.players[this.side].hp - p1.hp;
+      this.normal.frame(state, this.state, roundEnd, roundEnd || this.frames >= this.maxFrames);
     }
     if (this.shaping) {
       this.shaping.frame(state, this.state, roundEnd, roundEnd || this.frames >= this.maxFrames);
@@ -463,8 +480,22 @@ class Environment {
       start = measuring && performance.now();
     }
     this.done = matchEnd || this.combo?.done || this.frames >= this.maxFrames;
+    if (this.done && this.shaping) {
+      this.shaping.finishEpisode();
+      reward += this.shaping.take();
+    }
     let bonus = 0;
-    if (this.fullMatch) {
+    if (this.normal) {
+      if (this.done) {
+        this.matchCompleted = Boolean(this.fullMatch && matchEnd && matchFinished(this.state));
+        this.truncated = !this.matchCompleted && this.frames >= this.maxFrames && this.state.matchState === fighting &&
+          !this.combo?.done;
+        const score = this.state.players.map(p => p.score);
+        this.matchOutcome = this.matchCompleted ? Math.sign(score[this.side] - score[1-this.side]) : 0;
+        this.normal.finishMatch(this.matchCompleted, score);
+      }
+      reward += this.normal.take();
+    } else if (this.fullMatch) {
       if (this.done) {
         this.matchOutcome = Math.sign(this.roundWins[0] - this.roundWins[1]) || Math.sign(ownHp - oppHp);
         bonus = this.winBonus * this.matchOutcome;
@@ -525,19 +556,29 @@ class Environment {
     if (measuring) phases.obsRewardMs += performance.now() - obsStart;
     if (!this.done) return null;
     const p1Hp = this.state.players[this.side].hp, p2Hp = this.state.players[1-this.side].hp;
-    const dmgDealt = this.damage[0] + this.initialHp[1-this.side] - p2Hp, dmgTaken = this.damage[1] + this.initialHp[this.side] - p1Hp;
+    const dmgDealt = this.liveDamage?.[0] ?? this.damage[0] + this.initialHp[1-this.side] - p2Hp;
+    const dmgTaken = this.liveDamage?.[1] ?? this.damage[1] + this.initialHp[this.side] - p1Hp;
     const outcome = this.snapshot && this.state.matchState === fighting && p1Hp && p2Hp
       ? matchWinner(dmgDealt,dmgTaken,this.opponent.type) : matchWinner(p1Hp,p2Hp,this.opponent.type);
     let winner = outcome;
     if (this.fullMatch) winner = matchWinner(this.matchOutcome,0,this.opponent.type);
     if (outcome === 'lua_p2' && this.combo) winner = 'dummy_p2';
     if (outcome === 'lua_p2' && (this.specialist || this.opponent.type === 'defense-sparring')) winner = 'sparring_p2';
+    if (this.normal && !this.matchCompleted) winner = this.snapshot ? 'snapshot' : 'truncated';
+    const slice = (values, width) => Array.from(values.subarray(this.index * width, (this.index+1) * width));
     return { envIndex: this.index, p1Hp, p2Hp, dmgDealt, dmgTaken, snapshot:this.snapshot, decks:this.decks,
+      ...(this.curriculumCategory && !this.fullMatch && !this.snapshot && (p1Hp <= 0 || p2Hp <= 0) && p1Hp !== p2Hp ?
+        {drillRoundWinner:p1Hp > p2Hp ? 'learner' : 'opponent'} : {}),
+      ...(this.normal ? {rewardProfile:this.profile, rewardLedger:this.normal.ledger, matchCompleted:this.matchCompleted,
+        truncated:this.truncated, curriculumCategory:this.curriculumCategory,
+        ...(this.truncated && this.state.matchState === fighting ? {bootstrapObservation:{
+          self:slice(own, SELF_DIM), env:slice(env, envDim), selfAct:ownAct[this.index], oppAct:oppAct[this.index],
+          ...(hasCardTokens ? {selfCards:slice(ownCardIds,HAND_SLOTS), oppCards:slice(oppCardIds,HAND_SLOTS)} : {})}} : {})} : {}),
       ...(this.grpoGroup === undefined ? {} : {grpoGroup:this.grpoGroup}),
       ...this.combo?.stats,
       ...this.specialist?.stats,
       ...(this.fullMatch ? {roundWins:this.roundWins} : {}),
-      pressureEvents:this.shaping?.totals, luaWarnings:this.opponent.driver?.warningCount ?? 0,
+      pressureEvents:this.normal?.totals ?? this.shaping?.totals, luaWarnings:this.opponent.driver?.warningCount ?? 0,
       frames: this.frames, macroSteps: this.macroSteps, reward: this.episodeReward, ...(generic?{p1Char}:{}),
       winner, opponentType: this.opponent.type,
       oppCharId: this.char, pool: this.pool, actions: [...this.actions], opponentName: this.opponent.name, difficulty: this.opponent.difficulty };

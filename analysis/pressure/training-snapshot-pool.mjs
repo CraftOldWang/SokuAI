@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { deserialize, serialize } from 'node:v8';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
@@ -55,7 +56,7 @@ export function pack(key, state) {
 }
 
 export async function loadTrainingPool(path = defaultPool, {
-  specialist = false, combo = false, generic = false, verifiedSha256,
+  specialist = false, combo = false, generic = false, normal = false, verifiedSha256,
 } = {}) {
   const bytes = await readFile(path);
   // An independently audited pool can be used without reopening the holdouts.
@@ -63,10 +64,30 @@ export async function loadTrainingPool(path = defaultPool, {
     throw Error('Verified training pool SHA-256 mismatch');
   }
   const pool = JSON.parse(bytes);
+  if (normal || pool.format === 'normal-rival/v1') {
+    if (!normal || !verifiedSha256 || pool.format !== 'normal-rival/v1' || !pool.snapshots?.length ||
+        ![0,2,6,7,13].includes(pool.targetChar)) throw Error('Expected a pinned normal rival snapshot bank');
+    const allowed = {punish:['big_recovery','blocked_623c','loop_escape'], post_escape:['post_2dd','post_28','post_6d','fake_gap_28','uncovered_3a','uncovered_6a'],
+      initiative:['initiative'], hitconfirm:['hitconfirm']};
+    for (const row of pool.snapshots) {
+      if (row.targetChar !== pool.targetChar || !allowed[row.category]?.includes(row.tag) ||
+          ![0,1].includes(row.side) || !Number.isInteger(row.opponent) || row.opponent<0 || row.opponent>=20 ||
+          !Number.isInteger(row.frame) || !Number.isInteger(row.round) || !row.replay ||
+          !/^[a-f0-9]{64}$/.test(row.sha256)) throw Error('Invalid normal rival snapshot descriptor');
+    }
+    const restore = ({packed,...key}) => restoreSnapshot(Buffer.from(packed,'base64'),key,pool.targetChar);
+    return {targetChar:pool.targetChar, groups:Map.groupBy(pool.snapshots,r=>r.opponent), rows:pool.snapshots,
+      at:i=>restore(pool.snapshots[i]), restore};
+  }
   if (pool.format === 'grpo-snapshots/v1') {
     const {verifyGrpoRows} = await import('./grpo-snapshot-pool.mjs');
     if (!pool.snapshots?.length) throw Error('Empty GRPO snapshot pool');
-    if (verifiedSha256 === undefined) await verifyGrpoRows(pool.snapshots);
+    if (verifiedSha256 === undefined) {
+      if (pool.source === 'classic-modern-master-v5.2') {
+        const {verifyMasterPoolRows} = await import('../master-replay-pool.mjs');
+        await verifyMasterPoolRows(pool.snapshots);
+      } else await verifyGrpoRows(pool.snapshots);
+    }
     const groups = Map.groupBy(pool.snapshots, row => row.opponent);
     const restore = ({packed, ...key}) => restoreSnapshot(Buffer.from(packed,'base64'),key,key.targetChar);
     return {groups, rows:pool.snapshots, restore, at:i=>restore(pool.snapshots[i]),
@@ -126,7 +147,7 @@ export async function loadTrainingPool(path = defaultPool, {
 export function restoreSnapshot(packed, descriptor, targetChar) {
   const {key, state} = deserialize(inflateRawSync(packed));
   if (Object.keys(key).length !== Object.keys(descriptor).length ||
-      Object.entries(descriptor).some(([k,v]) => key[k] !== v) || state.frame !== key.frame ||
+      Object.entries(descriptor).some(([k,v]) => !isDeepStrictEqual(key[k],v)) || state.frame !== key.frame ||
       state.currentRound !== key.round || state.players[key.side].characterId !== targetChar ||
       state.players[1-key.side].characterId !== key.opponent) throw Error('Snapshot cache mismatch');
   const defender = state.players[1-key.side];

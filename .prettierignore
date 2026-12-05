@@ -1,0 +1,18 @@
+# Format project JavaScript only. Local runtime assets and exports can be large.
+*
+!/analysis/
+!/analysis/**/
+!/analysis/**/*.mjs
+!/battle/
+!/battle/**/
+!/battle/**/*.mjs
+!/ml/
+!/ml/**/
+!/ml/**/*.mjs
+!/tests/
+!/tests/**/
+!/tests/**/*.mjs
+!/tools/
+!/tools/replay-video/
+!/tools/replay-video/convert.mjs
+/analysis/headless*.mjs

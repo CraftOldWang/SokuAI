@@ -21,7 +21,8 @@ const samplesPerReplay = 180;
 async function replayRows(charId) {
   const corpus = new URL(charId === 13 ? 'soku-iku-high/' : 'soku-top10-high/', root);
   const manifest = JSON.parse(await readFile(new URL('manifest.json', corpus)));
-  const rows = manifest.replays.filter(row => row.verified.ok && row.characters.includes(5) &&
+  const fence = await (await import('../analysis/pressure/grpo-snapshot-pool.mjs')).protectedReplayIndex();
+  const rows = manifest.replays.filter(row => fence.eligible(row) && row.characters.includes(5) &&
     row.characters.includes(charId)).sort((a, b) => b.ratings[b.characters.indexOf(charId)] -
       a.ratings[a.characters.indexOf(charId)] || a.file.localeCompare(b.file));
   const uniqueSets = Map.groupBy(rows, row => row.set);

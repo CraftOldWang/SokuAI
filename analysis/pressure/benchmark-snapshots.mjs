@@ -39,6 +39,7 @@ export async function heldOutRows(root, manifest, legacyMetaPaths, baselinePath 
   const { benchmarkSets } = await import('../../ml/replay-sets.mjs');
   const sets = benchmarkSets(manifest.replays);
   const held = manifest.replays.filter(r => sets.has(String(r.set)));
+  if (!known.size) return {rows:held,snapshotKeys:null};
   const excluded = new Set();
   for (const r of held) {
     const hash=createHash('sha256').update(await readFile(resolve(root,r.file))).digest('hex').slice(0,16);

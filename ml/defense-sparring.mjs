@@ -107,8 +107,177 @@ function overlaps(defender, hurtBoxes, attacker, hitBoxes) {
   });
 }
 
-export function createDefenseSparringAgent({side, charId, data, rng, profile = {}}) {
+const habits = ['masher','patient_punisher','be_2dd_escaper','hj_28_escaper'];
+export const normalDefenseProfiles = Object.freeze([...habits,'adaptive_switcher']);
+
+function nextStrike(data, q) {
+  const poses = data.actionSequences(q.characterId,q.actionId).sequences[q.sequenceId]?.poses;
+  const index = q.framePoseId ?? q.poseId;
+  if (!poses?.[index]) return Infinity;
+  let ticks = 0;
+  for (let i=index; i<poses.length; i++) {
+    if (poses[i].hitBoxes.length) return ticks;
+    ticks += Math.max(0,poses[i].duration - (i===index ? q.poseFrame : 0));
+  }
+  return Infinity;
+}
+
+function punishableTail(data, q, blockedDP) {
+  if (blockedDP) return recoveryFrames(data,q);
+  const poses=data.actionSequences(q.characterId,q.actionId).sequences[q.sequenceId]?.poses;
+  if (!poses || poses.slice(q.poseId).some(p=>p.hitBoxes.length)) return 0;
+  let frames=0;
+  for(let i=q.poseId;i<poses.length;i++){
+    const pose=poses[i];
+    if(pose.cancellable || pose.highJumpCancellable || pose.flags?.guardAvailable) break;
+    frames+=Math.max(0,pose.duration-(i===q.poseId?q.poseFrame:0));
+  }
+  return frames;
+}
+
+// The controller owns only pressure responses. An attached normal policy regains
+// the next decision after an escape or a hit. Standalone sparring uses live words.
+function normalSparringAgent({side,charId,data,rng,profile,normalPolicy,onStyleSwitch}) {
+  const jab = jabs(data,charId);
+  let style, dwell, episodes, caught, inHit, inPressure, lastGuard, lastHP, lastAction,
+    lastFrame, sawActive, blockedDP, lastGuardedDP, escapeTried, gapTried, punishTried,
+    dashTried, queued, expected, issued, following, chain, previousRound;
+  function clearRound() {
+    inPressure=false; inHit=false; lastGuard=-Infinity; lastHP=undefined;
+    lastAction=undefined; lastFrame=-1; sawActive=false; blockedDP=false; lastGuardedDP=undefined;
+    escapeTried=false; gapTried=false; punishTried=false; dashTried=false;
+    queued=[]; expected=null; issued=-Infinity; following=-Infinity; chain=-Infinity;
+  }
+  function reset(nextRng=rng) {
+    rng=nextRng;
+    style=profile==='adaptive_switcher' ? habits[Math.floor(rng()*habits.length)] : profile;
+    dwell=2+Math.floor(rng()*3); episodes=0; caught=false; previousRound=undefined;
+    clearRound(); normalPolicy?.reset?.(rng);
+  }
+  reset();
+
+  function word(state) {
+    const p=state.players[side], q=state.players[1-side], frame=state.frame;
+    if (p.characterId!==charId) throw Error('Sparring character mismatch');
+    if (previousRound!==state.currentRound) {
+      clearRound();
+      previousRound=state.currentRound;
+    }
+    const distance=Math.abs(p.positionX-q.positionX), height=Math.abs(p.positionY-q.positionY);
+    const back=p.positionX===q.positionX ? (p.direction===1 ? 4 : 8) : (p.positionX>q.positionX ? 8 : 4);
+    const forward=back^12, blocking=guard(p.actionId);
+    const newMove=q.actionId!==lastAction || q.currentFrame<lastFrame && q.sequenceId===0;
+    if (newMove) {
+      sawActive=false; blockedDP=false; punishTried=false; dashTried=false;
+      lastAction=q.actionId;
+    }
+    lastFrame=q.currentFrame;
+    const enemyAttack=q.actionId>=300 && q.actionId<690;
+    const attack=enemyAttack ? attackPose(data,q.characterId,q,true) : {};
+    sawActive ||= !!attack.active;
+    if (lastGuardedDP!==undefined) {
+      if (q.characterId===5 && q.actionId===521) blockedDP=true;
+      lastGuardedDP=undefined;
+    }
+    if (blocking) {
+      if (!inPressure || frame-lastGuard>1) { escapeTried=false; gapTried=false; }
+      inPressure=true; lastGuard=frame;
+      if (q.characterId===5 && q.actionId===521 && q.collisionType!==0) blockedDP=true;
+    } else if (inPressure && frame-lastGuard>=30) {
+      inPressure=false; episodes++;
+    }
+    if (lastHP!==undefined && p.hp<lastHP && hitstun(p.actionId) && !inHit) caught=true;
+    lastHP=p.hp; inHit=hitstun(p.actionId);
+    if (inHit) {
+      queued=[]; expected=null; following=-Infinity; chain=-Infinity;
+    }
+    if (profile==='adaptive_switcher' && (caught || episodes>=dwell) && !inHit && !queued.length && !expected) {
+      const from=style, choices=habits.filter(h=>h!==from);
+      style=choices[Math.floor(rng()*choices.length)];
+      onStyleSwitch?.({frame,round:state.currentRound,from,to:style,reason:caught?'caught':'pressureEpisodes'});
+      dwell=2+Math.floor(rng()*3); episodes=0; caught=false;
+    }
+    const ground=grounded({state,data},p);
+    const free=ground && p.actionId<=5;
+    const candidate=jab[Number(distance>90)].find(j=>j.reach>=distance);
+    const hurt=data.actionSequences(charId,p.actionId).sequences[p.sequenceId]?.poses[p.framePoseId??p.poseId]?.hurtBoxes;
+    let incoming;
+    for (const obj of state.objectManagers[1-side].slots) {
+      if (!obj || obj.collisionLimit<=0 || obj.collisionType!==0 ||
+        Math.abs(obj.positionX-p.positionX)>155 || Math.abs(obj.positionY-p.positionY)>150) continue;
+      const shot=attackPose(data,q.characterId,obj,false).pose;
+      if (obj.customRect || (shot && hurt && overlaps(p,hurt,obj,shot.hitBoxes))) { incoming=shot??obj; break; }
+    }
+    const flags=(attack.pose??incoming)?.attackFlags;
+    const hold=back | (flags?.lowHit && !flags.midHit || blocking && [154,155,156,157].includes(p.actionId) ? 2 : 0);
+    if (expected && (expected==='2dd' ? p.actionId===220 : expected==='28' ?
+      p.actionId>=208 && p.actionId<=212 : p.actionId===200)) {
+      following=frame+45; expected=null; queued=[];
+    }
+    if (expected && frame-issued>15) {expected=null; queued=[];}
+    if (inHit || p.hitstop || short(q,timeStop)>0) return hold;
+    if (queued.length) return queued.shift();
+    if (following>=frame) {
+      if (normalPolicy) return normalPolicy.word(state);
+      if (height<120 && (free && candidate || !ground && distance<=125)) return p.prevWord&A ? 0 : A;
+      return ground ? forward : 0;
+    }
+    if (chain>=frame && hitstun(q.actionId)) {
+      if (normalPolicy) return normalPolicy.word(state);
+      return p.prevWord&A ? 0 : A;
+    }
+    const jabWord=()=>{chain=frame+60;return jabDirection(back,candidate.input)|A;};
+    const issue=(method,words)=>{expected=method;issued=frame;queued=words.slice(1);return words[0];};
+    if (blocking) {
+      if (!escapeTried && style==='be_2dd_escaper' && ground && p.actionId<=157 && p.maxSpirit>=200) {
+        escapeTried=true;
+        if (rng()<.75) return issue('2dd',p.prevWord&D ? [2,2|D,2,2|D] : [2|D,2,2|D]);
+      }
+      return hold;
+    }
+    const bigDP=q.characterId===5 && q.actionId===521 && blockedDP;
+    const recovery=enemyAttack && (sawActive || q.collisionType!==0 || bigDP && q.sequenceId>=2)
+      ? punishableTail(data,q,bigDP) : 0;
+    const landing=candidate && (q.positionY===0 || q.positionY+q.speedY*candidate.tick-
+      Math.max(0,q.gravityY)*candidate.tick*(candidate.tick+1)/2<=-20);
+    if (free && !incoming && !punishTried && candidate && recovery>=Math.max(15,candidate.tick) &&
+        (bigDP ? landing : q.positionY<75)) {
+      punishTried=true;
+      if (rng()<(style==='patient_punisher' ? .95 : .75)) return jabWord();
+    }
+    if (free && inPressure) {
+      if (style==='hj_28_escaper' && !escapeTried && !attack.active && (!attack.pose || nextStrike(data,q)>2)) {
+        escapeTried=true;
+        // Long crouch-blocks age out of the motion buffer. Release down to
+        // create a fresh down edge before the literal up input.
+        if (rng()<.75) return issue('28',[0,2,1]);
+      }
+      if (!gapTried && !incoming && candidate && height<100 && (!enemyAttack || nextStrike(data,q)>=candidate.tick)) {
+        gapTried=true;
+        if (rng()<(style==='masher' ? .75 : .05)) return jabWord();
+      }
+      if (!dashTried && !incoming && !attack.active && q.actionId>=400 && q.actionId<500) {
+        dashTried=true;
+        if (rng()<.35) return issue('6D',p.prevWord&D ? [forward,forward|D] : [forward|D]);
+      }
+    }
+    if (inPressure || incoming || enemyAttack && distance<275) return hold;
+    if (normalPolicy) return normalPolicy.word(state);
+    if (candidate && height<100 && free && !(p.prevWord&A)) return jabWord();
+    return free ? forward : 0;
+  }
+  return {reset,word,currentStyle:()=>style,event(e) {
+    normalPolicy?.event?.(e);
+    if (e.side===side && e.kind==='blockedContact' && e.actionId===521) lastGuardedDP=true;
+    if (e.side===side && e.kind==='guardCrush') caught=true;
+    if (e.side===1-side && e.kind==='comboHit' && e.amount>0 && !inHit) caught=true;
+  }};
+}
+
+export function createDefenseSparringAgent({side, charId, data, rng, profile = {}, normalPolicy, onStyleSwitch}) {
   if (![0,1].includes(side) || typeof rng !== 'function') throw Error('Expected defender side and seeded RNG');
+  if (normalDefenseProfiles.includes(profile))
+    return normalSparringAgent({side,charId,data,rng,profile,normalPolicy,onStyleSwitch});
   if (profile === 'tech_reactive') {
     let defend;
     function reset(nextRng = rng) {

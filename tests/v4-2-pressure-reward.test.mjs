@@ -9,6 +9,42 @@ import { startYoumuDeckMatch } from '../ml/youmu-decks.mjs';
 const data = await loadMatchData(5,5);
 const base = startMatch(data);
 
+test('raw attack spells pay full on block and one quarter on a lucky hit, excluding clones and confirms',()=>{
+  const state=(id,foe)=>({players:[{characterId:5,actionId:id},{actionId:foe}]});
+  for(const id of [602,603,604,605]) for(const [prior,after,kind,factor] of [
+    [0,150,'blockedContact',1],[0,0,'comboHit',1],[0,54,'comboHit',.25],[145,54,'comboHit',0],[50,54,'comboHit',0],
+  ]) {
+    const shape=pressureReward(0,{rawAttackSpell:.4});
+    shape.event({kind,side:kind==='comboHit'?0:1,amount:20,actionId:id});
+    shape.frame(state(0,prior),state(id,after),true);
+    assert.equal(shape.take(),(id===603 || id===604) && factor ? -.4*factor : 0);
+  }
+});
+
+test('raw block removes the wasted spell discount and recovery confirmation uses the previous pose',()=>{
+  const poses=[{hitBoxes:[]},{hitBoxes:[{}]},{hitBoxes:[]},{hitBoxes:[],cancellable:true}];
+  const moves={actionSequences:()=>({sequences:[{poses}]}),cardTable:()=>new Map()};
+  const state=(id,poseId,foe)=>({players:[{characterId:5,actionId:id,positionX:0,positionY:0},
+    {characterId:2,actionId:foe,sequenceId:0,poseId,positionX:120,positionY:0}]});
+  for(const [pose,coef,expected] of [[0,0,-.65],[0,1,-2],[1,1,-2],[2,1,-.65],[3,1,-2]]){
+    const shape=pressureReward(0,{wastedSpell:1,rawAttackSpell:coef},moves);
+    shape.event({kind:'blockedContact',side:1,actionId:603});
+    shape.frame(state(0,pose,300),state(603,0,150),true);
+    assert.equal(shape.take(),expected);
+  }
+});
+
+test('only the charged sequence pays the uncovered attempt cost, including on a hit',()=>{
+  for(const id of [302,304])for(const seq of [0,1]){
+    const state=(actionId,sequenceId,foe)=>({players:[{characterId:5,actionId,sequenceId},{actionId:foe}]});
+    const shape=pressureReward(0,{rawChargeAttempt:.07,uncoveredCharge:.1});
+    const start=state(0,0,0),active=state(id,seq,0),end=state(0,0,50);
+    shape.frame(start,active,false);shape.event({side:0,kind:'comboHit',actionId:id,amount:100});
+    shape.frame(active,end,true);
+    assert.equal(shape.take(),seq?-.07:0);
+  }
+});
+
 for (const [id,attack,wrongGuard] of [[302,24,10],[304,26,8]]) {
   test(`charged ${id} uses the override only on its own instant crush`, () => {
     for (const bonus of [undefined,0,.25]) {

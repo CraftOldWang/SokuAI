@@ -283,7 +283,7 @@ function cardWords(m, p) {
     : [[word]];
 }
 
-function cardEvent(old, p) {
+export function cardEvent(old, p) {
   const card = old.hand.cards[0]?.id, id = p.actionId;
   if (card === undefined) return null;
   if (card === 12 && (p.pennyActive ?? p.mem[2108]) && !old.mem[2108]) return 'penny';

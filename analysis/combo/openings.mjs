@@ -37,8 +37,11 @@ export function source(event, history, frame) {
 
 // comboReset is emitted *before* the first comboHit, even for consecutive
 // one-hit strings. Consume events in engine order, including multi-hit ticks.
-export async function scan(root, row, sides, data, {onOpening, onFrame} = {}) {
+export async function scan(root, row, sides, data, callbacks = {}) {
   const replay = await readReplay(resolve(root,row.file), row);
+  return scanReplay(replay,sides,data,callbacks);
+}
+export function scanReplay(replay,sides,data,{onOpening,onFrame} = {}) {
   const obs = observeTrades(observer(data)), current = [null,null], openings = [];
   const starts = [];
   let state, round, frame;
@@ -77,7 +80,7 @@ export async function scan(root, row, sides, data, {onOpening, onFrame} = {}) {
       }
       for (const c of starts) onOpening?.(c,s,obs);
       starts.length = 0;
-      return onFrame?.(s);
+      return onFrame?.(s,obs);
     });
   } finally { globalThis.pressureTap = null; }
   return openings.filter(c => c.damage > 0);

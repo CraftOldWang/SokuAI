@@ -4,10 +4,34 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { loadMatchData } from '../battle/engine.mjs';
 import { godDeck } from '../battle/god-ai-decks.mjs';
-import { MAINSTREAM_YOUMU_DECKS, getMainstreamOpponentDeck, hasMainstreamOpponentDeck } from './opponent-decks.mjs';
-import { evaluationDecks, mainstreamDeck, trainingDecks } from './youmu-decks.mjs';
+import { MAINSTREAM_YOUMU_DECKS, getMainstreamOpponentDeck, getModernOpponentDeck, hasMainstreamOpponentDeck } from './opponent-decks.mjs';
+import { evaluationDecks, mainstreamDeck, trainingDecks, verifySnapshotDecks } from './youmu-decks.mjs';
 
 const chars = [0, 2, 3, 5, 6, 7, 9, 13, 14, 17, 18];
+
+test('modern resets give both seats verified 20-card decks for every opponent and reject mixed snapshot cards', async () => {
+  const roster=Array.from({length:20},(_,i)=>i), data=await loadMatchData(roster);
+  const config={modernDecks:true};
+  for (const char of roster) for (const index of [0,1,2]) {
+    const expected=[getModernOpponentDeck(5,index),getModernOpponentDeck(char,index)];
+    for (const type of ['lua','neural','defense-sparring']) {
+      assert.deepEqual(trainingDecks(data,215,{char,type},config,()=>index/3),expected);
+    }
+    for (const [side,cards] of expected.entries()) {
+      const own=data.cardTable(side?char:5), common=data.cardTable('common');
+      assert.equal(cards.length,20);
+      assert.ok(cards.every(id=>own.has(id)||common.has(id)));
+      assert.ok([...Map.groupBy(cards,id=>id).values()].every(copies=>copies.length<=4));
+    }
+  }
+  const decks=[getModernOpponentDeck(5),getModernOpponentDeck(13)];
+  const players=decks.map((cards,side)=>({characterId:side?13:5,deck:cards.slice(4),
+    hand:{cards:[{id:cards[0]}],used:[cards[1]]},destroyedCards:[cards[2]]}));
+  assert.deepEqual(verifySnapshotDecks(data,{players},decks),decks);
+  players[0].deck.push(65535);
+  assert.throws(()=>verifySnapshotDecks(data,{players},decks),/disagree/);
+  assert.throws(()=>trainingDecks(data,215,{char:5},{...config,p2DeckId:0},()=>0),/overrides/);
+});
 
 test('all 33 mainstream decks match the held-out safe corpus ranking and game card tables', async () => {
   const script = fileURLToPath(new URL('./audit-mainstream-decks.mjs', import.meta.url));

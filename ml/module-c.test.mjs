@@ -157,6 +157,21 @@ test('clone window damage and crush credit stop at timer clear and round boundar
   }
 });
 
+test('attack spell windows separate prior confirmation from hitstun, armor, block and crush', () => {
+  for (const [prior,after,kind,confirmed,trueHit,crushed] of [
+    [50,55,'comboHit',1,1,0],[143,150,'blockedContact',1,0,0],[0,0,'comboHit',0,0,0],
+    [0,55,'comboHit',0,1,0],[0,143,'guardCrush',0,0,1]]) {
+    const totals=behaviorTotals(),obs=new BehaviorObserver(totals,0,true);
+    const a=frame(1,player(0),player(prior)), b=frame(2,player(603),player(after));
+    obs.begin();
+    if(kind==='guardCrush')obs.event({kind:'blockedContact',side:1,actionId:603},a);
+    obs.event({kind,side:kind==='comboHit'?0:1,actionId:603,amount:100},a);
+    obs.frame(a,b,true);
+    for(const [key,value] of Object.entries({Confirmed:confirmed,TrueHit:trueHit,GuardCrush:crushed}))
+      assert.equal(totals[counterKeys.indexOf('spell603_604'+key)],value);
+  }
+});
+
 test('spell projectiles can land after recovery and blocked chip remains ineffective', () => {
   for (const hit of [false,true]) {
     const shape=pressureReward(0,{wastedSpell:1});

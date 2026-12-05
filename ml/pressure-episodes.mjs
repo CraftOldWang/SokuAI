@@ -15,6 +15,18 @@ export function createEpisodeSampler(mirrorOnly, generic=false, loadPool=loadTra
   const pools = new Map();
   return async config => {
     if ([config.specialistPool,config.comboPool,config.snapshotPool,config.grpoPool].filter(Boolean).length>1) throw Error('Choose one reset pool per episode');
+    if (config.normalPoolSha256 !== undefined || config.normalIndex !== undefined) {
+      if (!generic || !config.snapshotPool || !/^[a-f0-9]{64}$/.test(config.normalPoolSha256) ||
+          !Number.isInteger(config.normalIndex) || config.normalIndex < 0)
+        throw Error('Expected a verified generic normal snapshot reset');
+      const path = resolve(config.snapshotPool), options = {normal:true,verifiedSha256:config.normalPoolSha256};
+      const cacheKey = JSON.stringify(['normal',path,options.verifiedSha256]);
+      if (!pools.has(cacheKey)) pools.set(cacheKey,await loadPool(path,options));
+      const snapshot = pools.get(cacheKey).at(config.normalIndex);
+      if (snapshot.key.targetChar !== config.normalChar || snapshot.key.opponent !== config.opponent?.oppCharId ||
+          (config.oppChars && !config.oppChars.includes(snapshot.key.opponent))) throw Error('Normal snapshot matchup mismatch');
+      return {opponent:{...config.opponent},snapshot};
+    }
     if (config.grpoPool) {
       const path = resolve(config.grpoPool), key = JSON.stringify(['grpo', path, config.grpoPoolSha256]);
       const verifiedSha256 = config.grpoPoolSha256;
@@ -23,6 +35,10 @@ export function createEpisodeSampler(mirrorOnly, generic=false, loadPool=loadTra
       if (!snapshot || snapshot.key.targetChar !== config.grpoChar) throw Error('GRPO anchor character mismatch');
       const {category, opponent:oppCharId} = snapshot.key;
       let opponent = {type:'always-tech', oppCharId};
+      if (snapshot.key.tag === 'post_guard_28' || snapshot.key.tag === 'post_guard_2dd')
+        opponent = {type:'masher', oppCharId};
+      if (snapshot.key.tag === 'blocked_623c')
+        opponent = {type:'patient_punisher', oppCharId};
       if (category === 'remilia_22b') opponent = {type:'remilia_22b', oppCharId};
       if (snapshot.key.tag === 'okizeme') opponent = {type:'defense-sparring', oppCharId,
         wakeupMix:true, whiffPunish:config.whiffPunish};

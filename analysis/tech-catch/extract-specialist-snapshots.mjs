@@ -52,7 +52,7 @@ export function canPunish(state,side,data) {
 
 // Reject knockdowns that land, hit limit or otherwise cannot actually tech.
 // Probe a private branch with neutral Youmu and the same defender as the exam.
-function reachesTech(state,side,data) {
+export function reachesTech(state,side,data) {
   const respond=techDefense({response:'tech_guard',rng:()=>0});
   let branch=state;
   for (let t=0;t<16;t++) {

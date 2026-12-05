@@ -1,6 +1,7 @@
 """Semi-MDP recurrent PPO for Youmu's masked macro and conditional delay policy."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -25,6 +26,9 @@ import torch
 from torch import nn
 
 from behavior_telemetry import WIRE as BEHAVIOR_WIRE, masked_entropy_norm, summarize_behavior
+from normal_rival_curriculum import NormalRivalCurriculum
+from youmu_clean_curriculum import YoumuCleanCurriculum, load_modern_anchors, SHARES as YOUMU_CLEAN_SHARES, STYLES
+from normal_human_aux import NormalHumanAux
 from train_bc_gru import configure_gru_precision, model_dimensions, positive_int
 from lua_difficulties import DEFAULT_MIX, parse_mix
 from pipeline_telemetry import WORKER_TELEMETRY, resources, summarize
@@ -95,6 +99,18 @@ def args_for_run(argv=None):
                    help="Start fresh checkpoint selection and rolling episode windows after changing the training mix")
     p.add_argument("--full-match-frames", type=positive_int,
                    help="Use a BO3 curriculum with this total fighting-frame limit")
+    p.add_argument("--reward-profile", choices=("legacy", "rival_normal_v3_3", "clean_v2"), default="legacy")
+    p.add_argument("--youmu-clean-curriculum", action="store_true", help="Use the Round 2 BO3 and escape sparring mix")
+    p.add_argument("--round3b-youmu", action="store_true", help="Use the V5.3 co-evolution curriculum")
+    p.add_argument("--candidate-updates", type=positive_int, nargs="+", default=[],
+                   help="Keep immutable JSON, binary and native actor checkpoints at these updates")
+    p.add_argument("--balance-lua-starts", action="store_true", help="Prioritize least-played Lua characters in Round 2")
+    p.add_argument("--modern-grpo-indices", type=Path, help="Verified two-sided modern replay deck provenance by anchor")
+    p.add_argument("--normal-pool", type=Path, help="Audited snapshot bank for the normal-rival matchup curriculum")
+    p.add_argument("--normal-pool-sha256")
+    p.add_argument("--round3a-rivals", action="store_true", help="Use the V3.4 normal rival and modern-deck curriculum")
+    p.add_argument("--normal-lua-share", type=probability, default=.20,
+                   help="Fraction of the normal curriculum's 25%% selfplay/Lua starts assigned to Lua")
     p.add_argument("--schedule-start-update", type=positive_int, default=1,
                    help="First update at the initial LR and KL coefficients")
     p.add_argument("--bc-ckpt", type=Path)
@@ -105,6 +121,8 @@ def args_for_run(argv=None):
     p.add_argument("--wasted-spell-penalty", type=nonnegative, default=0.,
                    help="Cost-scaled penalty for each of the first 6 whiffed or ineffectively blocked spells per episode")
     p.add_argument("--counter-taken-penalty", type=nonnegative, default=0., help="Penalty for each of the first 5 counter-hits taken per episode")
+    p.add_argument("--raw-attack-spell-penalty", type=nonnegative, default=0.)
+    p.add_argument("--raw-charge-attempt-penalty", type=nonnegative, default=0.)
     p.add_argument("--uncovered-charge-penalty", type=nonnegative, default=0.)
     p.add_argument("--gapless-236b-bonus", type=nonnegative, default=0.)
     p.add_argument("--gapped-236-penalty", type=nonnegative, default=0.)
@@ -112,6 +130,7 @@ def args_for_run(argv=None):
     p.add_argument("--grpo-pool-sha256", help="Digest from an independent training-only pool audit")
     p.add_argument("--grpo-ratio", type=probability, default=0., help="Additional grouped macro steps relative to the ordinary rollout, rounded up to complete groups")
     p.add_argument("--grpo-group-size", type=int, choices=range(4, 9), default=6)
+    p.add_argument("--grpo-max-groups", type=positive_int, help="Cap independent anchor draws per update")
     p.add_argument("--grpo-horizon", type=positive_int, default=180)
     p.add_argument("--grpo-coef", type=nonnegative, default=1.)
     p.add_argument("--grpo-adv-clip", type=nonnegative, default=3.)
@@ -147,6 +166,12 @@ def args_for_run(argv=None):
     p.add_argument("--wakeup-mix", action="store_true", help="Mix rolls, guard and mash on sparring wakeup")
     p.add_argument("--whiff-punish", action="store_true", help="Chase pressure whiffs and interrupt 66A gaps")
     p.add_argument("--demo-data", type=Path)
+    p.add_argument("--normal-aux-data", type=Path, help="Audited train-only labeled human decision windows")
+    p.add_argument("--normal-aux-sha256", help="Independent SHA-256 of normal-aux-data/manifest.json")
+    p.add_argument("--normal-aux-coef", type=nonnegative, default=0., help="Human action imitation loss weight")
+    p.add_argument("--normal-aux-batch-size", type=positive_int, default=24)
+    p.add_argument("--normal-aux-delay-coef", type=nonnegative, default=.25)
+    p.add_argument("--verified-demo-routes-sha256", help="Audited digest of the per-character Cleista routes.json")
     p.add_argument("--demo-coef", type=nonnegative, default=0.)
     p.add_argument("--demo-batch-size", type=positive_int, default=64)
     p.add_argument("--guard-crush-bonus", type=float, default=0., help="Reward per opposing guard crush, up to 3 per episode")
@@ -246,11 +271,35 @@ def args_for_run(argv=None):
         p.error("Invalid BO3 curriculum frame limit or sampling probabilities")
     if args.schedule_start_update > 1 and (not resume_path or args.schedule_start_update > saved["update"] + 1):
         p.error("The schedule must start by the first update of this run")
-    for kind in ("combo", "grpo"):
+    for kind in ("combo", "grpo", "normal"):
         digest = getattr(args, f"{kind}_pool_sha256")
         if digest is not None and (not getattr(args, f"{kind}_pool") or len(digest) != 64 or
                                    any(c not in "0123456789abcdef" for c in digest)):
             p.error(f"--{kind}-pool-sha256 requires a pool and a lowercase SHA-256 digest")
+    if args.normal_pool and (not args.normal_pool_sha256 or args.reward_profile != "rival_normal_v3_3"
+                             or not args.full_match_frames):
+        p.error("--normal-pool requires its SHA-256, rival_normal_v3_3 and --full-match-frames")
+    if args.round3a_rivals and (not args.normal_pool or args.p1_deck is not None):
+        p.error("--round3a-rivals requires a verified normal pool and modern decks")
+    if args.round3b_youmu and not args.youmu_clean_curriculum:
+        p.error("--round3b-youmu requires --youmu-clean-curriculum")
+    if args.normal_pool and any((args.combo_ratio, args.snapshot_ratio, args.specialist_ratio,
+                                 args.sparring_ratio, args.human_opp_prob)):
+        p.error("--normal-pool has its own reset and opponent distribution")
+    if args.reward_profile == "rival_normal_v3_3" and args.grpo_ratio:
+        p.error("rival_normal_v3_3 requires GRPO off")
+    if args.youmu_clean_curriculum and (args.reward_profile != "clean_v2" or not args.grpo_pool_sha256 or not args.modern_grpo_indices or
+                                        args.normal_pool or args.p1_deck is not None or
+                                        any((args.snapshot_ratio, args.combo_ratio, args.specialist_ratio,
+                                             args.sparring_ratio, args.human_opp_prob))):
+        p.error("Youmu Round 2 uses clean_v2, a verified GRPO pool, modern decks and its own opponent distribution")
+    digest = args.verified_demo_routes_sha256
+    if digest is not None and (not args.demo_data or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+        p.error("--verified-demo-routes-sha256 requires --demo-data and a lowercase SHA-256 digest")
+    if args.normal_aux_coef or args.normal_aux_data or args.normal_aux_sha256:
+        if not (args.reward_profile == "rival_normal_v3_3" and args.normal_aux_coef > 0 and args.normal_aux_data
+                and len(args.normal_aux_sha256 or "") == 64 and all(c in "0123456789abcdef" for c in args.normal_aux_sha256)):
+            p.error("Normal human supervision requires rival_normal_v3_3, a positive coefficient, a dataset and its manifest SHA-256")
     if args.combo_horizon > 65535 or any(not math.isfinite(v) or v < 0 for v in (args.limit100_bonus, args.combo_drop_penalty)):
         p.error("Invalid combo horizon or reward coefficients")
     if (args.grpo_ratio and not args.grpo_pool or args.grpo_horizon > 65535 or
@@ -270,9 +319,26 @@ def args_for_run(argv=None):
     new_shaping = {"limit100SpiritWaste": args.limit100_spirit_waste_penalty,
                    "remiliaReboundPunish": args.remilia_rebound_punish_bonus,
                    "remiliaReboundMiss": args.remilia_rebound_miss_penalty,
+                   "rawAttackSpell": args.raw_attack_spell_penalty, "rawChargeAttempt": args.raw_charge_attempt_penalty,
                    "uncoveredCharge": args.uncovered_charge_penalty, "gapless236b": args.gapless_236b_bonus,
                    "gapped236": args.gapped_236_penalty}
     args.pressure_reward.update({key: value for key, value in new_shaping.items() if value})
+    if args.reward_profile != "legacy":
+        flags = {part.split("=", 1)[0] for part in (argv if argv is not None else sys.argv[1:])}
+        profile_owned = ("win_bonus", "dmg_taken_weight", "guard_crush_bonus", "spirit_dmg_coef",
+                         "counter_hit_bonus", "escape_catch_bonus", "block_bonus", "graze_bonus",
+                         "wasted_spell_penalty", "counter_taken_penalty", "self_crush_penalty",
+                         "low_spirit_flight_penalty", "charged_guard_crush_bonus", "limit100_bonus",
+                         "combo_drop_penalty", "tech_catch_bonus", "punish_bonus",
+                         "limit100_spirit_waste_penalty", "remilia_rebound_punish_bonus",
+                         "remilia_rebound_miss_penalty", "raw_attack_spell_penalty", "raw_charge_attempt_penalty",
+                         "uncovered_charge_penalty", "gapless_236b_bonus", "gapped_236_penalty")
+        conflicting = flags.intersection("--" + key.replace("_", "-") for key in profile_owned)
+        if conflicting:
+            p.error("Named reward coefficients are fixed; omit " + ", ".join(sorted(conflicting)))
+        if "--ent-coef" not in flags and not resume_path:
+            args.ent_coef = 0.
+        args.pressure_reward = {}
     if any(not math.isfinite(v) or v < 0 for v in (*args.pressure_reward.values(), args.bc_aux_coef)):
         p.error("Pressure and BC auxiliary coefficients must be finite and nonnegative")
     return args
@@ -797,6 +863,8 @@ class Opponents:
         if not args.all_chars and self.allowed != (5,):
             raise ValueError("Mirror macro checkpoints support only opponent 5")
         self.snapshot_chars = ()
+        self.normal = NormalRivalCurriculum(args, self.anchor_chars) if getattr(args, "normal_pool", None) else None
+        self.youmu_clean = YoumuCleanCurriculum(args, self.anchor_chars) if getattr(args, "youmu_clean_curriculum", False) else None
         if args.snapshot_ratio:
             descriptors = json.loads(args.snapshot_pool.read_bytes())["snapshots"]
             present = {row["opponent"] for row in descriptors}
@@ -810,6 +878,8 @@ class Opponents:
         for path in (self.args.snapshot_pool, self.args.combo_pool, self.args.specialist_pool):
             if path is not None:
                 chars.update(snapshot_characters(path))
+        if self.normal:
+            chars.update(self.normal.chars)
         return tuple(sorted(chars))
 
     def worker_resources(self):
@@ -823,6 +893,10 @@ class Opponents:
             if learner in self.allowed:
                 models.extend(self.snapshots or [self.bc_path])
         resources = [("model", str(path.resolve())) for path in dict.fromkeys(models)]
+        if self.youmu_clean:
+            resources.append(("pool", str(self.youmu_clean.path), {"grpo": True, "verifiedSha256": self.youmu_clean.digest}))
+        if self.normal:
+            resources.append(("pool", str(self.normal.path), {"normal": True, "verifiedSha256": self.normal.digest}))
         for kind, path, ratio in (("specialist", args.specialist_pool, args.specialist_ratio),
                                   ("combo", args.combo_pool, args.combo_ratio),
                                   ("pressure", args.snapshot_pool, args.snapshot_ratio)):
@@ -888,6 +962,13 @@ class Opponents:
 
 
 def episode_config(args, pool, seed, env_dim):
+    profile = getattr(args, "reward_profile", "legacy")
+    if getattr(pool, "youmu_clean", None):
+        return pool.youmu_clean.episode(args, pool, seed)
+    if getattr(pool, "normal", None):
+        opponent, normal = pool.normal.episode(args, pool, seed)
+        return {"oppChars": pool.allowed, "seed": seed, "gamma": args.gamma, "maxFrames": args.max_frames,
+                "rewardProfile": profile, "opponent": opponent, **normal}
     draw = random.Random(seed ^ 0x5743).random()
     options = {}
     if args.opp_char_dropout > 0:
@@ -924,6 +1005,12 @@ def episode_config(args, pool, seed, env_dim):
             options["p1Deck"] = args.p1_deck
     if args.wakeup_mix or args.whiff_punish:
         options.update(wakeupMix=args.wakeup_mix, whiffPunish=args.whiff_punish)
+    if profile != "legacy":
+        options["rewardProfile"] = profile
+        if not any(k in options for k in ("snapshotPool", "comboPool", "specialistPool")):
+            options.update(fullMatch=True, maxFrames=getattr(args, "full_match_frames", None) or 25000)
+        return {"oppChars": pool.allowed, "seed": seed, "gamma": args.gamma, "maxFrames": args.max_frames,
+                "opponent": opponent, **options}
     options["pressureReward"] = args.pressure_reward
     if args.self_crush_penalty or args.low_spirit_flight_penalty:
         options.update(selfCrushPenalty=args.self_crush_penalty, lowSpiritFlightPenalty=args.low_spirit_flight_penalty)
@@ -968,6 +1055,9 @@ class EpisodeQueues:
         self.prefetch = prefetch
         self.queues = [deque() for _ in range(worker_count)]
         self.active_cost = np.zeros((worker_count, self.k), dtype=np.int64)
+        self.curriculum_starts = {}
+        self.round3a_start_details = {}
+        self.lua_character_starts = {}
 
     def sample(self, size):
         seeds = range(self.next_seed, self.next_seed + size)
@@ -1008,6 +1098,17 @@ class EpisodeQueues:
                     raise RuntimeError("Unexpected reset queue order")
             self.active_cost[worker, index] = opponent_cost(config)
             self.reset_counts[worker * self.k + index] += 1
+            if category := config.get("curriculumCategory"):
+                self.curriculum_starts[category] = self.curriculum_starts.get(category, 0) + 1
+                if config.get("round3a"):
+                    opponent = config["opponent"]
+                    detail = (config.get("scenarioTag") or opponent.get("name")
+                              or opponent.get("scriptId") or str(opponent["oppCharId"]))
+                    key = f"{category}/{detail}"
+                    self.round3a_start_details[key] = self.round3a_start_details.get(key, 0) + 1
+                if category == "lua" and config.get("modernDecks"):
+                    char = config["opponent"]["oppCharId"]
+                    self.lua_character_starts[char] = self.lua_character_starts.get(char, 0) + 1
 
     def restart(self, index):
         worker, local = divmod(index, self.k)
@@ -1285,6 +1386,7 @@ class DemoBatches:
     def __init__(self, args, meta):
         self.options = SimpleNamespace(seq_len=args.chunk_len, stride=args.chunk_len, batch_size=args.demo_batch_size,
                                        pin_memory=False, val_groups=0, seed=args.seed, class_weight_pow=0., wait_weight=1.)
+        self.options.verified_demo_routes_sha256 = getattr(args, "verified_demo_routes_sha256", None)
         self.data = Dataset(self.options, meta, data_path=args.demo_data, demo=True)
 
     def loss(self, actor, shifts):
@@ -1301,7 +1403,7 @@ class DemoBatches:
 
 def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, delay_masks, actions, old_lp,
              advantage, target, prev_done, actor_initial, critic_initial, ref_output, shifts, kl_coef,
-             ref_log_probs=None, grouped=(), demo=None):
+             ref_log_probs=None, grouped=(), demo=None, normal_aux=None):
     def chunks(x):
         return as_chunks(x, args.chunk_len)
 
@@ -1356,6 +1458,9 @@ def optimize(args, actor, critic, ref, optimizer, params, obs, macro_masks, dela
                 demo_loss, correct, count = demo.loss(actor, shifts)
                 loss = loss + args.demo_coef * demo_loss
                 demo_totals += torch.stack((demo_loss.detach(), correct, count))
+            if normal_aux is not None:
+                human_loss = normal_aux.loss(actor, shifts, training_rng(torch.device("cpu")))
+                loss = loss + args.normal_aux_coef * human_loss
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norm = nn.utils.clip_grad_norm_(params, args.max_grad_norm, error_if_nonfinite=True)
@@ -1390,7 +1495,40 @@ def average(episodes, field):
 
 
 def win_rate(episodes):
+    if any("matchCompleted" in x for x in episodes):
+        episodes = [x for x in episodes if x.get("matchCompleted", True)]
     return sum(x["winner"] == "neural_p1" for x in episodes) / len(episodes) if episodes else None
+
+
+def bootstrap_time_limits(completed, rewards, dt, critic, meta, obs, resets, critic_initial, chunk, gamma):
+    """Add discounted successor values to time-limit TD targets, keeping episode traces separate."""
+    boundaries = []
+    for item in completed:
+        successor = item.pop("bootstrapObservation", None)
+        if successor is not None:
+            t, env = item.pop("_rolloutLocation")
+            boundaries.append((t, env, successor))
+    if not boundaries:
+        return rewards
+    device = obs[0].device
+    batch = MacroFrameBatch(meta, len(boundaries))
+    fields = ["self", "env", "selfAct", "oppAct"]
+    if batch.hands:
+        fields.extend(("selfCards", "oppCards"))
+    batch.load([np.asarray([record[field] for _, _, record in boundaries]) for field in fields])
+    hidden = []
+    for t, env, _ in boundaries:
+        start = (t // chunk) * chunk
+        initial = critic_initial[t // chunk, env].view(1, 1, -1)
+        frames = tuple(x[start:t + 1, env].unsqueeze(0) for x in obs)
+        _, carry = critic(frames, initial, resets[start:t + 1, env].unsqueeze(0))
+        hidden.append(carry)
+    terminal = tuple(x.to(device).unsqueeze(1) for x in batch.tensors)
+    values, _ = critic(terminal, torch.cat(hidden, dim=1))
+    td_rewards = rewards.copy()
+    for (t, env, _), estimate in zip(boundaries, values[:, 0].tolist()):
+        td_rewards[t, env] += gamma ** int(dt[t, env]) * estimate
+    return td_rewards
 
 
 def rollout_inference_target(args, worker_count):
@@ -1452,6 +1590,9 @@ def collect_rollout(args, actor, workers, readers, staging, obs, masks, delay_ma
             depth[w] += 1
             timings["scatter"] += time.perf_counter() - mark
             if episodes:
+                for i, item in episodes:
+                    if item.get("bootstrapObservation") is not None:
+                        item["_rolloutLocation"] = (t, i)
                 completed.extend((t, i, item) for i, item in episodes)
                 mark = time.perf_counter()
                 indices = [i for i, _ in episodes]
@@ -1586,7 +1727,10 @@ def collect_js_rollout(args, workers, readers, queues, records, hidden, timings)
             queues.consume(w, configs, meta["resetEnvs"])
             for item in meta["episodes"]:
                 local = item.pop("envIndex")
-                completed.append((depths[w, local] + item.pop("step"), w * k + local, item))
+                t, env = int(depths[w, local]) + item.pop("step"), w * k + local
+                if item.get("bootstrapObservation") is not None:
+                    item["_rolloutLocation"] = (t, env)
+                completed.append((t, env, item))
             offset = 0
             for local, count in enumerate(meta["counts"]):
                 depth = depths[w, local]
@@ -1604,6 +1748,15 @@ def collect_js_rollout(args, workers, readers, queues, records, hidden, timings)
     return [item for _, _, item in sorted(completed, key=lambda row: row[:2])], total, refills
 
 
+def verify_clean_episode(episode):
+    ledger = episode.get("rewardLedger", {})
+    if episode.get("rewardProfile") != "clean_v2" or len(ledger) != 10:
+        raise RuntimeError("Incorrect Round 2 episode reward ledger")
+    signed = sum(record["signed"] for actors in ledger.values() for record in actors)
+    if not math.isclose(episode["reward"], signed, abs_tol=1e-7, rel_tol=1e-9):
+        raise RuntimeError("Episode return contains reward outside the clean_v2 ledger")
+
+
 class GroupedRollouts:
     def __init__(self, args, meta, workers):
         self.args, self.meta, self.workers = args, meta, workers
@@ -1613,6 +1766,9 @@ class GroupedRollouts:
         self.char = 5 if args.p1_char is None else args.p1_char
         self.rows = [(i, row) for i, row in enumerate(pool["snapshots"]) if row["targetChar"] == self.char
                      and (args.opp_chars is None or row["opponent"] in args.opp_chars)]
+        self.modern_decks = load_modern_anchors(args, pool["snapshots"]) if getattr(args, "youmu_clean_curriculum", False) else None
+        if self.modern_decks is not None:
+            self.rows = [(i, row) for i, row in self.rows if i in self.modern_decks]
         if not self.rows:
             raise ValueError("No GRPO snapshots for the learner and configured opponents")
         self.size = args.grpo_group_size
@@ -1620,15 +1776,18 @@ class GroupedRollouts:
 
     def configs(self, index, group, seeds):
         args = self.args
+        profile = getattr(args, "reward_profile", "legacy")
+        shaping = {"rewardProfile": profile} if profile != "legacy" else {
+            "dmgTakenWeight": args.dmg_taken_weight, "winBonus": args.win_bonus, "pressureReward": args.pressure_reward,
+            "selfCrushPenalty": args.self_crush_penalty, "lowSpiritFlightPenalty": args.low_spirit_flight_penalty,
+            "limit100Bonus": args.limit100_bonus, "comboDropPenalty": args.combo_drop_penalty, "punishBonus": args.punish_bonus}
         return iter({"grpoPool": str(args.grpo_pool.resolve()), "grpoIndex": index, "grpoChar": self.char,
                      **({"grpoPoolSha256": args.grpo_pool_sha256} if args.grpo_pool_sha256 is not None else {}),
                      "wakeupMix": args.wakeup_mix, "whiffPunish": args.whiff_punish,
                      "grpoGroup": group, "grpoHorizon": args.grpo_horizon,
+                     **({"modernSnapshotDecks": self.modern_decks[index]} if getattr(self, "modern_decks", None) else {}),
                      "seed": seed, "gamma": args.gamma, "maxFrames": args.max_frames,
-                     "dmgTakenWeight": args.dmg_taken_weight, "winBonus": args.win_bonus,
-                     "pressureReward": args.pressure_reward, "selfCrushPenalty": args.self_crush_penalty,
-                     "lowSpiritFlightPenalty": args.low_spirit_flight_penalty, "limit100Bonus": args.limit100_bonus,
-                     "comboDropPenalty": args.combo_drop_penalty, "punishBonus": args.punish_bonus}
+                     "modernDecks": getattr(args, "youmu_clean_curriculum", False), **shaping}
                     for seed in seeds)
 
     def js(self, actor, shifts):
@@ -1706,7 +1865,7 @@ class GroupedRollouts:
         trajectories, by_tag = [], {}
         groups = steps = zero = 0
         self.workers.start_update()
-        while steps < budget:
+        while steps < budget and (not getattr(args, "grpo_max_groups", None) or groups < args.grpo_max_groups):
             index, anchor = rng.choice(self.rows)
             rng_seed = rng.getrandbits(32)
             seeds = [(rng_seed + i) % (1 << 32) for i in range(self.size)]
@@ -1719,6 +1878,12 @@ class GroupedRollouts:
             if len(group) != self.size or any(row.episode["grpoGroup"] != groups or any(
                 row.episode["snapshot"][key] != anchor[key] for key in ("replay", "side", "frame", "round", "category")) for row in group):
                 raise RuntimeError("GRPO trajectories did not share their assigned anchor")
+            if getattr(args, "reward_profile", "legacy") != "legacy" and any(
+                    row.episode.get("rewardProfile") != args.reward_profile for row in group):
+                raise RuntimeError("Incorrect grouped rollout reward profile")
+            if getattr(args, "reward_profile", "legacy") == "clean_v2":
+                for row in group:
+                    verify_clean_episode(row.episode)
             returns = [float(np.dot(row.rewards, args.gamma ** np.r_[0, np.cumsum(row.dt[:-1])])) for row in group]
             if not np.isfinite(returns).all() or any(not np.all(row.dt) for row in group):
                 raise RuntimeError("Nonfinite or zero-duration grouped trajectory")
@@ -1751,6 +1916,9 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
         rollout_device = torch.device("cpu") if args.rollout_infer_device == "cpu" else device
         cpu_offload = rollout_device != device
         demo = DemoBatches(args, meta) if args.demo_coef else None
+        normal_aux = (NormalHumanAux(args.normal_aux_data, args.normal_aux_sha256, meta,
+                                     args.normal_aux_batch_size, args.normal_aux_delay_coef)
+                      if getattr(args, "normal_aux_coef", 0) else None)
         staging = RolloutStaging(meta, n, rollout_device)
         batch = staging.batch
         rollout_obs = tuple(torch.empty((horizon, *x.shape), dtype=x.dtype, device=rollout_device) for x in batch.tensors)
@@ -1788,6 +1956,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
         combo = deque(maxlen=args.rolling_episodes)
         per_difficulty = {name: deque(maxlen=args.rolling_episodes) for name, _ in args.lua_difficulties}
         drill_opponents = ("defense-sparring", "always-tech", "tech_reactive", "iron_turtle", "remilia_22b")
+        if getattr(args, "youmu_clean_curriculum", False):
+            drill_opponents = (*drill_opponents, *STYLES)
         record_counts = {name: 0 for name in (*per_difficulty, "neural", *drill_opponents)}
         resets_by_env = np.zeros(n, np.int64)
         selected_update, best_state, best_score = 0, None, (-1., -math.inf)
@@ -1875,6 +2045,24 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
               "elapsedSeconds": elapsed_before, "updates": updates}
     if demo is not None:
         report.update(demoData=str(args.demo_data), demoCoef=args.demo_coef, demoBatchSize=args.demo_batch_size)
+    if normal_aux is not None:
+        report["normalHumanAux"] = {"manifestSha256": args.normal_aux_sha256,
+                                    "windowsSha256": normal_aux.manifest["windowsSha256"],
+                                    "sourceBcSha256": normal_aux.manifest["sourceBcSha256"],
+                                    "featuresSha256": normal_aux.manifest["featuresSha256"],
+                                    "windows": normal_aux.count, "batchSize": args.normal_aux_batch_size,
+                                    "coefficient": args.normal_aux_coef, "delayCoefficient": args.normal_aux_delay_coef}
+    profile = getattr(args, "reward_profile", "legacy")
+    if profile != "legacy":
+        report.update(rewardProfile=profile, rewardTableSha256=meta["reward_table_sha256"],
+                      normalPool=str(args.normal_pool) if args.normal_pool else None,
+                      normalPoolSha256=args.normal_pool_sha256)
+        if pool.normal:
+            report["normalStartProbabilities"] = pool.normal.shares
+        if getattr(pool, "youmu_clean", None):
+            report["youmuCleanStartProbabilities"] = pool.youmu_clean.shares
+            report["grpoPoolSha256"] = args.grpo_pool_sha256
+            report["grpoMaxGroups"] = args.grpo_max_groups
     if js_rollout:
         report["initialWeightSyncMs"] = initial_sync * 1000
         report["initialWeightCopyMs"] = initial_copy
@@ -1984,7 +2172,9 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                         raise RuntimeError(f"Initial online vs recurrent log-probability mismatch: {error}")
                     print(f"Initial masked joint log-probability parity: {error:.3g}", flush=True)
                 values_np = values.cpu().numpy()
-                raw_adv = semi_mdp_gae(rewards, dt, done, values_np, bootstrap.cpu().numpy(),
+                td_rewards = bootstrap_time_limits(completed, rewards, dt, critic, meta, obs, resets,
+                                                  critic_initial, chunk, args.gamma) if profile != "legacy" else rewards
+                raw_adv = semi_mdp_gae(td_rewards, dt, done, values_np, bootstrap.cpu().numpy(),
                                        args.gamma, args.gae_lambda)
                 if not np.isfinite(raw_adv).all() or not np.isfinite(rewards).all() or not np.all(dt):
                     raise RuntimeError("Nonfinite Semi-MDP rollout or zero duration")
@@ -1997,7 +2187,7 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
             for item in completed:
                 recent.append(item)
                 if item["opponentType"] == "lua":
-                    if not item.get("snapshot"):
+                    if not item.get("snapshot") and item.get("matchCompleted", True):
                         lua.append(item)
                     if item.get("difficulty") in per_difficulty:
                         per_difficulty[item["difficulty"]].append(item)
@@ -2025,6 +2215,8 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                 ref_args["grouped"] = grouped
             if demo is not None:
                 ref_args["demo"] = demo
+            if normal_aux is not None:
+                ref_args["normal_aux"] = normal_aux
             policy_loss, value_loss, entropy, kl, clip, aux, approx_kl, grad_norm, max_grad_norm, *demo_stats = optimize(
                 args, actor, critic, ref, optimizer, params, obs, masks, delay_masks, actions, old_lp,
                 advantage, target, resets, actor_initial, critic_initial, reference, shifts, kl_coef, **ref_args)
@@ -2042,6 +2234,12 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
             path.parent.mkdir(exist_ok=True)
             export_policy(meta, snapshot(actor), path)
             pool.add(path)
+        if update in getattr(args, "candidate_updates", ()):
+            directory = args.out_dir / "candidates" / f"U{update}"
+            directory.mkdir(parents=True, exist_ok=False)
+            write_checkpoint(directory, stem, meta, snapshot(actor), snapshot(critic))
+            (directory / f"{stem}.bin").write_bytes(pack_actor(actor, meta, stem))
+            json_atomic(directory / "ready.json", {"update": update, "stem": stem})
         gc_tail = workers.drain_gc()
         behavior_stats = None
         if workers.behavior:
@@ -2049,8 +2247,23 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
             chosen_macros = records["action"][..., 0].T if js_rollout else rollout_actions[..., 0].cpu().numpy()
             behavior_stats = summarize_behavior(
                 opponents, chosen_macros, workers.rollout_entropy.cpu().numpy(), values_np + raw_adv, raw_adv,
-                completed, workers.behavior_totals, {"approxKl": approx_kl, "kl": kl, "bcForwardKl": aux})
+                completed, workers.behavior_totals, {"approxKl": approx_kl, "kl": kl, "bcForwardKl": aux},
+                **({"reward_profile": profile} if profile != "legacy" else {}))
+            if profile != "legacy":
+                def selection_counts(selected):
+                    counts = np.bincount(selected.ravel(), minlength=MACROS)
+                    return {"decisions": int(counts.sum()), "wait": int(counts[0]),
+                            "waitGuard": int(counts[[0, 2, 4]].sum()), "attacks": int(counts[28:51].sum())}
+                behavior_stats["normalSelections"] = {
+                    "overall": selection_counts(chosen_macros),
+                    "byOpponentCode": {str(code): selection_counts(chosen_macros[opponents == code])
+                                       for code in np.unique(opponents)}}
         elapsed = time.perf_counter() - start
+        if getattr(args, "round3b_youmu", False):
+            ledger = behavior_stats["rewardShares"]
+            residual = abs(sum(item["signedMean"] for item in ledger.values()) - float(rewards.mean()))
+            if behavior_stats["unmappedRewardAbsolute"] or not math.isfinite(residual) or residual > 1e-7:
+                raise RuntimeError(f"Unreconciled clean_v2 rollout at U{update}: {residual}")
         scatter = timings.pop("scatter")
         mean_reset_worker = timings.pop("resetWorker") / worker_count
         timings["other"] = max(0, elapsed - sum(timings.values()))
@@ -2089,6 +2302,40 @@ def train(args, meta, actor, critic, ref, workers, device, pool, readers, stop, 
                  "timingBreakdown": timings}
         if demo_stats:
             stats.update(zip(("demo_loss", "demo_acc"), demo_stats))
+        if normal_aux is not None:
+            stats["normalHumanAux"] = normal_aux.update_stats()
+            stats["normalHumanAux"]["weightedLoss"] = stats["normalHumanAux"]["loss"] * args.normal_aux_coef
+        if profile != "legacy":
+            stats["rewardProfile"] = profile
+            stats["curriculumStarts"] = dict(queues.curriculum_starts)
+            queues.curriculum_starts.clear()
+            if getattr(args, "round3a_rivals", False):
+                stats["round3aStartDetails"] = dict(queues.round3a_start_details)
+                queues.round3a_start_details.clear()
+            stats["pressureEvents"] = {key: sum(e.get("pressureEvents", {}).get(key, 0) for e in completed)
+                                       for key in sorted({k for e in completed for k in e.get("pressureEvents", {})})}
+            stats["curriculumEpisodesFinished"] = {
+                k: sum(e.get("curriculumCategory") == k for e in completed)
+                for k in (pool.normal.shares if pool.normal else ("cross", "u420", "selfplay", "lua", "snapshot"))}
+            stats["truncatedEpisodes"] = sum(bool(e.get("truncated")) for e in completed)
+            stats["completedFreshMatches"] = sum(bool(e.get("matchCompleted")) for e in completed)
+            if getattr(pool, "youmu_clean", None):
+                stats["luaStartsByCharacter"] = dict(queues.lua_character_starts)
+                pool.youmu_clean.count_lua(queues.lua_character_starts)
+                queues.lua_character_starts.clear()
+                groups = {}
+                for e in completed:
+                    verify_clean_episode(e)
+                    group = groups.setdefault(e["curriculumCategory"], {"episodes": 0, "wins": 0, "decided": 0,
+                                              "truncated": 0, "macroSteps": 0, "gameFrames": 0})
+                    group["episodes"] += 1
+                    group["wins"] += e["winner"] == "neural_p1" or e.get("drillRoundWinner") == "learner"
+                    group["decided"] += bool(e.get("matchCompleted") or e.get("drillRoundWinner"))
+                    group["truncated"] += bool(e.get("truncated"))
+                    group["macroSteps"] += e["macroSteps"]
+                    group["gameFrames"] += e["frames"]
+                stats["curriculumOutcomes"] = groups
+                stats["curriculumEpisodesFinished"] = {k: v["episodes"] for k, v in groups.items()}
         if grpo_stats is not None:
             stats["grpo"] = grpo_stats
         for field, keys in [("pool", ("lua", "anchor", "selfplay", *drill_opponents)), ("oppCharId", range(20))]:
@@ -2218,6 +2465,9 @@ def prepare_training(args, device):
     actor.to(device)
     meta = {k: v for k, v in ckpt.items() if k != "model_state"}
     meta.update(actionable_decisions=True, skip_forced_observation=True)
+    if getattr(args, "reward_profile", "legacy") != "legacy":
+        meta["reward_profile"] = args.reward_profile
+        meta["reward_table_sha256"] = hashlib.sha256(Path(__file__).with_name("normal-reward-table.json").read_bytes()).hexdigest()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     bc_json = (args.bc_json or args.bc_ckpt.with_suffix(".json")).resolve()
     if not bc_json.is_file():

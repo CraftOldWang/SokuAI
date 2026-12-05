@@ -106,17 +106,20 @@ function localSeeds(tag, state, side, data) {
 
 export async function buildCleistaDemos({
   poolPath = fileURLToPath(defaultPool), outDir, schema = MACRO_V4_SCHEMA, tags = [], charId, verifiedSources, preferCombo,
-  seedRoutes, fromRoutes,
+  seedRoutes, fromRoutes, trimTrailingWaits = false,
   effort = 'quick', maxAnchors = Infinity, maxTicks = effort === 'thorough' ? 25000 : 6000,
-  maxLength = 4, maxRoutes = 5, valGroups = 1, onAnchor,
+  maxLength = 4, maxRoutes = 5, valGroups = 1, maxDemos = Infinity, shard, collectDemos, onAnchor,
 } = {}) {
   if (!Object.hasOwn(schemas, schema) || !outDir) throw Error('Expected a supported --schema and --out-dir');
   if (!['quick', 'thorough'].includes(effort)) throw RangeError('Unknown effort ' + effort);
   if (![maxTicks, maxLength, maxRoutes, valGroups].every(n => Number.isSafeInteger(n) && n > 0) ||
+    !(maxDemos === Infinity || Number.isSafeInteger(maxDemos) && maxDemos > 0) ||
     !(maxAnchors === Infinity || Number.isSafeInteger(maxAnchors) && maxAnchors > 0) ||
     charId !== undefined && (!Number.isInteger(charId) || charId < 0 || charId >= 20)) {
     throw RangeError('Invalid Cleista builder limits or character');
   }
+  if (shard && (!Number.isInteger(shard.count) || !Number.isInteger(shard.index) ||
+      shard.count < 1 || shard.index < 0 || shard.index >= shard.count)) throw Error('Invalid search shard');
   let saved;
   if (fromRoutes) {
     if (seedRoutes) throw Error('Choose either saved decisions or search seeds');
@@ -147,7 +150,6 @@ export async function buildCleistaDemos({
   const groups = Map.groupBy(selected, entry => entry.charId);
   const audit = verifiedSources ? {heldOutOverlap:0, sourcePools:pools.map(pool => pool.audit.auditedPoolSha256)}
     : pools.length === 1 ? pools[0].audit : {heldOutOverlap:0, pools:pools.map(pool => pool.audit)};
-  const dataByMatch = new Map();
   const results = [];
   for (const [id, entries] of groups) {
     if (preferCombo && !saved) {
@@ -164,15 +166,16 @@ export async function buildCleistaDemos({
       return interleave(byOpponent.map(anchors =>
         interleave([...Map.groupBy(anchors, entry => String(entry.row.set)).values()])));
     }));
-    const anchors = ordered.slice(0, maxAnchors);
+    const order = new Map(ordered.map((entry,index)=>[anchorIdOf(entry),index]));
+    const anchors = ordered.slice(0, maxAnchors).filter((_,i)=>!shard || i % shard.count === shard.index);
+    const data = await loadMatchData([...new Set([id, ...anchors.map(entry => entry.row.opponent)])]);
     const demos = [];
+    let attempted = 0;
     for (const { row, digest, restore } of anchors) {
+      if (demos.length >= maxDemos) break;
+      attempted++;
       const { state, key } = restore(row);
-      const ids = state.players.map(p => p.characterId).sort((a, b) => a - b);
-      const match = ids.join('/');
-      if (!dataByMatch.has(match)) dataByMatch.set(match, await loadMatchData(ids));
       const tag = tagOf(key);
-      const data = dataByMatch.get(match);
       const anchorId = anchorIdOf({row, digest});
       if (saved) {
         const route = saved.get(anchorId);
@@ -181,11 +184,13 @@ export async function buildCleistaDemos({
             route.tag !== tag || route.kind !== kind || route.side !== key.side || route.round !== key.round) {
           throw Error('Saved route does not match its snapshot: ' + anchorId);
         }
-        const demo = replayMacroTrajectory({state, side:key.side, data, kind, schema}, route.decisions);
+        const settle = Array.from({length:route.settleWaits ?? 0}, () => ({macroId:0, delayBucket:0}));
+        const defensePlanVersion = route.defensePlanVersion ?? 1;
+        const demo = replayMacroTrajectory({state, side:key.side, data, kind, schema, defensePlanVersion}, [...route.decisions, ...settle]);
         if (!demo.verified || ['damage', 'hits', 'limit', 'knockdown', 'meterSpent', 'spiritSpent'].some(k => demo[k] !== route[k])) {
           throw Error('Saved macro outcome changed at ' + anchorId);
         }
-        demos.push({...route, ...demo, expected:route.cleistaRoute, oppChar:key.opponent});
+        demos.push({...route, ...demo, defensePlanVersion, expected:route.cleistaRoute, oppChar:key.opponent});
         onAnchor?.({anchorId, tag, character:id, damage:demo.damage, hits:demo.hits, route:route.cleistaRoute});
         continue;
       }
@@ -211,15 +216,19 @@ export async function buildCleistaDemos({
       onAnchor?.({ anchorId, tag, character: id, routes: candidates.length,
         damage: best?.damage, hits:best?.hits, route: best?.expected });
     }
+    if (collectDemos) {
+      results.push({charId:id, anchors:attempted, demos:demos.map(demo=>({...demo, order:order.get(demo.anchorId)}))});
+      continue;
+    }
     const folder = groups.size === 1 ? resolve(outDir) : resolve(outDir, 'char-' + id);
     const nGroups = new Set(demos.map(demo => demo.group)).size;
     if (nGroups <= valGroups) {
-      results.push({ charId: id, anchors: anchors.length, demos: demos.length,
+      results.push({ charId: id, anchors: attempted, demos: demos.length,
         reason: `Need ${valGroups + 1} verified replay groups, found ${nGroups}` });
       continue;
     }
-    const meta = await exportCleistaDemos(folder, demos, { schema, valGroups, audit });
-    results.push({ charId: id, anchors: anchors.length, demos: demos.length, folder, steps: meta.totalMacroSteps });
+    const meta = await exportCleistaDemos(folder, demos, { schema, valGroups, audit, trimTrailingWaits });
+    results.push({ charId: id, anchors: attempted, demos: demos.length, folder, steps: meta.totalMacroSteps });
   }
   return { audit, results };
 }
@@ -236,6 +245,7 @@ const usage = `Usage: node analysis/combo/build-cleista-demos.mjs [pool.json] --
   --max-length N    Cleista route length
   --max-routes N    Cleista routes checked for each anchor
   --val-groups N    Required validation groups (default 1)
+  --trim-trailing-waits  Remove final WAIT rows after verifying the complete trajectory
   --prefer-combo    Prioritize closer anchors with room below the combo limit
   --from-routes FILE  Replay saved routes.json decisions against matching pool anchors without search
   --seed-routes FILE  Reverify a route per anchor ID from a JSON object
@@ -246,7 +256,7 @@ async function main() {
     'max-ticks', 'max-length', 'max-routes', 'val-groups'];
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     ...Object.fromEntries(strings.map(name => [name, { type: 'string' }])),
-    pool:{type:'string', multiple:true}, 'prefer-combo':{type:'boolean'}, help: { type: 'boolean' },
+    pool:{type:'string', multiple:true}, 'prefer-combo':{type:'boolean'}, 'trim-trailing-waits':{type:'boolean'},  help: { type: 'boolean' },
   } });
   if (values.help) return console.log(usage);
   if (positionals.length > 1 || values.pool && positionals.length) throw Error(usage);
@@ -254,7 +264,7 @@ async function main() {
   const result = await buildCleistaDemos({
     poolPath: values.pool ?? positionals[0], outDir: values['out-dir'], schema: values.schema,
     verifiedSources: values['verified-sources'] && await readJson(values['verified-sources']),
-    preferCombo: values['prefer-combo'],
+    preferCombo: values['prefer-combo'], trimTrailingWaits: values['trim-trailing-waits'],
     fromRoutes: values['from-routes'],
     seedRoutes: values['seed-routes'] && await readJson(values['seed-routes']),
     charId: number('char-id'), tags: values.tags?.split(',').map(tag => tag.trim()).filter(Boolean),

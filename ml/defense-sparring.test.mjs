@@ -22,6 +22,97 @@ function agent(id, profile) {
   return createDefenseSparringAgent({side:1, charId:id, data, rng:makeRng(37), profile});
 }
 
+function groundedGuardFixture(char=7, mirrored=false) {
+  let state=start(char);
+  state.players[0].positionX=mirrored?50:1230;
+  state.players[1].positionX=mirrored?105:1175;
+  const guardWord=mirrored?10:6;
+  for (let i=0;i<40;i++) {
+    state=advance(state,i===0?18:0,guardWord,data,{});
+    if (state.players[1].actionId>=150 && state.players[1].actionId<=157) return state;
+  }
+  assert.fail('2A failed to enter grounded guard');
+}
+
+test('normal styles dispatch literal 2DD and motion-28 in both facings, then release offense',()=>{
+  for (const mirrored of [true,false]) for (const [profile,id] of [['be_2dd_escaper',220],['hj_28_escaper',208]]) {
+    let state=groundedGuardFixture(7,mirrored), callbacks=0, escapeAt=null;
+    const words=[],events=[];
+    const normalPolicy={word(s){callbacks++;return s.players[1].prevWord&16 ? 0 : 16;}};
+    const bot=createDefenseSparringAgent({side:1,charId:7,data,rng:()=>.1,profile,normalPolicy});
+    for (let i=0;i<120;i++) {
+      const w=bot.word(state);words.push(w);
+      state=advance(state,0,w,data,{stats:{event(e){bot.event(e);events.push(e);}}});
+      if (state.players[1].actionId===id && escapeAt===null) escapeAt=i;
+      if (escapeAt!==null && callbacks>0) break;
+    }
+    assert.ok(escapeAt!==null,profile+' movement was not accepted');
+    if (id===220) {
+      assert.ok(events.some(e=>e.side===1&&e.kind==='borderEscape'));
+      assert.deepEqual(words.slice(escapeAt-2,escapeAt+1),[130,2,130]);
+    } else {
+      assert.deepEqual(words.slice(escapeAt-1,escapeAt+1),[2,1]);
+      assert.ok(!words.slice(0,escapeAt+1).some(w=>w&128));
+    }
+    assert.ok(callbacks>0);
+  }
+});
+
+test('masher counterpokes after a guard exit and patient waits on the same safe opening',()=>{
+  for(const style of ['masher','patient_punisher']) {
+    let state=groundedGuardFixture(7,true), jab=false;
+    const bot=createDefenseSparringAgent({side:1,charId:7,data,rng:()=>.4,profile:style,
+      normalPolicy:{word:()=>0}});
+    const held=state.players[1].actionId;
+    // Isolate a neutral frame following the guard exit from the attacker's recovery.
+    setAction(context(state,data,{}),state.players[0],0);
+    assert.equal(state.players[1].actionId,held);
+    for(let i=0;i<90;i++){
+      state=advance(state,0,bot.word(state),data,{stats:{event(e){bot.event(e);}}});
+      jab ||= state.players[1].actionId>=300 && state.players[1].actionId<400;
+    }
+    assert.equal(jab,style==='masher');
+  }
+});
+
+test('2DD escaper retains guard on wrong block and 28 escaper keeps D released',()=>{
+  for(const profile of ['be_2dd_escaper','hj_28_escaper']){
+    const state=start(7,55), bot=createDefenseSparringAgent({side:1,charId:7,data,rng:()=>.1,profile});
+    setAction(context(state,data,{}),state.players[1],159);
+    const word=bot.word(state);
+    assert.equal(word&128,0);assert.ok(word&8);
+  }
+});
+
+test('patient waits for both 623C blocks, punishes recovery, then returns the confirmed string',()=>{
+  let state=start(13), returned=false, blocks=0, punish=0;
+  const bot=createDefenseSparringAgent({side:1,charId:13,data,rng:()=>.4,profile:'patient_punisher',
+    normalPolicy:{word(s){if(s.players[0].actionId>=50&&s.players[0].actionId<=99)returned=true;return 0;}}});
+  for(let i=0;i<170;i++){
+    state=advance(state,[8,2,74][i]??0,bot.word(state),data,{stats:{event(e){
+      bot.event(e);
+      if(e.side===1&&e.kind==='blockedContact'&&e.actionId===521)blocks++;
+      if(e.side===1&&e.kind==='hit'&&e.actionId===521)punish++;
+    }}});
+  }
+  assert.equal(blocks,2);assert.equal(punish,1);assert.ok(returned);
+});
+
+test('adaptive style switches once after getting caught, reports the frame, and resets reproducibly',()=>{
+  const switches=[];
+  const bot=createDefenseSparringAgent({side:1,charId:7,data,rng:()=>.1,profile:'adaptive_switcher',
+    onStyleSwitch:s=>switches.push(s),normalPolicy:{word:()=>0}});
+  let state=start(7);
+  assert.equal(bot.currentStyle(),'masher');
+  for(let i=0;i<120;i++){
+    const word=bot.word(state);
+    state=advance(state,i%2===0&&i<12?16:0,i<18?0:word,data,{stats:{event(e){bot.event(e);}}});
+  }
+  assert.equal(switches.length,1);assert.equal(switches[0].reason,'caught');
+  assert.equal(switches[0].from,'masher');assert.equal(switches[0].to,bot.currentStyle());assert.ok(switches[0].frame>0);
+  bot.reset(()=>.1);assert.equal(bot.currentStyle(),'masher');
+});
+
 test('wakeup mix commits to a forward roll, back roll, neutral guard or wakeup attack', () => {
   for (const [choice,expected] of [[0,197],[1,198],[2,199],[3,301],[4,311],[5,521]]) {
     let state = start(5,160);

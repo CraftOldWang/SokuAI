@@ -55,6 +55,31 @@ function resetPacket(config) {
   return Buffer.concat([header,msg]);
 }
 
+test('named worker isolates legacy shaping flags and exports live time-limit bootstrap; explicit legacy is identical', () => {
+  const config = {seed:7, gamma:.997, maxFrames:1, opponent:{type:'lua',difficulty:'normal'},
+    pressureReward:{block:100,graze:999,rawChargeAttempt:50}, selfCrushPenalty:70, dmgTakenWeight:88,
+    winBonus:123, curriculumCategory:'lua'};
+  function run(profile) {
+    const result=spawnSync(process.execPath,[worker,'1','71'],{input:Buffer.concat([
+      resetPacket({...config,...(profile ? {rewardProfile:profile} : {})}),Buffer.from([2,0,0,3])])});
+    assert.equal(result.status,0,result.stderr.toString());
+    const packet=12+(77+71+3)*4+114;
+    const metaLength=result.stdout.readUInt32LE(packet+8);
+    const info=JSON.parse(result.stdout.subarray(packet*2,packet*2+metaLength))[0];
+    return {info,reward:result.stdout.readFloatLE(packet+12+(77+71+2)*4)};
+  }
+  assert.deepEqual(run('legacy'),run(undefined));
+  for(const profile of ['rival_normal_v3_3','clean_v2']){
+    const {info,reward}=run(profile);
+    assert.equal(info.rewardProfile,profile);assert.equal(info.winner,'truncated');
+    assert.equal(info.truncated,true);assert.equal(info.matchCompleted,false);
+    assert.equal(info.curriculumCategory,'lua');
+    assert.equal(info.bootstrapObservation.self.length,77);
+    assert.equal(info.bootstrapObservation.env.length,71);
+    assert.equal(Object.keys(info.rewardLedger).length,10);assert.equal(reward,0);
+  }
+});
+
 test('behavior counters follow actual charge, spell contacts, guard exits and receipts', () => {
   const totals = behaviorTotals(), observer = new BehaviorObserver(totals, 0, true);
   const counts = key => totals[counterKeys.indexOf(key)];

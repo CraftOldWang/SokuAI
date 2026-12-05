@@ -14,7 +14,7 @@ const scripts=['guard','mash','HJ','BE'];
 const makeAgent=(policy,data,side)=>createAgent(policy,{
   data,side,temp:0,delayTemp:0,btnTemp:1,sampleBtns:false,rng:makeRng(7),
 });
-function trial(sample, script, policy, data, index) {
+export function trial(sample, script, policy, data, index) {
   const {key,history,jab}=sample, {side}=key;
   let state=sample.snapshot;
   const obs=forkObserver(history,data,state), a=obs.sides[side], d=obs.sides[1-side];

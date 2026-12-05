@@ -54,6 +54,11 @@ export function realizedEvent(old, p, actionable = false, v4 = false) {
   const cycled = v4 ? didCycleHand(old, p) : p.inputData.keyInput.changeCard === 4 &&
     old.inputData.keyInput.changeCard !== 3 && old.hand.cards.length > 1;
   if (cycled) return { macro: 52, id, kind: 'cycle' };
+  if (v4) {
+    const kind = generic.cardEvent(old, p);
+    if (kind) return { macro: kind === 'upgrade' ? 54 : 51, id, kind };
+    if (id === 690 || id >= 600 && id < 700 && id === old.actionId) return null;
+  }
   if (p.mem[2108] && !old.mem[2108]) return { macro: 51, id, kind: 'penny' };
   const entered = id !== old.actionId || REENTRY.has(id) && p.currentFrame === 0 &&
     (old.currentFrame > 0 || p.sequenceId !== old.sequenceId) && p.poseFrame === 0 && p.poseId === 0;
@@ -274,6 +279,10 @@ async function main(argv) {
     if (argv.includes('--schema')) throw Error('Choose --v5 or --schema');
     argv = argv.flatMap(arg => arg === '--v5' ? ['--schema', 'v5'] : [arg]);
   }
+  const explicitSchema = argv.indexOf('--schema');
+  if (explicitSchema >= 0 && argv[explicitSchema+1] === GENERIC_MACRO_V3_SCHEMA) {
+    argv.splice(explicitSchema, 2, '--generic-macro-v3');
+  }
   const schemaArg = argv.indexOf('--schema');
   if (schemaArg >= 0 && argv[schemaArg+1] === MACRO_V5_SCHEMA) argv[schemaArg+1] = 'v5';
   const versionArg = argv.indexOf('--feature-version');
@@ -294,6 +303,8 @@ async function main(argv) {
   }
   if (!genericMode && argv[schemaArg+1] === 'v5') {
     args.targetChar = 5;
+    args.allowUnrated = argv.includes('--allow-unrated');
+    argv = argv.filter(v => v !== '--allow-unrated');
     keys['--min-elo'] = 'minElo';
     keys['--manifest'] = 'replaysRoot';
     keys['--verified-manifest-sha256'] = 'verifiedManifest';
@@ -339,7 +350,7 @@ async function main(argv) {
     !/^[a-f0-9]{64}$/.test(args.verifiedManifest))) {
     throw Error('Verified manifest SHA-256 requires a pre-audited generic V3 or Youmu V5 --manifest');
   }
-  if (v5 && (argv.includes('--manifest') || args.minElo !== undefined) &&
+  if (v5 && (args.allowUnrated || argv.includes('--manifest') || args.minElo !== undefined) &&
     (!args.verifiedManifest || !Number.isFinite(args.minElo) || args.minElo < 0 || args.playerFilter !== 'any')) {
     throw Error('Youmu V5 Elo selection requires --manifest, --verified-manifest-sha256, --min-elo and any-player selection');
   }

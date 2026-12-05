@@ -131,7 +131,7 @@ def check_demo_provenance(path, meta, verified_routes_sha256=None):
 
 
 class Dataset:
-    def __init__(self, args, init_meta=None, *, data_path=None, base=None, demo=False, validation_sources=()):
+    def __init__(self, args, init_meta=None, *, data_path=None, base=None, demo=False, validation_sources=(), train_only=False):
         self.path = args.data if data_path is None else data_path
         meta = json.loads((self.path / "meta.json").read_text(encoding="utf-8"))
         if demo:
@@ -166,7 +166,11 @@ class Dataset:
                                 schema, version, CARD_EMBED_VOCAB, HAND_SLOTS, CARD_EMBED_DIM):
             raise ValueError("Invalid macro card metadata")
 
+        self.mmap_features = bool(base is not None and getattr(args, "mmap_extra_features", False))
+
         def read(name, dtype, *width):
+            if self.mmap_features and name in ("self.f32", "env.f32"):
+                return np.memmap(self.path / name, dtype=dtype, mode="r").reshape(count, *width)
             return np.fromfile(self.path / name, dtype=dtype).reshape(count, *width)
 
         own = read("self.f32", "<f4", self_dim)
@@ -184,7 +188,9 @@ class Dataset:
         macro, delay = (targets & 255).astype(np.int64), (targets >> 8).astype(np.int64)
         valid = (flags & 1) != 0
         cancel = (flags & 2) != 0
-        if (not np.isfinite(own).all() or not np.isfinite(env).all() or not np.all(dt) or
+        finite_features = all(np.isfinite(array[i:i + 16384]).all()
+                              for array in (own, env) for i in range(0, count, 16384))
+        if (not finite_features or not np.all(dt) or
                 int(dt.sum()) != meta["totalFightingFrames"] or np.any(macro >= MACROS) or np.any(delay >= len(DELAYS)) or
                 np.any(macro_masks != (delay_masks != 0)) or np.any(macro_masks[:, 0] != 1) or
                 np.any((delay_masks >= 2) & ~cancel[:, None]) or np.any(delay_masks >= (1 << len(DELAYS))) or
@@ -223,10 +229,10 @@ class Dataset:
         if base is not None and self.replay_ids & base.replay_ids:
             raise ValueError("Extra dataset contains replays already present in the base dataset")
         eligible_groups = [group for group in groups if base is None or group not in base.groups]
-        if not demo and (len(eligible_groups) < args.val_groups or len(groups) <= args.val_groups):
+        if not (demo or train_only) and (len(eligible_groups) < args.val_groups or len(groups) <= args.val_groups):
             raise ValueError("Need at least one opponent group outside the validation split")
         random.Random(args.seed).shuffle(eligible_groups)
-        self.val_groups = [] if demo else sorted(eligible_groups[:args.val_groups])
+        self.val_groups = [] if demo or train_only else sorted(eligible_groups[:args.val_groups])
         excluded = set(self.val_groups) | (set(base.val_groups) if base is not None else set())
         for source in validation_sources:
             excluded.update(source.val_groups)
@@ -254,7 +260,7 @@ class Dataset:
         weights[nonempty] = np.minimum(4, (self.class_counts.max() / self.class_counts[nonempty]) ** args.class_weight_pow)
         weights[0] *= args.wait_weight
         self.weights = weights / np.average(weights, weights=self.class_counts) if nonempty.any() else weights
-        sample_start, sample_length = (self.train_windows if demo else self.val_windows)[0]
+        sample_start, sample_length = (self.train_windows if demo or train_only else self.val_windows)[0]
         sample = slice(sample_start, sample_start + sample_length)
         self.parity_sample = (own[sample].copy(), env[sample].copy(), actions[sample].copy(), macro[sample].copy(),
                               *(ids[sample].copy() for ids in cards))
@@ -287,8 +293,9 @@ class Dataset:
                 mean, std = (init_meta[f"{prefix}_{key}"] for key in ("mean", "std"))
             self.metadata[f"{prefix}_mean"] = mean
             self.metadata[f"{prefix}_std"] = std
-            array -= mean
-            array /= std
+            if not self.mmap_features:
+                array -= mean
+                array /= std
         self.arrays = (own, env, map_actions(actions[:, 0], self_vocab), map_actions(actions[:, 1], opp_vocab),
                        macro, delay, macro_masks, chosen, valid, cancel, multiple, *cards)
         self.tensors = None
@@ -297,6 +304,21 @@ class Dataset:
         self.tensors = tuple(torch.from_numpy(array).to(device) for array in self.arrays)
 
     def batches(self, windows, args, device):
+        batches = self.raw_batches(windows, args, device)
+        if not getattr(self, "mmap_features", False):
+            yield from batches
+            return
+        normalizers = [(torch.as_tensor(self.metadata[f"{side}_mean"], device=device),
+                        torch.as_tensor(self.metadata[f"{side}_std"], device=device)) for side in ("self", "env")]
+        try:
+            for batch in batches:
+                for features, (mean, std) in zip(batch[:2], normalizers):
+                    features.sub_(mean).div_(std)
+                yield batch
+        finally:
+            batches.close()
+
+    def raw_batches(self, windows, args, device):
         positions = np.arange(args.seq_len)
         if self.tensors is None and device.type == "cuda" and args.pin_memory:
             yield from self.pinned_batches(windows, args.batch_size, positions, device)
@@ -320,7 +342,8 @@ class Dataset:
         if not len(windows):
             return
         shape = (batch_size, len(positions))
-        specs = [(array.shape[1:], torch.from_numpy(array[:0]).dtype, array.itemsize) for array in self.arrays]
+        specs = [(array.shape[1:], torch.from_numpy(np.empty(0, dtype=array.dtype)).dtype, array.itemsize)
+                 for array in self.arrays]
         specs.append(((), torch.bool, 1))
         fields = []
         capacity = 0
@@ -413,6 +436,14 @@ def evaluate(model, data, args, device, shifts):
     model.eval()
     totals = torch.zeros(4, device=device)
     scores = torch.zeros(8, dtype=torch.long, device=device)
+    free_scores = torch.zeros(4, dtype=torch.long, device=device)
+    free_tokens = []
+    for side in ("self", "opp"):
+        vocabulary = data.metadata[f"{side}_vocab"]
+        lookup = torch.zeros(max(vocabulary.values()) + 1, dtype=torch.bool, device=device)
+        ids = [token for action, token in vocabulary.items() if 0 <= int(action) < 50 or 200 <= int(action) <= 214]
+        lookup[ids] = True
+        free_tokens.append(lookup)
     confusion = torch.zeros((3, MACROS), dtype=torch.long, device=device)
     for batch in data.batches(data.val_windows, args, device):
         sums, (logits, delay_logits, macro, delay, valid, cancel, delay_eligible) = get_losses(model, batch, shifts)
@@ -422,6 +453,9 @@ def evaluate(model, data, args, device, shifts):
         top_three = (logits.topk(3).indices == macro.unsqueeze(-1)).any(-1)
         attack = (macro >= 28) & (macro <= 51) & valid
         attack_prediction = (prediction >= 28) & (prediction <= 51) & valid
+        both_free = valid & free_tokens[0][batch[2]] & free_tokens[1][batch[3]]
+        free_scores += torch.stack((both_free.sum(), (both_free & correct).sum(),
+                                    (both_free & attack).sum(), (both_free & attack_prediction).sum()))
         scores += torch.stack(((correct & valid).sum(), (top_three & valid).sum(),
                                (correct & cancel).sum(), cancel.sum(), ((delay_logits.argmax(-1) == delay) & delay_eligible).sum(),
                                (correct & attack).sum(), attack.sum(), attack_prediction.sum()))
@@ -433,7 +467,10 @@ def evaluate(model, data, args, device, shifts):
     f1 = 2 * correct_by_class[supported] / (true + predicted)[supported]
     one, three, cancel_one, n_cancel, delay_one, attack_one, n_attack, predicted_attack = scores.tolist()
     macro_loss, n_macro, delay_loss, n_delay = totals.tolist()
+    free, free_correct, free_attack, free_pred_attack = free_scores.tolist()
     return {"val_loss": combined_loss(totals, args.delay_loss_weight).item(),
+            "both_free_action_tokens": free, "both_free_action_top1": free_correct / max(1, free),
+            "both_free_action_target_attacks": free_attack, "both_free_action_predicted_attacks": free_pred_attack,
             "macro_ce": macro_loss / max(1, n_macro), "delay_ce": delay_loss / max(1, n_delay),
             "macro_top1": one / max(1, n_macro), "macro_top3": three / max(1, n_macro),
             "macro_f1": float(f1.mean()) if len(f1) else 0.0,
@@ -495,11 +532,15 @@ def verify_js(model, dataset, model_path, device, packed_actor=None):
     return {"steps": len(macro), "macroMaxAbsDiff": errors[0], "delayMaxAbsDiff": errors[1]}
 
 
-def training_batches(dataset, extra, args, device, rng, demo=None, *, with_source=False):
-    sources = [(dataset, rng.permutation(dataset.train_windows))]
-    if extra is not None:
-        windows = np.concatenate([rng.permutation(extra.train_windows) for _ in range(args.extra_repeat)])
-        sources.append((extra, windows))
+def training_batches(dataset, extra, args, device, rng, demo=None, *, with_source=False, weighted=False):
+    def repeat(source, count):
+        return np.concatenate([rng.permutation(source.train_windows) for _ in range(count)])
+
+    sources = [(dataset, repeat(dataset, getattr(args, "primary_repeat", 1)))]
+    extras = extra if isinstance(extra, list) else ([] if extra is None else [extra])
+    for source in extras:
+        if getattr(args, "extra_weight", 1.):
+            sources.append((source, repeat(source, args.extra_repeat)))
     if demo is not None:
         windows = np.concatenate([rng.permutation(demo.train_windows) for _ in range(args.demo_repeat)])
         sources.append((demo, windows))
@@ -508,7 +549,12 @@ def training_batches(dataset, extra, args, device, rng, demo=None, *, with_sourc
     try:
         for source in rng.permutation(order):
             batch = next(batches[source])
-            yield (batch, sources[source][0] is demo) if with_source else batch
+            is_demo = sources[source][0] is demo
+            if weighted:
+                weight = args.demo_weight if is_demo else (args.extra_weight if source else 1.)
+                yield batch, is_demo, weight
+            else:
+                yield (batch, is_demo) if with_source else batch
     finally:
         for batch in batches:
             batch.close()
@@ -522,7 +568,11 @@ def main():
     parser.add_argument("--verified-demo-routes-sha256", help="SHA-256 from an independent training-only demo audit")
     parser.add_argument("--demo-repeat", type=positive_int, default=1)
     parser.add_argument("--demo-weight", type=nonnegative, default=1., help="Loss multiplier for demo batches")
-    parser.add_argument("--extra-data", type=Path, help="Additional dataset with a separate validation split")
+    parser.add_argument("--extra-data", action="append", type=Path, help="Additional BC dataset (repeatable)")
+    parser.add_argument("--mmap-extra-features", action="store_true",
+                        help="Read extra features from a disk-backed mapping and normalize each batch")
+    parser.add_argument("--primary-repeat", type=positive_int, help="Primary training passes per epoch (default 1)")
+    parser.add_argument("--extra-weight", type=nonnegative, help="Extra batch loss multiplier (default 1)")
     parser.add_argument("--extra-repeat", type=positive_int, default=1)
     parser.add_argument("--min-val-top1", type=float, help="Minimum base validation top-1 for checkpoint selection")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "output/ml-models")
@@ -560,16 +610,27 @@ def main():
     if args.stride > args.seq_len or not (args.lr > 0 and args.delay_loss_weight >= 0 and
                                          0 < args.wait_weight <= 1 and 0 <= args.class_weight_pow <= 1):
         parser.error("Invalid stride, learning rate or delay weight")
-    if (args.extra_data and not args.init_ckpt) or (args.extra_repeat != 1 and not args.extra_data):
-        parser.error("--extra-data requires --init-ckpt; --extra-repeat requires --extra-data")
+    # Preserve checkpoint selection for existing single-extra fine-tuning commands.
+    mix = args.primary_repeat is not None or args.extra_weight is not None or not args.init_ckpt or len(args.extra_data or []) > 1
+    args.primary_repeat = args.primary_repeat or 1
+    args.extra_weight = 1. if args.extra_weight is None else args.extra_weight
+    if not math.isfinite(args.extra_weight) or args.extra_repeat != 1 and not args.extra_data:
+        parser.error("Expected a finite extra weight and a dataset for --extra-repeat")
     if args.min_val_top1 is not None and not 0 <= args.min_val_top1 <= 1:
         parser.error("--min-val-top1 must be in [0, 1]")
     init = torch.load(args.init_ckpt, map_location="cpu", weights_only=False) if args.init_ckpt else None
     init_meta = {key: value for key, value in init.items() if key != "model_state"} if init is not None else None
     dataset = Dataset(args, init_meta)
-    extra = Dataset(args, init_meta, data_path=args.extra_data, base=dataset) if args.extra_data else None
+    extras = [Dataset(args, dataset.metadata, data_path=path, base=dataset, train_only=mix)
+              for path in args.extra_data or []]
+    seen = set(dataset.replay_ids)
+    for source in extras:
+        if seen.intersection(source.replay_ids):
+            raise ValueError("Replay shared between BC datasets")
+        seen.update(source.replay_ids)
+    extra = extras[0] if extras and not mix else None
     demo = (Dataset(args, dataset.metadata, data_path=args.demo_data, demo=True,
-                    validation_sources=tuple(source for source in (dataset, extra) if source is not None))
+                    validation_sources=(dataset, *extras))
             if args.demo_data and args.demo_weight else None)
     generic = dataset.metadata.get("macro_mode") == "generic"
     if generic and args.tag is None:
@@ -587,11 +648,11 @@ def main():
     configure_gru_precision(device)
     apply_limits(args, device)
     rng = np.random.default_rng(args.seed)
-    dataset_bytes = sum(array.nbytes for source in (dataset, extra, demo) if source is not None for array in source.arrays)
+    dataset_bytes = sum(array.nbytes for source in (dataset, *extras, demo) if source is not None for array in source.arrays)
     preloaded = (device.type == "cuda" and args.preload_gpu and args.gpu_mem_fraction is None
                  and dataset_bytes <= MAX_GPU_PRELOAD_BYTES)
     if preloaded:
-        for source in (dataset, extra, demo):
+        for source in (dataset, *extras, demo):
             if source is not None:
                 source.preload(device)
     weights = torch.from_numpy(dataset.weights).to(device)
@@ -619,11 +680,11 @@ def main():
         start = time.perf_counter()
         model.train()
         total = torch.zeros(4, device=device)
-        for batch, is_demo in training_batches(dataset, extra, args, device, rng, demo, with_source=True):
+        for batch, is_demo, weight in training_batches(dataset, extras, args, device, rng, demo, weighted=True):
             sums, _ = get_losses(model, batch, shifts, weights, demo=is_demo)
             optimizer.zero_grad(set_to_none=True)
             loss = combined_loss(sums, args.delay_loss_weight)
-            (loss * args.demo_weight if is_demo else loss).backward()
+            (loss * weight).backward()
             optimizer.step()
             total += sums.detach()
             idle(args.minibatch_sleep_ms / 1000, device)
@@ -686,6 +747,12 @@ def main():
               "singleOptionRowsExcluded": dataset.single_option,
               "bestEpoch": best_epoch, "bestValMetrics": best_metrics, "epochs": history, "parity": parity,
               "elapsedSeconds": time.perf_counter() - started}
+    if mix and extras:
+        report.update(primaryRepeat=args.primary_repeat, extraWeight=args.extra_weight,
+                      memoryMappedExtraFeatures=args.mmap_extra_features,
+                      combinedTrainSteps=dataset.train_steps * args.primary_repeat +
+                      (sum(source.train_steps for source in extras) * args.extra_repeat if args.extra_weight else 0),
+                      extraSources=[str(source.path) for source in extras])
     if demo is not None:
         report.update(demoTrainSteps=demo.train_steps, demoWindows=len(demo.train_windows),
                       demoRepeat=args.demo_repeat, demoWeight=args.demo_weight)

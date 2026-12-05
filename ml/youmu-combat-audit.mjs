@@ -31,12 +31,24 @@ export function cloneWindows(side, report) {
 
 // A spell can finish its animation before its objects finish attacking.
 // Keep the cast alive while its own objects or their descendants are live.
-export function spellWindows(side, accepts, onStart, onEnd) {
+function confirmedAtStart(p, foe, data, released) {
+  if (hitstun(foe.actionId) || crush(foe.actionId)) return true;
+  if (!data?.actionSequences || !(foe.actionId >= 300 && foe.actionId < 690) ||
+      Math.abs(p.positionX - foe.positionX) > 350 || Math.abs(p.positionY - foe.positionY) > 160) return false;
+  const poses = data.actionSequences(foe.characterId, foe.actionId).sequences[foe.sequenceId]?.poses;
+  const pose = poses?.[foe.poseId];
+  if (!pose || pose.cancellable || pose.highJumpCancellable || pose.flags?.guardAvailable ||
+      poses.slice(foe.poseId).some(frame => frame.hitBoxes.length)) return false;
+  return released || poses.slice(0,foe.poseId).some(frame => frame.hitBoxes.length) ||
+    foe.characterId === 6 && (foe.actionId === 564 || foe.actionId === 560 && foe.sequenceId === 5);
+}
+
+export function spellWindows(side, accepts, onStart, onEnd, data) {
   const casts = new Set(), objects = new Map(), events = [];
-  let active;
-  function finish(cast) {
+  let active, released = false;
+  function finish(cast, unresolved = false) {
     casts.delete(cast);
-    onEnd(cast);
+    onEnd(cast, unresolved);
   }
   return {
     event(e) {
@@ -48,10 +60,13 @@ export function spellWindows(side, accepts, onStart, onEnd) {
       const previous = active;
       if (active?.id !== p.actionId) active = undefined;
       if (p.actionId !== old.actionId && accepts(p.actionId, p.characterId)) {
-        active = {id:p.actionId, blocked:false, chip:false, effective:false};
+        active = {id:p.actionId, characterId:p.characterId, blocked:false, chip:false, effective:false,
+          confirmed:confirmedAtStart(old, before.players[1-side], data, released), trueHit:false, guardCrush:false};
         casts.add(active);
         onStart(active, old, p);
       }
+      if (terminal || before.players[1-side].actionId !== foe.actionId) released = false;
+      if (!terminal && events.some(e => e.side !== side && e.kind === 'spawn' && !e.spawner && e.actionId === foe.actionId)) released = true;
       let crushed = false, directBlock = false;
       const blocked = new Set();
       for (const e of events) {
@@ -63,7 +78,10 @@ export function spellWindows(side, accepts, onStart, onEnd) {
         const owned = e.object?.manager === side ? objects.get(e.object.handle) : undefined;
         const direct = !e.object ? [active,previous].find(cast=>cast && e.actionId === cast.id) : undefined;
         const cast = owned ?? direct;
-        if (e.side === side && e.kind === 'comboHit' && cast && hitstun(foe.actionId)) cast.effective = true;
+        if (e.side === side && e.kind === 'comboHit' && cast) {
+          if (e.amount > 0) cast.damageContact = true;
+          if (hitstun(foe.actionId)) cast.trueHit = cast.effective = true;
+        }
         if (e.side === side && e.kind === 'chip' && cast && e.amount > 0) cast.chip = cast.blocked = true;
         if (e.side !== side && (e.kind === 'blockedContact' || e.kind === 'projectileBlocked')) {
           if (cast) blocked.add(cast);
@@ -74,7 +92,8 @@ export function spellWindows(side, accepts, onStart, onEnd) {
       if (directBlock && (active || previous)) blocked.add(active || previous);
       for (const cast of blocked) {
         cast.blocked = true;
-        cast.effective ||= crushed && (crush(foe.actionId) || foe.actionId == null);
+        cast.guardCrush ||= crushed && (crush(foe.actionId) || foe.actionId == null);
+        cast.effective ||= cast.guardCrush;
       }
       events.length = 0;
       const live = new Set(), handles = new Set();
@@ -85,7 +104,9 @@ export function spellWindows(side, accepts, onStart, onEnd) {
         }
       }
       for (const handle of objects.keys()) if (terminal || !handles.has(handle)) objects.delete(handle);
-      for (const cast of casts) if (terminal || cast !== active && !live.has(cast)) finish(cast);
+      for (const cast of casts) if (terminal || cast !== active && !live.has(cast)) {
+        finish(cast, cast === active || live.has(cast));
+      }
       if (terminal) active = undefined;
     },
     finish() {
