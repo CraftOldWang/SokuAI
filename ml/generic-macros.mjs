@@ -1,8 +1,18 @@
+// 链路 4 · 通用角色宏。用角色动作表和引擎预测验证候选按键；同一份计划供合法掩码、逐帧执行与回放标注使用。
 import { tapeFor, inverse } from './macro-replay-labeler.mjs';
 import { advance, copy, startMatch } from '../battle/engine.mjs';
-import { forecastTimeline, cloneForecastFrame, genericAdvanceOptions, guardEscapeWaits } from './generic-macro-timeline.mjs';
+import {
+  forecastTimeline,
+  cloneForecastFrame,
+  genericAdvanceOptions,
+  guardEscapeWaits,
+} from './generic-macro-timeline.mjs';
 import { replayStepper } from '../battle/advance-frame.mjs';
-import { GENERIC_MACRO_V3_SCHEMA, MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './features.mjs';
+import {
+  GENERIC_MACRO_V3_SCHEMA,
+  MACRO_V4_CARD_DIM,
+  writeMacroV4CardFeatures,
+} from './features.mjs';
 import {
   Ca as grounded,
   Eb as context,
@@ -39,19 +49,23 @@ const world = (w, face) => (face > 0 ? w : (w & ~12) | ((w & 4) << 1) | ((w & 8)
 const short = (p, k) => ((p.mem[k] | (p.mem[k + 1] << 8)) << 16) >> 16;
 const entered = (old, p) =>
   old.actionId !== p.actionId ||
-  (p.currentFrame === 0 && p.poseFrame === 0 && (old.currentFrame > 0 || old.sequenceId !== p.sequenceId));
+  (p.currentFrame === 0 &&
+    p.poseFrame === 0 &&
+    (old.currentFrame > 0 || old.sequenceId !== p.sequenceId));
 const inRange = (x, low, high) => x >= low && x <= high;
 const cache = new WeakMap();
 const HOLD = Object.freeze({ hold: true });
 const IMMEDIATE = [0];
 const isSkillCard = (id) => inRange(id, 100, 199);
 function character(p, charId) {
-  if (charId !== undefined && p.characterId !== charId) throw Error('Generic macro character mismatch');
+  if (charId !== undefined && p.characterId !== charId)
+    throw Error('Generic macro character mismatch');
   return p.characterId;
 }
 function charge(p) {
   if (!p.mem[2036] || !inRange(p.actionId, 300, 599)) return 0;
-  const held = p.prevWord & (p.actionId < 400 ? 16 : p.actionId < 410 ? 32 : p.actionId < 500 ? 64 : 96);
+  const held =
+    p.prevWord & (p.actionId < 400 ? 16 : p.actionId < 410 ? 32 : p.actionId < 500 ? 64 : 96);
   return held && !(held & (held - 1)) ? held : 0;
 }
 function variant(p, slot, stride) {
@@ -59,8 +73,14 @@ function variant(p, slot, stride) {
   return 0;
 }
 
-export function extractGenericMacroExtraFeatures(state, side, { data, charId, macroSchema } = {},
-  out = new Float32Array(MACRO_EXTRA_DIM + (macroSchema === GENERIC_MACRO_V3_SCHEMA ? MACRO_V4_CARD_DIM : 0))) {
+export function extractGenericMacroExtraFeatures(
+  state,
+  side,
+  { data, charId, macroSchema } = {},
+  out = new Float32Array(
+    MACRO_EXTRA_DIM + (macroSchema === GENERIC_MACRO_V3_SCHEMA ? MACRO_V4_CARD_DIM : 0),
+  ),
+) {
   const p = state.players[side],
     id = character(p, charId);
   out[11] = out[12] = 0;
@@ -87,7 +107,8 @@ export function extractGenericMacroExtraFeatures(state, side, { data, charId, ma
   out[13] = Math.min(1, (freeze + p.hitstop - Number(Boolean(freeze && p.hitstop))) / 60);
   out[14] = Math.min(1, p.inputData.bufferTimer / 10);
   out[15] = downed(p.actionId) ? short(p, 2000) / 2 : 0;
-  if (macroSchema === GENERIC_MACRO_V3_SCHEMA) writeMacroV4CardFeatures(out, MACRO_EXTRA_DIM, state, side);
+  if (macroSchema === GENERIC_MACRO_V3_SCHEMA)
+    writeMacroV4CardFeatures(out, MACRO_EXTRA_DIM, state, side);
   return out;
 }
 export { extractGenericMacroExtraFeatures as extractMacroExtraFeatures };
@@ -104,7 +125,7 @@ function attackWords(m, p, dashTicks = 1) {
 function wordVariants(base) {
   const variants = [];
   for (const facing of [-1, 1]) {
-    const words = base.map(w => world(w, facing));
+    const words = base.map((w) => world(w, facing));
     variants.push(words, words.length === 1 ? [0, ...words] : words);
   }
   return variants;
@@ -181,14 +202,24 @@ function profile(data, p) {
   if (!char.dash) {
     char.dash = new Map();
     const normals = new Set(
-      [result.ground, result.air].flatMap((table) => [...table].filter(([m]) => m < 40).flatMap(([, ids]) => [...ids])),
+      [result.ground, result.air].flatMap((table) =>
+        [...table].filter(([m]) => m < 40).flatMap(([, ids]) => [...ids]),
+      ),
     );
     let dash = step(char.seed, 0, 136, data);
-    for (let tick = 1; tick <= 24 && dash.players[0].actionId === 200 && char.dash.size < 3; tick++) {
+    for (
+      let tick = 1;
+      tick <= 24 && dash.players[0].actionId === 200 && char.dash.size < 3;
+      tick++
+    ) {
       for (let m = 40; m <= 42; m++) {
         if (char.dash.has(m)) continue;
         const next = step(dash, 0, 8 | (16 << (m - 40)), data).players[0].actionId;
-        if (inRange(next, 300, 499) && !normals.has(next) && data.actionSequences(id, next).kind === 'ok') {
+        if (
+          inRange(next, 300, 499) &&
+          !normals.has(next) &&
+          data.actionSequences(id, next).kind === 'ok'
+        ) {
           char.dash.set(m, { id: next, tick });
           normals.add(next);
         }
@@ -203,14 +234,18 @@ function profile(data, p) {
     const dash = char.dash.get(m);
     const words = wordVariants(attackWords(m, char.seed.players[0], dash?.tick));
     result.attacks[m] = { words, dashing: dash ? wordVariants([8 | (16 << (m - 40))]) : words };
-    if (dash) result.moves.set(dash.id, { moveLock: data.actionSequences(id, dash.id).sequences[0].moveLock });
+    if (dash)
+      result.moves.set(dash.id, {
+        moveLock: data.actionSequences(id, dash.id).sequences[0].moveLock,
+      });
   }
   for (const stance of ['ground', 'air']) {
     const limits = [-Infinity, -Infinity, -Infinity];
     for (const [macro, ids] of result[stance]) {
       if (macro >= 40) continue;
       const button = macro < 34 ? 0 : macro < 37 ? 1 : 2;
-      for (const id of ids) limits[button] = Math.max(limits[button], result.moves.get(id).moveLock);
+      for (const id of ids)
+        limits[button] = Math.max(limits[button], result.moves.get(id).moveLock);
     }
     result.normalLocks[stance] = limits;
   }
@@ -224,7 +259,7 @@ export function genericMoveTable(state, side, { data, charId }) {
   character(p, charId);
   const tables = profile(data, p);
   return Object.fromEntries(
-    ['ground', 'air'].map(stance => [
+    ['ground', 'air'].map((stance) => [
       stance,
       Object.fromEntries(Array.from(tables[stance], ([m, ids]) => [MACRO_NAMES[m], [...ids]])),
     ]),
@@ -260,7 +295,8 @@ function recipe(m, p, ground) {
   }
   if (inRange(m, 13, 20)) return ground ? null : [128 | fly[m - 13]];
   if (inRange(m, 25, 27)) {
-    if ((ground && !downed(p.actionId)) || (!ground && (!inRange(p.actionId, 50, 149) || m === 27))) return null;
+    if ((ground && !downed(p.actionId)) || (!ground && (!inRange(p.actionId, 50, 149) || m === 27)))
+      return null;
     const button = !(p.prevWord & 16) ? 16 : !(p.prevWord & 32) ? 32 : 128;
     return [m === 27 ? 0 : (m === 25 ? 8 : 4) | button];
   }
@@ -276,7 +312,7 @@ function borderWords(m, p, guardWord) {
 }
 
 function cardWords(m, p) {
-  const word = 512 | (m === 54 ? (p.prevWord & 14) || 2 : 0);
+  const word = 512 | (m === 54 ? p.prevWord & 14 || 2 : 0);
   // The engine accepts the second held tick and the short-lived button buffer.
   return p.inputData.keyInput.spellcard || p.inputData.bufferedKeyInput.spellcard
     ? [[word], [word & 15, word]]
@@ -284,13 +320,15 @@ function cardWords(m, p) {
 }
 
 export function cardEvent(old, p) {
-  const card = old.hand.cards[0]?.id, id = p.actionId;
+  const card = old.hand.cards[0]?.id,
+    id = p.actionId;
   if (card === undefined) return null;
   if (card === 12 && (p.pennyActive ?? p.mem[2108]) && !old.mem[2108]) return 'penny';
   const consumed = p.hand.used[old.hand.used.length] === card;
   if (id === 690) return old.actionId !== 690 && isSkillCard(card) && consumed ? 'upgrade' : null;
   // Neutral skill use installs the skill and performs its move in the 500 range.
-  if (isSkillCard(card)) return consumed && inRange(id, 500, 599) && entered(old, p) ? 'card' : null;
+  if (isSkillCard(card))
+    return consumed && inRange(id, 500, 599) && entered(old, p) ? 'card' : null;
   // Some spells pay their cost during startup, after the cast was labeled.
   if (inRange(id, 600, 699)) return id !== old.actionId ? 'card' : null;
   return consumed ? 'card' : null;
@@ -298,7 +336,8 @@ export function cardEvent(old, p) {
 
 function receipt(m, old, p, ids) {
   const id = p.actionId;
-  if (m === 52) return p.inputData.keyInput.changeCard === 4 && old.inputData.keyInput.changeCard !== 4;
+  if (m === 52)
+    return p.inputData.keyInput.changeCard === 4 && old.inputData.keyInput.changeCard !== 4;
   if (m === 51 || m === 54) {
     const event = cardEvent(old, p);
     return m === 54 ? event === 'upgrade' : event === 'card' || event === 'penny';
@@ -310,8 +349,10 @@ function receipt(m, old, p, ids) {
   if (m === 11 || m === 12) return id === m + 189 || id === m + 191;
   if (inRange(m, 13, 20)) return id === 214;
   if (inRange(m, 21, 24))
-    return borderGuard(old.actionId) &&
-      (id === [220, 222, 223, 224][m - 21] || (m === 23 && id === 226) || (m === 24 && id === 225));
+    return (
+      borderGuard(old.actionId) &&
+      (id === [220, 222, 223, 224][m - 21] || (m === 23 && id === 226) || (m === 24 && id === 225))
+    );
   return inRange(m, 25, 27) && (id === 197 + m - 25 || (m < 27 && id === 180 + m - 25));
 }
 
@@ -326,8 +367,10 @@ function framePlans(state, data) {
 }
 
 function lockedAttack(p) {
-  return inRange(p.actionId, 300, 599) &&
-    !(p.poseCancellable || p.poseHighJumpCancellable || p.poseFrame + 2 >= p.poseDuration);
+  return (
+    inRange(p.actionId, 300, 599) &&
+    !(p.poseCancellable || p.poseHighJumpCancellable || p.poseFrame + 2 >= p.poseDuration)
+  );
 }
 
 function cardOnlyDecision(state, side, p) {
@@ -338,13 +381,18 @@ function lockedCycle(state, side, data) {
   const cycles = framePlans(state, data).lockedCycles;
   if (cycles[side] !== undefined) return cycles[side];
   const p = state.players[side];
-  if (p.hand.cards.length <= 1) return cycles[side] = null;
+  if (p.hand.cards.length <= 1) return (cycles[side] = null);
   const held = Boolean(p.prevWord & 256);
   const before = held ? advance(state, 0, 0, data, genericAdvanceOptions) : state;
   const after = advance(before, side ? 0 : 256, side ? 256 : 0, data, genericAdvanceOptions);
-  return cycles[side] = receipt(52, before.players[side], after.players[side])
-    ? { words: held ? [0, 256] : [256], wait: 0, elapsed: held ? 2 : 1, expected: after.players[side].actionId }
-    : null;
+  return (cycles[side] = receipt(52, before.players[side], after.players[side])
+    ? {
+        words: held ? [0, 256] : [256],
+        wait: 0,
+        elapsed: held ? 2 : 1,
+        expected: after.players[side].actionId,
+      }
+    : null);
 }
 
 // A locked attack offers only WAIT, charge and cycle. On a cycle sampling
@@ -352,15 +400,22 @@ function lockedCycle(state, side, data) {
 export function isKnownForcedTick(state, side, charId, data) {
   const p = state.players[side];
   character(p, charId);
-  return state.matchState !== fighting || p.hp <= 0 ||
-    lockedAttack(p) && !charge(p) && (p.hand.cards.length <= 1 || !cardOnlyDecision(state, side, p) ||
-      data !== undefined && !lockedCycle(state, side, data));
+  return (
+    state.matchState !== fighting ||
+    p.hp <= 0 ||
+    (lockedAttack(p) &&
+      !charge(p) &&
+      (p.hand.cards.length <= 1 ||
+        !cardOnlyDecision(state, side, p) ||
+        (data !== undefined && !lockedCycle(state, side, data))))
+  );
 }
 
 const holdPlan = Object.freeze({ bits: 1, row: Object.freeze([HOLD]), cancel: false });
 const decisionProbes = [28, 34, 37, 5, 11, 17, 2, 29, 30, 8, 12];
-const remainingDecisionProbes = Array.from({ length: MACRO_COUNT - 1 }, (_, i) => i + 1)
-  .filter(m => m !== 52 && !decisionProbes.includes(m));
+const remainingDecisionProbes = Array.from({ length: MACRO_COUNT - 1 }, (_, i) => i + 1).filter(
+  (m) => m !== 52 && !decisionProbes.includes(m),
+);
 
 // All recipe checks in a session share wait states and command prefixes.
 // The frame cache keeps only complete plans, leaving the forecast tree local.
@@ -380,13 +435,17 @@ export function createLazyPlanSession(state, side, { data, charId }) {
   const missedImmediate = [];
   let metadata, table, timeline, waits, guardWait;
   let reachedEnd = false;
+  // 延迟桶按有效帧推进；计划另存实际等待帧数 wall，供执行器逐帧重放。
   function delayed(bucket) {
     while (waits.length <= bucket) {
       if (reachedEnd) return null;
       const { node, wall: startWall } = waits.at(-1);
       const target = DELAY_BUCKETS[waits.length];
-      let active = DELAY_BUCKETS[waits.length - 1], wall = startWall;
-      let branch = node.state, child, tick;
+      let active = DELAY_BUCKETS[waits.length - 1],
+        wall = startWall;
+      let branch = node.state,
+        child,
+        tick;
       while (active < target) {
         if (
           branch.matchState !== fighting ||
@@ -397,7 +456,8 @@ export function createLazyPlanSession(state, side, { data, charId }) {
           reachedEnd = true;
           return null;
         }
-        const frozen = branch.players[side].hitstop > 0 || short(branch.players[1 - side], stop) > 0;
+        const frozen =
+          branch.players[side].hitstop > 0 || short(branch.players[1 - side], stop) > 0;
         if (!frozen) active++;
         if (!child) {
           child = timeline.child(node, 0);
@@ -425,9 +485,15 @@ export function createLazyPlanSession(state, side, { data, charId }) {
     let old = node.state.players[side];
     const word = words.at(-1);
     const expected = projectsNormals ? timeline.terminal(node, word, m, ids) : undefined;
-    const after = expected === undefined ?
-      (wake || m === 52 ? timeline.child(node, word).state : timeline.receipt(node, word)) : null;
-    let now = after ? after.players[side] : { actionId: expected, currentFrame: 0, poseFrame: 0, sequenceId: 0 },
+    const after =
+      expected === undefined
+        ? wake || m === 52
+          ? timeline.child(node, word).state
+          : timeline.receipt(node, word)
+        : null;
+    let now = after
+        ? after.players[side]
+        : { actionId: expected, currentFrame: 0, poseFrame: 0, sequenceId: 0 },
       elapsed = words.length;
     if (wake && downed(now.actionId)) {
       const branch = cloneForecastFrame(after),
@@ -458,7 +524,10 @@ export function createLazyPlanSession(state, side, { data, charId }) {
     const guardEscape = guardJump || escape;
     const card = m === 51 || m === 54;
     const top = p.hand.cards[0]?.id;
-    if (escape && !borderGuard(p.actionId) || card && (top === undefined || m === 54 && !isSkillCard(top)))
+    if (
+      (escape && !borderGuard(p.actionId)) ||
+      (card && (top === undefined || (m === 54 && !isSkillCard(top))))
+    )
       return null;
     const base = attack || escape || card ? null : recipe(m, p, ground);
     if (!attack && !escape && !card && !base) return null;
@@ -467,21 +536,23 @@ export function createLazyPlanSession(state, side, { data, charId }) {
       table = metadata[ground ? 'ground' : 'air'];
     }
     const ids = table.get(m);
-    if (attack && !ids || card && !metadata.cards.has(top)) return null;
+    if ((attack && !ids) || (card && !metadata.cards.has(top))) return null;
     const facing = inRange(m, 25, 26) && !ground ? ownDirection(p, q) : p.direction;
     let words;
     if (attack) {
       const spec = metadata.attacks[m];
       const variants = p.actionId === 200 ? spec.dashing : spec.words;
       const index = facing > 0 ? 2 : 0;
-      const release = variants[index].length === 1 && Boolean(variants[index][0] & p.prevWord & 1008);
+      const release =
+        variants[index].length === 1 && Boolean(variants[index][0] & p.prevWord & 1008);
       words = variants[index + Number(release)];
     } else if (base && !highJump) {
-      words = base.map(w => world(w, facing));
-      if (words.length === 1 && words[0] & p.prevWord & 1008 && !inRange(m, 25, 27)) words = [0, ...words];
+      words = base.map((w) => world(w, facing));
+      if (words.length === 1 && words[0] & p.prevWord & 1008 && !inRange(m, 25, 27))
+        words = [0, ...words];
     }
     const wake = ground && inRange(m, 25, 27);
-    const delayedCancel = guardEscape || cancel && m !== 52;
+    const delayedCancel = guardEscape || (cancel && m !== 52);
     const offsets = delayedCancel && !immediate ? DELAY_BUCKETS : IMMEDIATE;
     if (!timeline) {
       timeline = forecastTimeline(state, side, data, metadata);
@@ -498,8 +569,13 @@ export function createLazyPlanSession(state, side, { data, charId }) {
         const wait = guardEscape ? guardWait(tick) : delayed(b);
         const old = wait?.node.state.players[side];
         if (!old || old.actionId !== p.actionId) break;
-        const variants = escape ? borderWords(m, old, guardWord) : highJump ? [[world(base[0], old.direction)]] :
-          card ? cardWords(m, old) : [words];
+        const variants = escape
+          ? borderWords(m, old, guardWord)
+          : highJump
+            ? [[world(base[0], old.direction)]]
+            : card
+              ? cardWords(m, old)
+              : [words];
         for (const input of variants) {
           const result = forecastRecipe(m, input, wait.node, ids, wake, escape);
           if (!result) continue;
@@ -517,6 +593,7 @@ export function createLazyPlanSession(state, side, { data, charId }) {
     return plan ?? null;
   }
 
+  // 只需判断能否决策时，找到首个合法方案即可。选中宏后 completeMacro 再补齐可用延迟。
   function planSingleMacro(m) {
     if (checked[m] === undefined) checked[m] = scan(m, true);
     return checked[m] !== null;
@@ -526,7 +603,8 @@ export function createLazyPlanSession(state, side, { data, charId }) {
     if (checked[m] !== undefined) return checked[m] !== null;
     if (missedImmediate[m]) return false;
     const plan = scan(m, true, undefined, true);
-    if (plan || !(cancel || blocking && (inRange(m, 8, 10) || inRange(m, 21, 24)))) checked[m] = plan;
+    if (plan || !(cancel || (blocking && (inRange(m, 8, 10) || inRange(m, 21, 24)))))
+      checked[m] = plan;
     else missedImmediate[m] = true;
     return plan !== null;
   }
@@ -534,14 +612,18 @@ export function createLazyPlanSession(state, side, { data, charId }) {
   function hasDecision(selected = 0) {
     if (selected !== 0 && (selected !== 52 || cardOnlyDecision(state, side, p))) return true;
     if (unavailable) return false;
-    if (locked) return !!charge(p) || cardOnlyDecision(state, side, p) && planSingleMacro(52);
+    if (locked) return !!charge(p) || (cardOnlyDecision(state, side, p) && planSingleMacro(52));
     // A legal hold proves a decision without advancing the forecast.
-    if (isHold(2, p, ground) || isHold(11, p, ground) || isHold(13, p, ground) || charge(p)) return true;
+    if (isHold(2, p, ground) || isHold(11, p, ground) || isHold(13, p, ground) || charge(p))
+      return true;
     // An immediate receipt on a second recipe can avoid forecasting every
     // delay on the first recipe just to establish that this is a boundary.
-    return decisionProbes.some(canStartNow) || cancel && decisionProbes.some(planSingleMacro) ||
+    return (
+      decisionProbes.some(canStartNow) ||
+      (cancel && decisionProbes.some(planSingleMacro)) ||
       remainingDecisionProbes.some(planSingleMacro) ||
-      cardOnlyDecision(state, side, p) && planSingleMacro(52);
+      (cardOnlyDecision(state, side, p) && planSingleMacro(52))
+    );
   }
 
   return {
@@ -555,7 +637,12 @@ export function createLazyPlanSession(state, side, { data, charId }) {
       return plan;
     },
     allPlans() {
-      const plans = { rows: new Array(MACRO_COUNT), bits: new Uint8Array(MACRO_COUNT), count: 0, cancel: false };
+      const plans = {
+        rows: new Array(MACRO_COUNT),
+        bits: new Uint8Array(MACRO_COUNT),
+        count: 0,
+        cancel: false,
+      };
       for (let m = 0; m < MACRO_COUNT; m++) {
         const plan = scan(m, false);
         if (!plan) continue;
@@ -572,7 +659,7 @@ export function createLazyPlanSession(state, side, { data, charId }) {
 export function plansFor(state, side, options) {
   character(state.players[side], options.charId);
   const { sides } = framePlans(state, options.data);
-  return sides[side] ??= createLazyPlanSession(state, side, options).allPlans();
+  return (sides[side] ??= createLazyPlanSession(state, side, options).allPlans());
 }
 export function extractMacroMasks(state, side, options) {
   const plans = plansFor(state, side, options);
@@ -628,6 +715,7 @@ export function createMacroExecutor(options) {
     if (previous.currentRound !== state.currentRound) reason = 'round-change';
     else if (plan.hold)
       done = elapsed >= holdCadence || entered(old, p) || old.poseCancellable !== p.poseCancellable;
+    // 到预计完成帧，再从实战前后状态核对动作或换牌是否生效；据此记录完成或 command-rejected。
     else if (elapsed >= plan.elapsed) {
       done = receipt(m, old, p, plan.ids) && (m === 52 || p.actionId === plan.expected);
       if (!done) reason = 'command-rejected';
@@ -657,7 +745,8 @@ export function createMacroExecutor(options) {
       const accepted = framePlans(state, options.data).accepted[side];
       const row = accepted?.m === m ? accepted.row : plansFor(state, side, options).rows[m];
       const plan = row?.[DELAY_BUCKETS.indexOf(delay)];
-      if (active || !plan) throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);
+      if (active || !plan)
+        throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);
       active = { plan, m, delay };
       elapsed = 0;
       previous = null;
@@ -672,11 +761,19 @@ export function createMacroExecutor(options) {
       previous = state;
       const { plan, m } = active;
       if (plan.hold) return holdWord(m, state.players[side], state.players[1 - side]);
-      return elapsed < plan.wait ? plan.waitWord ?? 0 : plan.words[Math.min(elapsed - plan.wait, plan.words.length - 1)];
+      return elapsed < plan.wait
+        ? (plan.waitWord ?? 0)
+        : plan.words[Math.min(elapsed - plan.wait, plan.words.length - 1)];
     },
     status() {
       return active
-        ? { active: true, macroId: active.m, delayBucket: active.delay, elapsedFrames: elapsed, committed: false }
+        ? {
+            active: true,
+            macroId: active.m,
+            delayBucket: active.delay,
+            elapsedFrames: elapsed,
+            committed: false,
+          }
         : last;
     },
     lastOutcome() {
@@ -715,11 +812,7 @@ export function labelGenericEvent(old, p, { data, charId }) {
 export function hasMacroDecision(state, side, masks) {
   if (masks.legalMacroCount <= 1) return false;
   const p = state.players[side];
-  return (
-    masks.legalMacroCount !== 2 ||
-    !masks.macroMask[52] ||
-    cardOnlyDecision(state, side, p)
-  );
+  return masks.legalMacroCount !== 2 || !masks.macroMask[52] || cardOnlyDecision(state, side, p);
 }
 
 export function labelGenericDecision(state, replay, side, data) {
@@ -727,7 +820,10 @@ export function labelGenericDecision(state, replay, side, data) {
   options.labelEvent = (old, p) => labelGenericEvent(old, p, options);
   const masks = extractMacroMasks(state, side, options);
   const tape = tapeFor(state, replay, data, side, true, options);
-  if (!hasMacroDecision(state, side, masks) && !(masks.macroMask[52] && tape.get(1)?.event?.macro === 52))
+  if (
+    !hasMacroDecision(state, side, masks) &&
+    !(masks.macroMask[52] && tape.get(1)?.event?.macro === 52)
+  )
     return null;
   return inverse(tape, side, data, masks, true);
 }

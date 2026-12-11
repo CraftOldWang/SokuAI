@@ -1,9 +1,30 @@
+// 链路 4 · 通用宏的预测时间线。forecastTimeline 从实战帧分叉，按输入前缀复用模拟结果，为规划器返回可继续推进的节点或末帧动作反馈。
 import { advance } from '../battle/engine.mjs';
 import {
-  applyForecastInput as applyInput, GV as dispatchInput, Ca as grounded, Ha as fighting, W as timeStop,
-  eK as frameContext, rK as getPhase, hA as updateObjects, wCi as combatSuppressed, sZ as resolveBodyOverlap,
-  SJ, IJ, xJ, yV as updateWeather, cW as updateEffects, kW, TCi, ZK, qW, RCi as checkRoundEnd,
-  NCi as updateMatchPhase, LCi, Ip as getAnimation, eB as collisionLimit,
+  applyForecastInput as applyInput,
+  GV as dispatchInput,
+  Ca as grounded,
+  Ha as fighting,
+  W as timeStop,
+  eK as frameContext,
+  rK as getPhase,
+  hA as updateObjects,
+  wCi as combatSuppressed,
+  sZ as resolveBodyOverlap,
+  SJ,
+  IJ,
+  xJ,
+  yV as updateWeather,
+  cW as updateEffects,
+  kW,
+  TCi,
+  ZK,
+  qW,
+  RCi as checkRoundEnd,
+  NCi as updateMatchPhase,
+  LCi,
+  Ip as getAnimation,
+  eB as collisionLimit,
 } from '../battle/game-rules.mjs';
 import { resolveHits } from '../battle/resolve-hits.mjs';
 
@@ -12,7 +33,7 @@ import { resolveHits } from '../battle/resolve-hits.mjs';
 function copyMemory(source, arena, key) {
   if (!arena) return source.slice();
   const buffer = arena[key];
-  if (!buffer || buffer.length !== source.length) return arena[key] = source.slice();
+  if (!buffer || buffer.length !== source.length) return (arena[key] = source.slice());
   buffer.set(source);
   return buffer;
 }
@@ -59,23 +80,45 @@ function cloneManager(m, memory) {
   return { ...m, slots, order: m.order.slice(), unusedIndexes: m.unusedIndexes.slice() };
 }
 function copyRecords(records) {
-  return records.map(record => ({ ...record }));
+  return records.map((record) => ({ ...record }));
 }
 function forkForecastFrame(s, receiptOnly, arena) {
   // Legacy snapshots can carry a second object/effect list with shared refs.
-  if (s.objects.length || s.effects.length || s.players.some(p => !p.history || !p.afterimages || !p.destroyedCards)) return structuredClone(s);
+  if (
+    s.objects.length ||
+    s.effects.length ||
+    s.players.some((p) => !p.history || !p.afterimages || !p.destroyedCards)
+  )
+    return structuredClone(s);
   const w = s.weather;
   // The omitted end phases are the only writers of existing effects and
   // weather presentation records. Spawns can still append effects.
-  const weather = receiptOnly ? { ...w } : { ...w, hailStones: copyRecords(w.hailStones),
-    particles: copyRecords(w.particles), sky: { ...w.sky, entries: copyRecords(w.sky.entries) },
-    tint: { ...w.tint, target: w.tint.target.slice(), value: w.tint.value.slice() } };
-  return { ...s, players: s.players.map((p, i) => cloneFighter(p, arena?.fighters, i)),
+  const weather = receiptOnly
+    ? { ...w }
+    : {
+        ...w,
+        hailStones: copyRecords(w.hailStones),
+        particles: copyRecords(w.particles),
+        sky: { ...w.sky, entries: copyRecords(w.sky.entries) },
+        tint: { ...w.tint, target: w.tint.target.slice(), value: w.tint.value.slice() },
+      };
+  return {
+    ...s,
+    players: s.players.map((p, i) => cloneFighter(p, arena?.fighters, i)),
     rng: { ...s.rng, mt: copyMemory(s.rng.mt, arena, 'rng') },
-    objects: [], effects: [], objectManagers: s.objectManagers.map((m, i) => cloneManager(m, arena?.objects[i])),
-    effectManager: { ...s.effectManager, list: receiptOnly ? s.effectManager.list.slice() : copyRecords(s.effectManager.list) },
-    groundHeight: copyMemory(s.groundHeight, arena, 'ground'), wallPin: s.wallPin.slice(), camera: { ...s.camera },
-    spellBackground: { ...s.spellBackground, slots: s.spellBackground.slots.slice() }, weather };
+    objects: [],
+    effects: [],
+    objectManagers: s.objectManagers.map((m, i) => cloneManager(m, arena?.objects[i])),
+    effectManager: {
+      ...s.effectManager,
+      list: receiptOnly ? s.effectManager.list.slice() : copyRecords(s.effectManager.list),
+    },
+    groundHeight: copyMemory(s.groundHeight, arena, 'ground'),
+    wallPin: s.wallPin.slice(),
+    camera: { ...s.camera },
+    spellBackground: { ...s.spellBackground, slots: s.spellBackground.slots.slice() },
+    weather,
+  };
 }
 export function cloneForecastFrame(s) {
   return forkForecastFrame(s, false);
@@ -86,7 +129,10 @@ function cloneReceiptFrame(s) {
 export const genericAdvanceOptions = { cloneFrame: cloneForecastFrame, applyInput };
 
 const parts = ['inputData', 'keyInput', 'bufferedKeyInput', 'inputManager'];
-const INPUT = 0, KEY = 1, BUFFER = 2, MANAGER = 3;
+const INPUT = 0,
+  KEY = 1,
+  BUFFER = 2,
+  MANAGER = 3;
 function partsOf(p) {
   return [p.inputData, p.inputData.keyInput, p.inputData.bufferedKeyInput, p.inputManager];
 }
@@ -97,34 +143,45 @@ function partsOf(p) {
 // Retain the *new* input history in either case (it can affect later commands).
 function recordInput(p) {
   const raw = partsOf(p);
-  const reads = [], writes = [];
+  const reads = [],
+    writes = [];
   const touched = parts.map(() => new Set());
-  const proxies = raw.map((obj, part) => new Proxy(obj, {
-    get(target, key) {
-      if (part === INPUT && key === 'keyInput' && target[key] === raw[KEY]) return proxies[KEY];
-      if (part === INPUT && key === 'bufferedKeyInput' && target[key] === raw[BUFFER]) return proxies[BUFFER];
-      if (!touched[part].has(key)) {
-        touched[part].add(key);
-        reads.push([part, key, target[key]]);
-      }
-      return target[key];
-    },
-    set(target, key, value) {
-      touched[part].add(key);
-      writes.push([part, key, value]);
-      target[key] = value;
-      return true;
-    },
-  }));
+  const proxies = raw.map(
+    (obj, part) =>
+      new Proxy(obj, {
+        get(target, key) {
+          if (part === INPUT && key === 'keyInput' && target[key] === raw[KEY]) return proxies[KEY];
+          if (part === INPUT && key === 'bufferedKeyInput' && target[key] === raw[BUFFER])
+            return proxies[BUFFER];
+          if (!touched[part].has(key)) {
+            touched[part].add(key);
+            reads.push([part, key, target[key]]);
+          }
+          return target[key];
+        },
+        set(target, key, value) {
+          touched[part].add(key);
+          writes.push([part, key, value]);
+          target[key] = value;
+          return true;
+        },
+      }),
+  );
   p.inputData = proxies[INPUT];
   p.inputManager = proxies[MANAGER];
-  return { reads, writes, raw, resume() {
-    p.inputData = proxies[INPUT];
-    p.inputManager = proxies[MANAGER];
-  }, finish() {
-    p.inputData = raw[INPUT];
-    p.inputManager = raw[MANAGER];
-  } };
+  return {
+    reads,
+    writes,
+    raw,
+    resume() {
+      p.inputData = proxies[INPUT];
+      p.inputManager = proxies[MANAGER];
+    },
+    finish() {
+      p.inputData = raw[INPUT];
+      p.inputManager = raw[MANAGER];
+    },
+  };
 }
 
 function installInput(p, raw) {
@@ -134,7 +191,16 @@ function installInput(p, raw) {
 
 // This starts at the selected input dispatch in a fighting frame. Keep the remaining
 // engine phases in advanceFrame order, including collisions and world timers.
-function finishDispatchFrame(state, previous, side, word, data, dispatch, receiptOnly, quietReceipt) {
+function finishDispatchFrame(
+  state,
+  previous,
+  side,
+  word,
+  data,
+  dispatch,
+  receiptOnly,
+  quietReceipt,
+) {
   const [p1, p2] = state.players;
   const context = frameContext(state, data);
   dispatch(context, side === 0 ? p1 : p2);
@@ -165,9 +231,18 @@ function finishDispatchFrame(state, previous, side, word, data, dispatch, receip
 }
 
 function inputFor(p, word, data) {
-  const inputData = { ...p.inputData, bufferedKeyInput: { ...p.inputData.bufferedKeyInput }, commandInputBuffer: p.inputData.commandInputBuffer.slice() };
-  const next = { inputData, inputManager: p.inputManager, actionId: p.actionId,
-    simultaneousButtonsOff: p.simultaneousButtonsOff, direction: p.direction };
+  const inputData = {
+    ...p.inputData,
+    bufferedKeyInput: { ...p.inputData.bufferedKeyInput },
+    commandInputBuffer: p.inputData.commandInputBuffer.slice(),
+  };
+  const next = {
+    inputData,
+    inputManager: p.inputManager,
+    actionId: p.actionId,
+    simultaneousButtonsOff: p.simultaneousButtonsOff,
+    direction: p.direction,
+  };
   applyInput(next, word, 'none', data, {});
   return next;
 }
@@ -181,8 +256,15 @@ function agrees(reads, input) {
 // Use the pose that dispatch actually reads, even on a recovery/charge tick.
 // Each bit denotes a possible way out of the current action. A conservative
 // upper bound is enough: a matching input takes the exact engine branch.
-const CLOSED = 1, STORY = 2, UP = 4, MOTION = 8, SPECIAL = 16, CARD = 32;
-const NORMAL_A = 64, NORMAL_B = 128, NORMAL_C = 256;
+const CLOSED = 1,
+  STORY = 2,
+  UP = 4,
+  MOTION = 8,
+  SPECIAL = 16,
+  CARD = 32;
+const NORMAL_A = 64,
+  NORMAL_B = 128,
+  NORMAL_C = 256;
 function lockedDispatch(ctx, p, metadata) {
   const id = p.actionId;
   if (id < 300 || id >= 600 || ![0, 2, 6, 7].includes(p.characterId)) return 0;
@@ -204,7 +286,7 @@ function lockedDispatch(ctx, p, metadata) {
   // Neutral timeline ticks can install a skill card. The established normal
   // receipts and their move locks are independent of the learned skills.
   const limits = metadata.normalLocks[ground ? 'ground' : 'air'];
-  if (lock <= limits[0] || ground && [300, 320, 321, 330].includes(id)) gates |= NORMAL_A;
+  if (lock <= limits[0] || (ground && [300, 320, 321, 330].includes(id))) gates |= NORMAL_A;
   if (p.spirit >= 200) {
     if (lock <= limits[1]) gates |= NORMAL_B;
     if (lock <= limits[2]) gates |= NORMAL_C;
@@ -220,23 +302,35 @@ function staysLocked(gates, input) {
   if (key.changeCard === 1) return false;
   if (gates === CLOSED) return true;
   const cmd = state.commandCombination;
-  if (cmd >= 700 && cmd < 800 || (gates & UP) && key.verticalAxis < 0 ||
-      (gates & MOTION) && (key.d || state.movementCombination) || (gates & SPECIAL) && cmd ||
-      (gates & CARD) && (key.spellcard || buffer.spellcard)) return false;
-  return !((gates & NORMAL_A) && (key.a === 2 || buffer.a || state.keyUpA === 1 || state.keyUpA === 2) ||
-    (gates & NORMAL_B) && (key.b === 2 || buffer.b || state.keyUpB === 1 || state.keyUpB === 2) ||
-    (gates & NORMAL_C) && (key.c === 2 || buffer.c || state.keyUpC === 1 || state.keyUpC === 2));
+  if (
+    (cmd >= 700 && cmd < 800) ||
+    (gates & UP && key.verticalAxis < 0) ||
+    (gates & MOTION && (key.d || state.movementCombination)) ||
+    (gates & SPECIAL && cmd) ||
+    (gates & CARD && (key.spellcard || buffer.spellcard))
+  )
+    return false;
+  return !(
+    (gates & NORMAL_A && (key.a === 2 || buffer.a || state.keyUpA === 1 || state.keyUpA === 2)) ||
+    (gates & NORMAL_B && (key.b === 2 || buffer.b || state.keyUpB === 1 || state.keyUpB === 2)) ||
+    (gates & NORMAL_C && (key.c === 2 || buffer.c || state.keyUpC === 1 || state.keyUpC === 2))
+  );
 }
 
 function overlay(state, side, word, raw, writes) {
   const input = partsOf(raw);
   for (const [part, key, value] of writes) input[part][key] = value;
   const players = state.players.slice();
-  players[side] = { ...players[side], prevWord: word, inputData: raw.inputData, inputManager: raw.inputManager };
+  players[side] = {
+    ...players[side],
+    prevWord: word,
+    inputData: raw.inputData,
+    inputManager: raw.inputManager,
+  };
   return { ...state, players };
 }
 
-const short = (p, k) => (p.mem[k] | p.mem[k + 1] << 8) << 16 >> 16;
+const short = (p, k) => ((p.mem[k] | (p.mem[k + 1] << 8)) << 16) >> 16;
 const buttons = ['a', 'b', 'c', 'd', 'changeCard', 'spellcard'];
 
 // Guard waits use back or down-back through hitstop and stop at the first
@@ -252,8 +346,13 @@ export function guardEscapeWaits(timeline, side, word) {
       do {
         const { state } = node;
         const p = state.players[side];
-        if (state.matchState !== fighting || state.currentRound !== initial.currentRound ||
-            p.actionId !== action || wall >= 180) return null;
+        if (
+          state.matchState !== fighting ||
+          state.currentRound !== initial.currentRound ||
+          p.actionId !== action ||
+          wall >= 180
+        )
+          return null;
         frozen = p.hitstop > 0 || short(state.players[1 - side], timeStop) > 0;
         node = timeline.child(node, word);
         wall++;
@@ -269,20 +368,34 @@ function quietOpponent(q, alreadyPolled) {
   if (q.actionId > 5 || q.hp <= 0 || q.roundLost) return false;
   if (alreadyPolled) return true;
   // A neutral P2 word can still dispatch a buffered attack on this tick.
-  return q.characterId === 5 && !q.inputData.commandCombination && !q.inputData.movementCombination &&
-    buttons.every(k => !q.inputData.keyInput[k] && !q.inputData.bufferedKeyInput[k]) &&
-    ['keyUpA','keyUpB','keyUpC','keyUpD','keyUpE','keyUpF'].every(k => !q.inputData[k]);
+  return (
+    q.characterId === 5 &&
+    !q.inputData.commandCombination &&
+    !q.inputData.movementCombination &&
+    buttons.every((k) => !q.inputData.keyInput[k] && !q.inputData.bufferedKeyInput[k]) &&
+    ['keyUpA', 'keyUpB', 'keyUpC', 'keyUpD', 'keyUpE', 'keyUpF'].every((k) => !q.inputData[k])
+  );
 }
 
 function hasInteractiveObjects(state) {
-  return state.objectManagers.some((manager, side) => manager.order.some(handle => {
-    const obj = manager.slots[handle & 65535];
-    const owner = state.players[side];
-    // Dormant Youmu Myon and its visual trails have no collision. An
-    // outstanding mailbox message can make the follower attack on this tick.
-    return obj && !(owner.characterId === 5 && obj.actionId === 899 && obj.collisionLimit === 0 &&
-      (obj.customData[2] === 1 || obj.customData[2] === 0 && obj.sequenceId === 0 && !owner.mem[2258]));
-  }));
+  return state.objectManagers.some((manager, side) =>
+    manager.order.some((handle) => {
+      const obj = manager.slots[handle & 65535];
+      const owner = state.players[side];
+      // Dormant Youmu Myon and its visual trails have no collision. An
+      // outstanding mailbox message can make the follower attack on this tick.
+      return (
+        obj &&
+        !(
+          owner.characterId === 5 &&
+          obj.actionId === 899 &&
+          obj.collisionLimit === 0 &&
+          (obj.customData[2] === 1 ||
+            (obj.customData[2] === 0 && obj.sequenceId === 0 && !owner.mem[2258]))
+        )
+      );
+    }),
+  );
 }
 
 // A terminal generic recipe reads entry, card and input receipts. Once actual
@@ -293,43 +406,84 @@ function finishQuietReceipt(ctx) {
   if (state.objects.length || state.effects.length) return false;
   for (const manager of state.objectManagers) {
     for (const handle of manager.order) {
-      const obj = manager.slots[handle & 65535], owner = state.players[obj.owner];
-      if (owner.characterId !== 5 || obj.actionId !== 899 || obj.collisionLimit !== 0 ||
-          obj.sequenceId !== 1 && (obj.sequenceId !== 0 || short(owner, 2258))) return false;
+      const obj = manager.slots[handle & 65535],
+        owner = state.players[obj.owner];
+      if (
+        owner.characterId !== 5 ||
+        obj.actionId !== 899 ||
+        obj.collisionLimit !== 0 ||
+        (obj.sequenceId !== 1 && (obj.sequenceId !== 0 || short(owner, 2258)))
+      )
+        return false;
     }
   }
   for (const p of state.players) {
     if (p.characterId === 5 && (p.actionId === 602 || p.actionId === 605)) return false;
-    if (p.collisionType === 0 && collisionLimit(p) > 0 && getAnimation(ctx, p)?.frame.attackBoxes.length) return false;
+    if (
+      p.collisionType === 0 &&
+      collisionLimit(p) > 0 &&
+      getAnimation(ctx, p)?.frame.attackBoxes.length
+    )
+      return false;
   }
   return true;
 }
 
 function projectReceipt(p) {
-  return { actionId: p.actionId, sequenceId: p.sequenceId, currentFrame: p.currentFrame, poseFrame: p.poseFrame,
-    hand: p.hand, pennyActive: p.mem[2108] };
+  return {
+    actionId: p.actionId,
+    sequenceId: p.sequenceId,
+    currentFrame: p.currentFrame,
+    poseFrame: p.poseFrame,
+    hand: p.hand,
+    pennyActive: p.mem[2108],
+  };
 }
 
 // A grounded Sakuya normal or high jump has no damaging hitbox or object on
 // entry. In an empty arena with a passive opponent, nothing after dispatch can
 // replace its receipt. Other situations use the exact shared world transition.
 function groundDispatch(ctx, p, side) {
-  const q = ctx.state.players[1-side];
-  if (p.characterId !== 2 || p.actionId > 5 && (p.actionId < 300 || p.actionId >= 600) ||
-      p.hitstop || short(q, timeStop) || p.hp <= 0 || p.roundLost || !grounded(ctx, p) ||
-      !quietOpponent(q, side === 1) || hasInteractiveObjects(ctx.state)) return;
+  const q = ctx.state.players[1 - side];
+  if (
+    p.characterId !== 2 ||
+    (p.actionId > 5 && (p.actionId < 300 || p.actionId >= 600)) ||
+    p.hitstop ||
+    short(q, timeStop) ||
+    p.hp <= 0 ||
+    p.roundLost ||
+    !grounded(ctx, p) ||
+    !quietOpponent(q, side === 1) ||
+    hasInteractiveObjects(ctx.state)
+  )
+    return;
   const range = Math.fround(q.positionX - p.positionX);
   if (p.direction * range <= 0) return;
   const ring = ctx.data.actionSequences(2, p.actionId).sequences;
-  const seq = ring[p.sequenceId % ring.length], pose = seq.poses[p.framePoseId ?? p.poseId];
-  return { id: p.actionId, direction: p.direction, far: Math.abs(range) > 90, lock: seq.actionLock,
-    normal: pose.cancellable && !short(p, 2124), highJump: pose.highJumpCancellable && seq.actionLock >= 10,
-    contact: p.actionId < 300 || p.collisionType !== 0 && p.collisionType !== 3, spirit: p.spirit };
+  const seq = ring[p.sequenceId % ring.length],
+    pose = seq.poses[p.framePoseId ?? p.poseId];
+  return {
+    id: p.actionId,
+    direction: p.direction,
+    far: Math.abs(range) > 90,
+    lock: seq.actionLock,
+    normal: pose.cancellable && !short(p, 2124),
+    highJump: pose.highJumpCancellable && seq.actionLock >= 10,
+    contact: p.actionId < 300 || (p.collisionType !== 0 && p.collisionType !== 3),
+    spirit: p.spirit,
+  };
 }
 
 function normalReceipt(f, raw, m, ids, metadata) {
   const { keyInput: key, bufferedKeyInput: buffer } = raw;
-  if (key.changeCard || key.spellcard || buffer.spellcard || raw.commandCombination || raw.movementCombination) return;
+  if (
+    key.changeCard ||
+    key.spellcard ||
+    buffer.spellcard ||
+    raw.commandCombination ||
+    raw.movementCombination
+  )
+    return;
   if (m >= 5 && m <= 10 && f.id >= 300 && f.highJump && key.verticalAxis < 0) {
     return key.horizontalAxis === 0 ? 208 : key.horizontalAxis * f.direction > 0 ? 209 : 210;
   }
@@ -338,7 +492,11 @@ function normalReceipt(f, raw, m, ids, metadata) {
   // otherwise have priority over the requested move.
   const button = m < 34 ? 'a' : m < 37 ? 'b' : 'c';
   if (key[button] !== 1 || !buffer[button]) return;
-  for (const [k, edge] of [['a','keyUpA'],['b','keyUpB'],['c','keyUpC']])
+  for (const [k, edge] of [
+    ['a', 'keyUpA'],
+    ['b', 'keyUpB'],
+    ['c', 'keyUpC'],
+  ])
     if (k !== button && (key[k] || buffer[k] || raw[edge] === 1 || raw[edge] === 2)) return;
   const forward = key.horizontalAxis * f.direction;
   const down = key.verticalAxis > 0;
@@ -364,13 +522,21 @@ export function forecastTimeline(state, side, data, metadata) {
   // Checkpoints and continuations own their memory, so this arena can be reused
   // even when the next terminal starts from a different wait or command prefix.
   const arena = metadata && { fighters: [], objects: [[], []], rng: null, ground: null };
-  const cloneTerminal = arena ? s => forkForecastFrame(s, true, arena) : cloneReceiptFrame;
+  const cloneTerminal = arena ? (s) => forkForecastFrame(s, true, arena) : cloneReceiptFrame;
   function node(state, shareDispatch, transitions = []) {
-    return { state, transitions, children: null, receipts: [],
-      receiptWords: null, inputs: null, checkpoint: null, shareDispatch };
+    return {
+      state,
+      transitions,
+      children: null,
+      receipts: [],
+      receiptWords: null,
+      inputs: null,
+      checkpoint: null,
+      shareDispatch,
+    };
   }
   function candidate(parent, word) {
-    const inputs = parent.inputs ??= new Map();
+    const inputs = (parent.inputs ??= new Map());
     let input = inputs.get(word);
     if (!input) {
       const raw = inputFor(parent.state.players[side], word, data);
@@ -382,6 +548,7 @@ export function forecastTimeline(state, side, data, metadata) {
   function reuse(parent, word, transitions) {
     if (!transitions?.length || parent.state.matchState !== fighting) return;
     const input = candidate(parent, word).parts;
+    // 只有输入仍满足锁定条件、且先前分支实际读取的字段相符时，才复用该次状态转移。
     for (const t of transitions) {
       if (staysLocked(t.lock, input) && agrees(t.reads, input)) return t;
     }
@@ -399,7 +566,8 @@ export function forecastTimeline(state, side, data, metadata) {
       if (savedReceipt) return savedReceipt;
     }
     let result;
-    const t = reuse(parent, word, parent.transitions) ||
+    const t =
+      reuse(parent, word, parent.transitions) ||
       (receiptOnly && reuse(parent, word, parent.receipts));
     if (t) {
       // The final recipe tick only reads action and card receipts. Only a
@@ -407,18 +575,35 @@ export function forecastTimeline(state, side, data, metadata) {
       if (receiptOnly) return t.next.state;
       const raw = candidate(parent, word).raw;
       parent.inputs.delete(word);
-      result = node(overlay(t.next.state, side, word, raw, t.writes), parent.shareDispatch && word === 0, t.next.transitions);
+      result = node(
+        overlay(t.next.state, side, word, raw, t.writes),
+        parent.shareDispatch && word === 0,
+        t.next.transitions,
+      );
     }
     if (!result) {
       const clone = receiptOnly ? cloneTerminal : cloneForecastFrame;
-      let trace, projection, lock = 0;
-      const afterInputs = parent.state.matchState === fighting ? s => { trace = recordInput(s.players[side]); } : undefined;
+      let trace,
+        projection,
+        lock = 0;
+      const afterInputs =
+        parent.state.matchState === fighting
+          ? (s) => {
+              trace = recordInput(s.players[side]);
+            }
+          : undefined;
       function dispatch(ctx, p) {
         if (trace && p === ctx.state.players[side] && !trace.writes.length) {
-          if ((metadata ? parent.shareDispatch : parent === root && side === 1) && !parent.checkpoint) {
+          if (
+            (metadata ? parent.shareDispatch : parent === root && side === 1) &&
+            !parent.checkpoint
+          ) {
             const reads = trace.reads.slice();
             trace.finish();
-            parent.checkpoint = { reads, state: (receiptOnly ? cloneReceiptFrame : cloneForecastFrame)(ctx.state) };
+            parent.checkpoint = {
+              reads,
+              state: (receiptOnly ? cloneReceiptFrame : cloneForecastFrame)(ctx.state),
+            };
             trace.resume();
           }
           const facts = metadata && groundDispatch(ctx, p, side);
@@ -442,18 +627,32 @@ export function forecastTimeline(state, side, data, metadata) {
           trace = recordInput(after.players[side]);
           // These prefix reads are required for reuse on later inputs too.
           trace.reads.push(...checkpoint.reads);
-          finishDispatchFrame(after, parent.state, side, word, data, dispatch, receiptOnly, receiptOnly && metadata);
+          finishDispatchFrame(
+            after,
+            parent.state,
+            side,
+            word,
+            data,
+            dispatch,
+            receiptOnly,
+            receiptOnly && metadata,
+          );
         }
       }
       if (!after) {
         const polled = parent.inputs?.get(word);
         if (polled) parent.inputs.delete(word);
-        const read = polled ? (p, w, freeze, data, ctx) => {
-          if (p === ctx.state.players[side]) installInput(p, polled.raw);
-          else applyInput(p, w, freeze, data, ctx);
-        } : applyInput;
+        const read = polled
+          ? (p, w, freeze, data, ctx) => {
+              if (p === ctx.state.players[side]) installInput(p, polled.raw);
+              else applyInput(p, w, freeze, data, ctx);
+            }
+          : applyInput;
         after = advance(parent.state, side ? 0 : word, side ? word : 0, data, {
-          cloneFrame: clone, applyInput: read, afterInputs, dispatchInput: dispatch,
+          cloneFrame: clone,
+          applyInput: read,
+          afterInputs,
+          dispatchInput: dispatch,
           fighterReceiptOnly: receiptOnly,
         });
       }
@@ -465,15 +664,22 @@ export function forecastTimeline(state, side, data, metadata) {
       } else result = node(after, parent.shareDispatch && word === 0);
       if (trace) {
         const transitions = receiptOnly ? parent.receipts : parent.transitions;
-        transitions.push({ reads: trace.reads, writes: trace.writes, lock, projection, next: result });
+        transitions.push({
+          reads: trace.reads,
+          writes: trace.writes,
+          lock,
+          projection,
+          next: result,
+        });
       }
     }
+    // 末帧反馈只保证角色判定所需的字段，单独缓存；后续模拟从 children 中的完整节点继续。
     if (receiptOnly) (parent.receiptWords ??= new Map()).set(word, result.state);
     else (parent.children ??= new Map()).set(word, result);
     return result.state;
   }
   function terminal(parent, word, m, ids) {
-    if (m < 5 || m > 10 && m < 28 || m > 39 || parent.children?.has(word)) return;
+    if (m < 5 || (m > 10 && m < 28) || m > 39 || parent.children?.has(word)) return;
     let input;
     for (const transitions of [parent.transitions, parent.receipts]) {
       for (const t of transitions) {
@@ -493,8 +699,12 @@ export function forecastTimeline(state, side, data, metadata) {
       step(parent, word);
       return parent.children.get(word);
     },
-    waitNode(state) { return node(state, true); },
-    receipt(parent, word) { return step(parent, word, true); },
+    waitNode(state) {
+      return node(state, true);
+    },
+    receipt(parent, word) {
+      return step(parent, word, true);
+    },
     terminal,
   };
 }

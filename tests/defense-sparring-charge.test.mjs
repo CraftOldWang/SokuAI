@@ -19,7 +19,7 @@ function start() {
 }
 
 function agent(profile) {
-  return createDefenseSparringAgent({ side: 1, charId: 7, data, rng: () => .5, profile });
+  return createDefenseSparringAgent({ side: 1, charId: 7, data, rng: () => 0.5, profile });
 }
 
 function activeHitbox(object) {
@@ -27,13 +27,20 @@ function activeHitbox(object) {
   return !!poses?.[object.framePoseId ?? object.poseId]?.hitBoxes.length;
 }
 
-for (const [name, input, actionId] of [['6A', 24, 302], ['3A', 26, 304]]) {
+for (const [name, input, actionId] of [
+  ['6A', 24, 302],
+  ['3A', 26, 304],
+]) {
   for (const [profileName, profile] of profiles) {
     test(`${profileName} interrupts naked charged ${name} before the active hitbox`, () => {
       const bot = agent(profile);
       let state = start();
       const counters = [];
-      const stats = { event(e) { if (e.kind === 'counterHit') counters.push([e.side, e.actionId]); } };
+      const stats = {
+        event(e) {
+          if (e.kind === 'counterHit') counters.push([e.side, e.actionId]);
+        },
+      };
       for (let frame = 0; frame < 20 && !counters.length; frame++) {
         assert.equal(activeHitbox(state.players[0]), false);
         state = advance(state, input, bot.word(state), data, { stats });
@@ -55,11 +62,18 @@ for (const [name, input, actionId] of [['6A', 24, 302], ['3A', 26, 304]]) {
       assert.equal(attacker.mem[2036], 1);
       assert.equal(activeHitbox(attacker), false);
       assert.ok(defender.actionId <= 5);
-      assert.ok(state.objectManagers[0].slots.some(object =>
-        object?.actionId === 801 && object.sequenceId === 0 &&
-        object.collisionLimit > 0 && object.collisionType === 0 && activeHitbox(object) &&
-        Math.abs(object.positionX - defender.positionX) <= 155 &&
-        Math.abs(object.positionY - defender.positionY) <= 150));
+      assert.ok(
+        state.objectManagers[0].slots.some(
+          (object) =>
+            object?.actionId === 801 &&
+            object.sequenceId === 0 &&
+            object.collisionLimit > 0 &&
+            object.collisionType === 0 &&
+            activeHitbox(object) &&
+            Math.abs(object.positionX - defender.positionX) <= 155 &&
+            Math.abs(object.positionY - defender.positionY) <= 150,
+        ),
+      );
       assert.equal(agent(profile).word(state) & ~2, 8);
     });
   }
@@ -97,33 +111,49 @@ test('iron_turtle uses down border escape against a naked charge in guardstun', 
   assert.equal(state.players[1].actionId, 220);
 });
 
-for (const [input, actionId, correction] of [[26,304,10],[24,302,8]]) {
+for (const [input, actionId, correction] of [
+  [26, 304, 10],
+  [24, 302, 8],
+]) {
   test(`covered charge ${actionId} corrects an initial bad read and blocks for zero spirit damage`, () => {
     let state = start();
-    for (let tick=0; tick<31; tick++) state=advance(state,tick===0?66:0,8,data,{});
-    setAction(context(state,data,{}),state.players[0],0);
-    assert.ok(hasCoverShot(state,0));
-    const bot=agent({accuracy:0,mash:0,escape:0});
-    let earlyRead=false, reacted=false, blocked=false, spiritDamage=0;
-    for (let tick=0; tick<75 && !blocked; tick++) {
-      const word=bot.word(state);
-      const p=state.players[0];
-      if (tick>=12 && tick<18 && p.actionId===actionId && p.sequenceId===1 && hasCoverShot(state,0)) {
-        earlyRead ||= word!==correction;
+    for (let tick = 0; tick < 31; tick++) state = advance(state, tick === 0 ? 66 : 0, 8, data, {});
+    setAction(context(state, data, {}), state.players[0], 0);
+    assert.ok(hasCoverShot(state, 0));
+    const bot = agent({ accuracy: 0, mash: 0, escape: 0 });
+    let earlyRead = false,
+      reacted = false,
+      blocked = false,
+      spiritDamage = 0;
+    for (let tick = 0; tick < 75 && !blocked; tick++) {
+      const word = bot.word(state);
+      const p = state.players[0];
+      if (
+        tick >= 12 &&
+        tick < 18 &&
+        p.actionId === actionId &&
+        p.sequenceId === 1 &&
+        hasCoverShot(state, 0)
+      ) {
+        earlyRead ||= word !== correction;
       }
-      if (tick>=19 && p.actionId===actionId && p.sequenceId===1 && hasCoverShot(state,0)) {
-        reacted=true;
-        assert.equal(word,correction);
+      if (tick >= 19 && p.actionId === actionId && p.sequenceId === 1 && hasCoverShot(state, 0)) {
+        reacted = true;
+        assert.equal(word, correction);
       }
-      state=advance(state,input,word,data,{stats:{event(e) {
-        bot.event(e);
-        if (e.side===1 && e.actionId===actionId) {
-          blocked ||= e.kind==='blockedContact';
-          if (e.kind==='spiritBlocked') spiritDamage+=e.amount;
-        }
-      }}});
+      state = advance(state, input, word, data, {
+        stats: {
+          event(e) {
+            bot.event(e);
+            if (e.side === 1 && e.actionId === actionId) {
+              blocked ||= e.kind === 'blockedContact';
+              if (e.kind === 'spiritBlocked') spiritDamage += e.amount;
+            }
+          },
+        },
+      });
     }
     assert.ok(earlyRead && reacted && blocked);
-    assert.equal(spiritDamage,0);
+    assert.equal(spiritDamage, 0);
   });
 }

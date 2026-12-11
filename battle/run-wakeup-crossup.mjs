@@ -1,3 +1,5 @@
+// 链路 1 起身换边示例：保存固定对局的状态和输入，从不同帧重放同一组物理方向键与 B。
+// 用断言检查转身前后引擎识别的指令和实际动作。
 import assert from 'node:assert/strict';
 import { advance, copy, loadMatchData, startMatch } from './engine.mjs';
 import { loadYoumuDriver } from './youmu-ai.mjs';
@@ -28,7 +30,7 @@ assert.equal(afterFlip.direction, 1);
 
 const cases = [];
 for (const [startFrame, expectedBit, expectedAction] of [
-  [662, 2, 500],  // B consumed before the flip.
+  [662, 2, 500], // B consumed before the flip.
   [664, 32, 540], // B consumed after the flip.
   [665, 32, null], // Recognized after the flip, while 2C is already active.
 ]) {
@@ -54,14 +56,28 @@ for (const [startFrame, expectedBit, expectedAction] of [
   }
   assert.equal(flippedAt, flipFrame);
   assert.equal(command, expectedBit);
-  assert.deepEqual([...actions].filter((id) => id >= 500 && id < 600), expectedAction === null ? [] : [expectedAction]);
+  assert.deepEqual(
+    [...actions].filter((id) => id >= 500 && id < 600),
+    expectedAction === null ? [] : [expectedAction],
+  );
   cases.push({
-    startFrame, buttonObservedAt: startFrame + words.length, flippedAt, actionAtFlip,
-    recognized: command === 2 ? '236B' : '214B', skillAction: expectedAction, actions: [...actions],
+    startFrame,
+    buttonObservedAt: startFrame + words.length,
+    flippedAt,
+    actionAtFlip,
+    recognized: command === 2 ? '236B' : '214B',
+    skillAction: expectedAction,
+    actions: [...actions],
   });
 }
-console.log(JSON.stringify({
-  before: { frame: 665, facing: beforeFlip.direction, action: beforeFlip.actionId },
-  after: { frame: 666, facing: afterFlip.direction, action: afterFlip.actionId },
-  cases,
-}, null, 2));
+console.log(
+  JSON.stringify(
+    {
+      before: { frame: 665, facing: beforeFlip.direction, action: beforeFlip.actionId },
+      after: { frame: 666, facing: afterFlip.direction, action: afterFlip.actionId },
+      cases,
+    },
+    null,
+    2,
+  ),
+);

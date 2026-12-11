@@ -1,8 +1,15 @@
+// 链路五 · 从录像的出招、接触和受击帧衡量中立交锋，按分组生成基准数据与报告。
 import assert from 'node:assert/strict';
 import { readFile, readdir, mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { initialize, loadMatchData, readReplay, stepper, fighting } from '../pressure/pressure-engine.mjs';
+import {
+  initialize,
+  loadMatchData,
+  readReplay,
+  stepper,
+  fighting,
+} from '../pressure/pressure-engine.mjs';
 const { eligibleSides } = await import('../pressure/eval-human-elo-bands.mjs');
 const { Ip: animation, Hm: signedLimit } = await import('../../battle/game-rules.mjs');
 const { parseReplayBinary } = await import('../../ml/export-dataset.mjs');
@@ -48,19 +55,29 @@ export function counts() {
 export function summarize(label, rows) {
   const totals = counts();
   for (const r of rows) for (const key of Object.keys(totals)) totals[key] += r.counts[key];
+  // 先跨录像合并分子与分母，机会数为零的指标留空。
   const metrics = Object.fromEntries(
-    Object.entries(fields).map(([k, [a, b, s]]) => [k, totals[b] ? (totals[a] * s) / totals[b] : null]),
+    Object.entries(fields).map(([k, [a, b, s]]) => [
+      k,
+      totals[b] ? (totals[a] * s) / totals[b] : null,
+    ]),
   );
-  const projectile = rows.length && rows.every(r=>r.counts.projectile)
-    ? Object.fromEntries(['frames','blocks','grazes'].map(key=>[key,rows.reduce((n,r)=>n+r.counts.projectile[key],0)]))
-    : null;
+  const projectile =
+    rows.length && rows.every((r) => r.counts.projectile)
+      ? Object.fromEntries(
+          ['frames', 'blocks', 'grazes'].map((key) => [
+            key,
+            rows.reduce((n, r) => n + r.counts.projectile[key], 0),
+          ]),
+        )
+      : null;
   return {
     label,
     replays: rows.length,
     perspectives: rows.reduce((n, r) => n + r.sides.length, 0),
     counts: totals,
     metrics,
-    ...(projectile ? {projectile} : {}),
+    ...(projectile ? { projectile } : {}),
   };
 }
 const firstAfter = (events, f, end) => events.find((e) => e.f >= f && e.f <= end);
@@ -103,7 +120,9 @@ export function scoreRound(t, { starts, hits, contacts, guardExits }) {
     }
     const follow = firstAfter(contacts, entry.f + 1, entry.f + 45);
     const safe =
-      follow && !firstAfter(hits, entry.f, follow.f) && !firstAfter(guardExits, entry.f + 1, follow.f - 1);
+      follow &&
+      !firstAfter(hits, entry.f, follow.f) &&
+      !firstAfter(guardExits, entry.f + 1, follow.f - 1);
     t[safe ? 'string' : 'single']++;
   }
 }
@@ -151,7 +170,13 @@ function measure(replay, data, sides, projectileStats = false) {
       if (p.actionId >= 150 && p.actionId <= 166 && (id < 150 || id > 166))
         logs[1 - p.id].guardExits.push({ f: frame });
       const x = state.players[1 - p.id].positionX - p.positionX;
-      logs[p.id].starts.push({ f: frame, id, dist, neutral, toward: x * p.inputData.keyInput.horizontalAxis > 0 });
+      logs[p.id].starts.push({
+        f: frame,
+        id,
+        dist,
+        neutral,
+        toward: x * p.inputData.keyInput.horizontalAxis > 0,
+      });
     },
     block(n, attacker, target) {
       if (active && (attacker.owner ?? attacker.id) === 1 - target.id)
@@ -169,7 +194,7 @@ function measure(replay, data, sides, projectileStats = false) {
       contact(e.side, e.object?.handle === undefined, false);
     },
   });
-  if (projectileStats) t.projectile = {frames:0, blocks:0, grazes:0};
+  if (projectileStats) t.projectile = { frames: 0, blocks: 0, grazes: 0 };
   globalThis.pressureTap = tap;
   try {
     while (state.inputIndex < replay.frameCount && state.matchState !== 5) {
@@ -186,7 +211,10 @@ function measure(replay, data, sides, projectileStats = false) {
           t.far += Number(dist >= 320);
           t.flight += Number(state.players[side].actionId === 214);
         }
-      step(replay.player1.inputWords[state.inputIndex], replay.player2.inputWords[state.inputIndex]);
+      step(
+        replay.player1.inputWords[state.inputIndex],
+        replay.player2.inputWords[state.inputIndex],
+      );
     }
   } finally {
     globalThis.pressureTap = null;
@@ -198,19 +226,27 @@ function measure(replay, data, sides, projectileStats = false) {
     t.remilia22AuditVersion = 2;
     t.remilia22 = [];
     for (const [roundIndex, [youmu, remilia]] of rounds) {
-      const attacks = youmu.contacts.filter(e => !e.block);
+      const attacks = youmu.contacts.filter((e) => !e.block);
       for (const [index, start] of remilia.starts.entries()) {
         if (!startup.includes(start.id)) continue;
         const later = remilia.starts.slice(index + 1);
-        const exit = later.find(s => !followThrough.includes(s.id));
-        const attack = later.find(s => s.id >= 300 && !followThrough.includes(s.id));
+        const exit = later.find((s) => !followThrough.includes(s.id));
+        const attack = later.find((s) => s.id >= 300 && !followThrough.includes(s.id));
         const end = Math.min(start.f + 90, (exit?.f ?? Infinity) + 15, (attack?.f ?? Infinity) - 1);
-        const guard = remilia.contacts.find(e => e.block && e.f >= start.f && e.f <= end);
+        const guard = remilia.contacts.find((e) => e.block && e.f >= start.f && e.f <= end);
         const hit = firstAfter(youmu.hits, start.f, end);
         const punish = firstAfter(attacks, start.f + 1, Math.min(end, (hit?.f ?? Infinity) - 1));
-        t.remilia22.push({round: roundIndex, frame: start.f, action: start.id, windowEnd: end,
-          guard: guard?.f ?? null, hit: hit?.f ?? null, punish: punish?.f ?? null,
-          punishAction: punish?.start?.id ?? null, punishBody: punish?.body ?? null});
+        t.remilia22.push({
+          round: roundIndex,
+          frame: start.f,
+          action: start.id,
+          windowEnd: end,
+          guard: guard?.f ?? null,
+          hit: hit?.f ?? null,
+          punish: punish?.f ?? null,
+          punishAction: punish?.start?.id ?? null,
+          punishBody: punish?.body ?? null,
+        });
       }
     }
   }
@@ -228,7 +264,10 @@ function markdown(report) {
     '',
   ];
   for (const [title, keys] of [
-    ['Movement and approaches', ['flightShare', 'approachPer1k', 'approachIntercepted', 'cleanHit', 'guard']],
+    [
+      'Movement and approaches',
+      ['flightShare', 'approachPer1k', 'approachIntercepted', 'cleanHit', 'guard'],
+    ],
     [
       'Shot starts and 35-frame risk',
       ['bPer1k', 'cPer1k', 'bShotPunishedRate', 'bCancelHjPunishedRate', 'cShotPunishedRate'],
@@ -248,10 +287,15 @@ function markdown(report) {
     lines.push(
       '## ' + title,
       '',
-      '| Group | Matches | ' + keys.map((k) => k + (k.endsWith('Per1k') ? '' : ' %')).join(' | ') + ' |',
+      '| Group | Matches | ' +
+        keys.map((k) => k + (k.endsWith('Per1k') ? '' : ' %')).join(' | ') +
+        ' |',
       '|---|---:|' + keys.map(() => '---:').join('|') + '|',
       ...report.groups.map(
-        (r) => '| ' + [r.label, r.replays, ...keys.map((k) => r.metrics[k]?.toFixed(2) ?? '—')].join(' | ') + ' |',
+        (r) =>
+          '| ' +
+          [r.label, r.replays, ...keys.map((k) => r.metrics[k]?.toFixed(2) ?? '—')].join(' | ') +
+          ' |',
       ),
       '',
     );
@@ -291,7 +335,9 @@ export async function run() {
   for (const elo of [1800, 2000, 2300, 2500]) {
     const tier = 'elo_' + elo,
       label = 'Human ' + elo;
-    const entries = manifest.replays.filter((r) => r.tier === tier).sort((a, b) => a.oppId - b.oppId);
+    const entries = manifest.replays
+      .filter((r) => r.tier === tier)
+      .sort((a, b) => a.oppId - b.oppId);
     assert.equal(entries.length, 40);
     for (const r of entries) {
       assert.ok(!seen.has(r.id));
@@ -317,9 +363,15 @@ export async function run() {
       matches = files.filter((f) => f.startsWith(id + '_') && f.endsWith('.rep'));
     assert.equal(matches.length, 1);
     const file = matches[0];
-    await record(label, file, parseReplayBinary(await readFile(resolve(output, 'replays', file))), [0]);
+    await record(
+      label,
+      file,
+      parseReplayBinary(await readFile(resolve(output, 'replays', file))),
+      [0],
+    );
     groups.push(summarize(label, rows.slice(-1)));
   }
   await writeNeutralReport('neutral-benchmark-baseline', { groups, rows }, manifest.tierStats);
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await run();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
+  await run();

@@ -1,3 +1,5 @@
+// 链路 1 镜像对战示例：两侧各加载妖梦脚本，可分别传入脚本目录。
+// 运行指定帧数后，输出双方非零输入帧数和最终观测。
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,7 +10,8 @@ const frameLimit = Number(frameArgument);
 if (!Number.isSafeInteger(frameLimit) || frameLimit < 1) {
   throw new RangeError('Frame limit must be a positive integer');
 }
-const scriptDirectory = (directory) => directory ? pathToFileURL(resolve(directory) + '/') : undefined;
+const scriptDirectory = (directory) =>
+  directory ? pathToFileURL(resolve(directory) + '/') : undefined;
 
 const env = await createHeadlessEnv({ character1: 5 });
 const initial = env.reset();
@@ -26,8 +29,14 @@ for (let frame = 0; frame < frameLimit; frame++) {
   observation = env.step(p1Input, p2Input);
 }
 assert(observation.players.every(({ characterId }) => characterId === 5));
-console.log(JSON.stringify({
-  frames: observation.frame - initial.frame,
-  activeFrames,
-  players: observation.players,
-}, null, 2));
+console.log(
+  JSON.stringify(
+    {
+      frames: observation.frame - initial.frame,
+      activeFrames,
+      players: observation.players,
+    },
+    null,
+    2,
+  ),
+);

@@ -17,8 +17,15 @@ class DashboardTest(unittest.TestCase):
             models.mkdir()
             (models / "youmu_ppo_metrics.json").write_text('{"updates":[]}')
             bc = models / "youmu_bc_metrics.json"
-            bc.write_text(json.dumps({"bestEpoch": 2, "bestValMetrics": {"macro_top1": .75},
-                                      "epochs": [{"epoch": 1}, {"epoch": 2}]}))
+            bc.write_text(
+                json.dumps(
+                    {
+                        "bestEpoch": 2,
+                        "bestValMetrics": {"macro_top1": 0.75},
+                        "epochs": [{"epoch": 1}, {"epoch": 2}],
+                    }
+                )
+            )
             model = models / "youmu_bc.json"
             model.write_text("{}")
             kwargs = dict(additional_metrics=[bc], published_models=[model], out_dir=root)
@@ -33,14 +40,34 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("75.00%", changes["youmu_bc"]["cards"])
 
     def test_behavior_charts_support_mixed_records(self):
-        rows = [{"update": 1}, {"update": 2, "behavior": {}}, {"update": 3, "behavior": {
-            "byOpponent": {"5:normal": {"winRate": .5, "maskedEntropyNorm": .6,
-                                       "top2ActionShare": .7, "top2Macros": [2, 4]}},
-            "global": {"ppoApproxKl": 0, "bcPriorKl": .1, "bcForwardKl": .2},
-            "badHabits": {"uncoveredCharged3A": 3, "lowSpiritFlightFrameFrac": .01},
-            "macroHealth": {"completedRate": 1, "interruptedRate": 0, "invalidCancelRate": 0},
-            "rewardShares": {"damageDealt": {"absoluteShare": 1}, "block": {"absoluteShare": 0}},
-        }}]
+        rows = [
+            {"update": 1},
+            {"update": 2, "behavior": {}},
+            {
+                "update": 3,
+                "behavior": {
+                    "byOpponent": {
+                        "5:normal": {
+                            "winRate": 0.5,
+                            "maskedEntropyNorm": 0.6,
+                            "top2ActionShare": 0.7,
+                            "top2Macros": [2, 4],
+                        }
+                    },
+                    "global": {"ppoApproxKl": 0, "bcPriorKl": 0.1, "bcForwardKl": 0.2},
+                    "badHabits": {"uncoveredCharged3A": 3, "lowSpiritFlightFrameFrac": 0.01},
+                    "macroHealth": {
+                        "completedRate": 1,
+                        "interruptedRate": 0,
+                        "invalidCancelRate": 0,
+                    },
+                    "rewardShares": {
+                        "damageDealt": {"absoluteShare": 1},
+                        "block": {"absoluteShare": 0},
+                    },
+                },
+            },
+        ]
         with tempfile.TemporaryDirectory() as temp:
             models = Path(temp)
             path = models / "youmu_macro_metrics.json"
@@ -48,10 +75,19 @@ class DashboardTest(unittest.TestCase):
             page = render_dashboard("macro", models, path)
         self.assertIn("Policy &amp; Behavior Telemetry", page)
         script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
-        output = subprocess.check_output(["node", "-e", "const palette =" + script +
-            "\nconst rows=" + json.dumps(rows) +
-            ";console.log(JSON.stringify([behaviorConfigs(rows.slice(0, 2)),"
-            "behaviorConfigs(rows).flatMap(c=>c.series.map(s=>[s.key, valueAt(rows[2], s), s.macroKey]))]));"], text=True)
+        output = subprocess.check_output(
+            [
+                "node",
+                "-e",
+                "const palette ="
+                + script
+                + "\nconst rows="
+                + json.dumps(rows)
+                + ";console.log(JSON.stringify([behaviorConfigs(rows.slice(0, 2)),"
+                "behaviorConfigs(rows).flatMap(c=>c.series.map(s=>[s.key, valueAt(rows[2], s), s.macroKey]))]));",
+            ],
+            text=True,
+        )
         legacy, mixed = json.loads(output)
         self.assertEqual(legacy, [])
         values = {key: (value, macro_key) for key, value, macro_key in mixed}
@@ -63,34 +99,76 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("behavior.rewardShares.block.absoluteShare", values)
 
     def test_pipeline_charts_support_legacy_rows_and_missing_resources(self):
-        pipeline = {"pythonBreakdownMs": {"ipcMs": 0}, "workerBreakdownMs": {"p2NnMs": 12},
-                    "workerStepTailMs": {"p99": 23}, "stragglerMs": {"gapMs": 4}, "inferBatch": {"mean": 9},
-                    "nodeGc": {"pauseMs": .5}, "resources": {"nodeRssMb": None, "diskWrittenKb": 2}}
+        pipeline = {
+            "pythonBreakdownMs": {"ipcMs": 0},
+            "workerBreakdownMs": {"p2NnMs": 12},
+            "workerStepTailMs": {"p99": 23},
+            "stragglerMs": {"gapMs": 4},
+            "inferBatch": {"mean": 9},
+            "nodeGc": {"pauseMs": 0.5},
+            "resources": {"nodeRssMb": None, "diskWrittenKb": 2},
+        }
         with tempfile.TemporaryDirectory() as temp:
             models = Path(temp)
             path = models / "youmu_macro_metrics.json"
             js = {"pythonBreakdownMs": {"weightSyncMs": 3}, "workerBreakdownMs": {"p1NnMs": 7}}
-            rows = [{"update": 1}, {"update": 2, "pipeline": pipeline}, {"update": 3, "pipeline": js}]
+            rows = [
+                {"update": 1},
+                {"update": 2, "pipeline": pipeline},
+                {"update": 3, "pipeline": js},
+            ]
             path.write_text(json.dumps({"arch": "gru_macro", "updates": rows}))
             page = render_dashboard("macro", models, path)
             self.assertIn("Pipeline Telemetry", page)
             script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
-            result = subprocess.check_output(["node", "-e", "const palette =" + script +
-                "\nconst rows=" + json.dumps(rows) +
-                ";console.log(JSON.stringify([pipelineConfigs(rows.slice(0, 1)),"
-                "pipelineConfigs(rows).map(c => [c.title, Object.fromEntries(c.series.map(s => "
-                "[s.key, rows.map(row => valueAt(row, s))]))])]))"], text=True)
+            result = subprocess.check_output(
+                [
+                    "node",
+                    "-e",
+                    "const palette ="
+                    + script
+                    + "\nconst rows="
+                    + json.dumps(rows)
+                    + ";console.log(JSON.stringify([pipelineConfigs(rows.slice(0, 1)),"
+                    "pipelineConfigs(rows).map(c => [c.title, Object.fromEntries(c.series.map(s => "
+                    "[s.key, rows.map(row => valueAt(row, s))]))])]))",
+                ],
+                text=True,
+            )
             legacy, mixed = json.loads(result)
             self.assertEqual(legacy, [])
             charts = dict(mixed)
-            self.assertEqual(list(charts), ["Python Update Phase Breakdown", "Worker Internal Breakdown",
-                                            "Worker Step Tail Latency", "System Resources"])
-            self.assertEqual(charts["Python Update Phase Breakdown"]["pipeline.pythonBreakdownMs.ipcMs"], [None, 0, None])
-            self.assertEqual(charts["Python Update Phase Breakdown"]["pipeline.pythonBreakdownMs.weightSyncMs"], [None, None, 3])
-            self.assertEqual(charts["Worker Internal Breakdown"]["pipeline.workerBreakdownMs.p1NnMs"], [None, None, 7])
-            self.assertEqual(charts["Worker Step Tail Latency"]["pipeline.stragglerMs.gapMs"], [None, 4, None])
-            self.assertEqual(charts["System Resources"], {"pipeline.nodeGc.pauseMs": [None, .5, None],
-                                                         "pipeline.resources.diskWrittenKb": [None, 2, None]})
+            self.assertEqual(
+                list(charts),
+                [
+                    "Python Update Phase Breakdown",
+                    "Worker Internal Breakdown",
+                    "Worker Step Tail Latency",
+                    "System Resources",
+                ],
+            )
+            self.assertEqual(
+                charts["Python Update Phase Breakdown"]["pipeline.pythonBreakdownMs.ipcMs"],
+                [None, 0, None],
+            )
+            self.assertEqual(
+                charts["Python Update Phase Breakdown"]["pipeline.pythonBreakdownMs.weightSyncMs"],
+                [None, None, 3],
+            )
+            self.assertEqual(
+                charts["Worker Internal Breakdown"]["pipeline.workerBreakdownMs.p1NnMs"],
+                [None, None, 7],
+            )
+            self.assertEqual(
+                charts["Worker Step Tail Latency"]["pipeline.stragglerMs.gapMs"], [None, 4, None]
+            )
+            self.assertEqual(
+                charts["System Resources"],
+                {
+                    "pipeline.nodeGc.pauseMs": [None, 0.5, None],
+                    "pipeline.resources.diskWrittenKb": [None, 2, None],
+                },
+            )
 
     def test_live_journal_merges_newer_rows_and_ignores_incomplete_tail(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -100,16 +178,24 @@ class DashboardTest(unittest.TestCase):
             prefix = {"update": 1, "fps": 10, "updateSec": 19}
             second = {"update": 2, "fps": 20, "updateSec": 19}
             third = {"update": 3, "fps": 30, "updateSec": 19}
-            path.write_text(json.dumps({"arch": "gru_macro", "elapsedSeconds": 20, "updates": [prefix]}))
-            journal.write_text("\n".join(map(json.dumps, [dict(prefix, fps=99), third,
-                                                          dict(second, fps=99), second])) + '\n{"update":4')
+            path.write_text(
+                json.dumps({"arch": "gru_macro", "elapsedSeconds": 20, "updates": [prefix]})
+            )
+            journal.write_text(
+                "\n".join(
+                    map(json.dumps, [dict(prefix, fps=99), third, dict(second, fps=99), second])
+                )
+                + '\n{"update":4'
+            )
 
             def render(expected):
                 page = render_dashboard("macro", models)
-                payload = json.loads(re.search(r'id="chart-data"[^>]*>(.*?)</script>', page, re.S)[1])
+                payload = json.loads(
+                    re.search(r'id="chart-data"[^>]*>(.*?)</script>', page, re.S)[1]
+                )
                 self.assertEqual(payload["updates"], expected)
                 self.assertEqual(payload["arch"], "gru_macro")
-                (run, metrics), = discover_runs(models)
+                ((run, metrics),) = discover_runs(models)
                 self.assertEqual(metrics["updates"], expected)
                 self.assertEqual(run["latestUpdate"], 3)
                 self.assertEqual(run["updatesCount"], 3)
@@ -127,7 +213,7 @@ class DashboardTest(unittest.TestCase):
         keys = ("approxKl", "explainedVariance", "gradNorm", "maxGradNorm")
         legacy = {"update": 1}
         constant = {"update": 2, "approxKl": 0, "explainedVariance": None}
-        latest = dict(zip(keys, (.003, -.25, .75, 1.5)), update=3)
+        latest = dict(zip(keys, (0.003, -0.25, 0.75, 1.5)), update=3)
         with tempfile.TemporaryDirectory() as temp:
             models = Path(temp)
             path = models / "youmu_macro_metrics.json"
@@ -136,26 +222,57 @@ class DashboardTest(unittest.TestCase):
                     path.write_text(json.dumps({"arch": "gru_macro", "updates": rows}))
                     page = render_dashboard("macro", models, path)
                     script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
-                    result = subprocess.check_output(["node", "-e", "const palette =" + script +
-                        "\nconst rows=" + json.dumps(rows) +
-                        ";console.log(JSON.stringify(Object.fromEntries(chartConfigs(rows,{},'gru_macro')"
-                        ".flatMap(c=>c.series.map(s=>[s.key,rows.map(row=>valueAt(row,s))])))))"], text=True)
+                    result = subprocess.check_output(
+                        [
+                            "node",
+                            "-e",
+                            "const palette ="
+                            + script
+                            + "\nconst rows="
+                            + json.dumps(rows)
+                            + ";console.log(JSON.stringify(Object.fromEntries(chartConfigs(rows,{},'gru_macro')"
+                            ".flatMap(c=>c.series.map(s=>[s.key,rows.map(row=>valueAt(row,s))])))))",
+                        ],
+                        text=True,
+                    )
                     curves = json.loads(result)
-                    expected = {key: [row.get(key) for row in rows] for key in keys
-                                if any(row.get(key) is not None for row in rows)}
+                    expected = {
+                        key: [row.get(key) for row in rows]
+                        for key in keys
+                        if any(row.get(key) is not None for row in rows)
+                    }
                     self.assertEqual({key: curves[key] for key in keys if key in curves}, expected)
-                    self.assertEqual("<h2>Explained variance</h2>" in page, "explainedVariance" in expected)
+                    self.assertEqual(
+                        "<h2>Explained variance</h2>" in page, "explainedVariance" in expected
+                    )
 
     def test_timing_labels_match_on_cards_and_run_overview(self):
         with tempfile.TemporaryDirectory() as temp:
             models = Path(temp)
             cases = (
-                ("macro", {"arch": "gru_macro", "elapsedSeconds": 3912, "updates": [
-                    {"updateSec": 5.6}, {"updateSec": 6.0},
-                ]}, ("1h 05m 12s", "5.8s/u")),
-                ("legacy", {"updates": [
-                    {"updateSec": 350}, {"updateSec": 404}, {"updateSec": None},
-                ]}, ("12m 34s", "377.0s/u")),
+                (
+                    "macro",
+                    {
+                        "arch": "gru_macro",
+                        "elapsedSeconds": 3912,
+                        "updates": [
+                            {"updateSec": 5.6},
+                            {"updateSec": 6.0},
+                        ],
+                    },
+                    ("1h 05m 12s", "5.8s/u"),
+                ),
+                (
+                    "legacy",
+                    {
+                        "updates": [
+                            {"updateSec": 350},
+                            {"updateSec": 404},
+                            {"updateSec": None},
+                        ]
+                    },
+                    ("12m 34s", "377.0s/u"),
+                ),
                 ("untimed", {"updates": [{}]}, ("—", "—")),
                 ("empty", {"updates": []}, ("—", "—")),
                 ("elapsed_only", {"elapsedSeconds": 8, "updates": [{}, {}]}, ("8s", "4.0s/u")),
@@ -167,9 +284,11 @@ class DashboardTest(unittest.TestCase):
                     page = render_dashboard(tag, models, path)
                     self.assertIn(f"<h2>Total Elapsed Time</h2><strong>{elapsed}</strong>", page)
                     self.assertIn(f"<h2>Avg Update Time</h2><strong>{average}</strong>", page)
-                    (run, _), = discover_runs(models, tag)
+                    ((run, _),) = discover_runs(models, tag)
                     self.assertEqual((run["elapsedTime"], run["avgUpdateTime"]), (elapsed, average))
-            self.assertIn('<th scope="col">总耗时</th><th scope="col">平均每轮耗时</th>', live_page())
+            self.assertIn(
+                '<th scope="col">总耗时</th><th scope="col">平均每轮耗时</th>', live_page()
+            )
 
     def test_macro_and_legacy_series_use_the_recorded_schema(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -178,18 +297,36 @@ class DashboardTest(unittest.TestCase):
                 arch = "gru_macro" if macro else "gru"
                 row = {"update": 1, "rollingWinRate": 0.5, "fps": 300, "ppoUpdateSec": 1}
                 if macro:
-                    row.update(gameFps=1800, pressureEvents={"guardCrush": 0, "spiritDamage": 400},
-                               rollingLuaDifficultyWinRate={"hard": 0.25}, rollingComboLimit100Rate=0.2,
-                               techCatches=3, cleanPunishes=0, bcForwardKl=0.01, specialistEpisodes=2)
+                    row.update(
+                        gameFps=1800,
+                        pressureEvents={"guardCrush": 0, "spiritDamage": 400},
+                        rollingLuaDifficultyWinRate={"hard": 0.25},
+                        rollingComboLimit100Rate=0.2,
+                        techCatches=3,
+                        cleanPunishes=0,
+                        bcForwardKl=0.01,
+                        specialistEpisodes=2,
+                    )
                 path = models / f"youmu_{arch}_metrics.json"
                 path.write_text(json.dumps({"arch": arch, "updates": [row]}))
                 page = render_dashboard(arch, models, path)
-                payload = json.loads(re.search(r'id="chart-data"[^>]*>(.*?)</script>', page, re.S)[1])
+                payload = json.loads(
+                    re.search(r'id="chart-data"[^>]*>(.*?)</script>', page, re.S)[1]
+                )
                 script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
-                result = subprocess.check_output(["node", "-e", "const palette =" + script +
-                    "\nconst d=" + json.dumps(payload) +
-                    ";console.log(JSON.stringify(chartConfigs(d.updates,d.baseline,d.arch)"
-                    ".flatMap(c=>c.series.map(s=>[s.key,valueAt(d.updates[0],s)]))))"], text=True)
+                result = subprocess.check_output(
+                    [
+                        "node",
+                        "-e",
+                        "const palette ="
+                        + script
+                        + "\nconst d="
+                        + json.dumps(payload)
+                        + ";console.log(JSON.stringify(chartConfigs(d.updates,d.baseline,d.arch)"
+                        ".flatMap(c=>c.series.map(s=>[s.key,valueAt(d.updates[0],s)]))))",
+                    ],
+                    text=True,
+                )
                 curves = dict(json.loads(result))
                 self.assertEqual(curves["rollingWinRate"], 50)
                 self.assertEqual(curves["fps"], 300)
@@ -202,6 +339,10 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual(curves["cleanPunishes"], 0)
                 else:
                     self.assertNotIn("techCatches", curves)
-            (models / "custom_metrics.json").write_text(json.dumps({"arch": "gru_macro", "updates": []}))
+            (models / "custom_metrics.json").write_text(
+                json.dumps({"arch": "gru_macro", "updates": []})
+            )
             (models / "broken_metrics.json").write_text("{")
-            self.assertEqual({run["tag"] for run, _ in discover_runs(models)}, {"gru_macro", "gru", "custom"})
+            self.assertEqual(
+                {run["tag"] for run, _ in discover_runs(models)}, {"gru_macro", "gru", "custom"}
+            )

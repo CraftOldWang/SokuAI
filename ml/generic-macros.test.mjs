@@ -70,7 +70,12 @@ for (const charId of [0, 2, 6, 7])
       if (hold) assert.equal(word, expected, name);
       else {
         assert.equal(s.players[0].actionId, expected, name);
-        if (label) assert.equal(labelGenericEvent(old, s.players[0], options)?.macro, m, name + ' replay label');
+        if (label)
+          assert.equal(
+            labelGenericEvent(old, s.players[0], options)?.macro,
+            m,
+            name + ' replay label',
+          );
       }
       return s;
     }
@@ -81,7 +86,20 @@ for (const charId of [0, 2, 6, 7])
     assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 4, 8, 14]);
     for (const [i, s] of [ground, air].entries()) {
       const normals = i
-        ? [306, null, 308, null, 307, 309, 404, 406, null, 414, 416, [2, 7].includes(charId) ? 415 : null]
+        ? [
+            306,
+            null,
+            308,
+            null,
+            307,
+            309,
+            404,
+            406,
+            null,
+            414,
+            416,
+            [2, 7].includes(charId) ? 415 : null,
+          ]
         : [
             300,
             330,
@@ -217,7 +235,10 @@ test('generic export, tagged rival loading, and P1 worker IPC', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'generic-macro-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const run = (args, input) => {
-    const r = spawnSync(process.execPath, ['--single-threaded', ...args], { input, windowsHide: true });
+    const r = spawnSync(process.execPath, ['--single-threaded', ...args], {
+      input,
+      windowsHide: true,
+    });
     assert.equal(r.status, 0, r.stderr.toString());
     return r.stdout;
   };
@@ -279,7 +300,10 @@ test('generic export, tagged rival loading, and P1 worker IPC', async (t) => {
   assert.equal(out.toString('ascii', 0, 4), 'MCV2');
   const bytes = 4 + 12 + (77 + 91 + 3) * 4 + 114;
   const [episode] = JSON.parse(out.subarray(2 * bytes));
-  assert.deepEqual([episode.p1Char, episode.oppCharId, episode.pool, episode.frames], [6, 2, 'human-bc', 1]);
+  assert.deepEqual(
+    [episode.p1Char, episode.oppCharId, episode.pool, episode.frames],
+    [6, 2, 'human-bc', 1],
+  );
 });
 
 test('the six delays cancel a live Sakuya 5B on the selected active tick', async () => {
@@ -314,24 +338,46 @@ test('high-Elo replay masks, delay buckets and live words match the step oracle'
   const { genericAdvanceOptions } = await import('./generic-macro-timeline.mjs');
   const corpus = new URL('../output/external-replays/soku-top10-high/', import.meta.url);
   const manifest = JSON.parse(await readFile(new URL('manifest.json', corpus)));
-  const fence = await (await import('../analysis/pressure/grpo-snapshot-pool.mjs')).protectedReplayIndex();
-  const totals = { frames: 0, entries: 0, cancelFrames: 0, cancelLegal: 0, plans: 0, words: 0, committed: 0,
-    oracleMs: 0, optimizedMs: 0, inheritedInterrupts: {}, replayWords: 0, replayCommitted: 0 };
+  const fence = await (
+    await import('../analysis/pressure/grpo-snapshot-pool.mjs')
+  ).protectedReplayIndex();
+  const totals = {
+    frames: 0,
+    entries: 0,
+    cancelFrames: 0,
+    cancelLegal: 0,
+    plans: 0,
+    words: 0,
+    committed: 0,
+    oracleMs: 0,
+    optimizedMs: 0,
+    inheritedInterrupts: {},
+    replayWords: 0,
+    replayCommitted: 0,
+  };
   for (const charId of [2, 6, 7, 0]) {
-    const ranked = manifest.replays.filter(r => fence.eligible(r) && r.characters.includes(charId))
-      .sort((a,b) => b.ratings[b.characters.indexOf(charId)] - a.ratings[a.characters.indexOf(charId)]);
+    const ranked = manifest.replays
+      .filter((r) => fence.eligible(r) && r.characters.includes(charId))
+      .sort(
+        (a, b) => b.ratings[b.characters.indexOf(charId)] - a.ratings[a.characters.indexOf(charId)],
+      );
     const sets = new Set();
     for (const row of ranked) {
       if (sets.has(row.set)) continue;
       sets.add(row.set);
       const side = row.characters.indexOf(charId);
       const replay = parseReplayBinary(await readFile(new URL(row.file, corpus)));
-      const data = await loadMatchData(row.characters), options = { data, charId, side };
-      const state = initialize(replay, data, {}), tick = replayStepper(state, data);
+      const data = await loadMatchData(row.characters),
+        options = { data, charId, side };
+      const state = initialize(replay, data, {}),
+        tick = replayStepper(state, data);
       let sampled = 0;
       while (sampled < 52 && state.inputIndex < replay.frameCount && state.matchState !== 5) {
         const index = state.inputIndex;
-        if (state.matchState === fighting && index >= Math.floor(sampled * replay.frameCount / 62)) {
+        if (
+          state.matchState === fighting &&
+          index >= Math.floor((sampled * replay.frameCount) / 62)
+        ) {
           const start = copy(state);
           const mark = performance.now();
           const expected = oracle.extractMacroMasks(start, side, options);
@@ -341,16 +387,23 @@ test('high-Elo replay masks, delay buckets and live words match the step oracle'
             const actual = extractMacroMasks(start, side, options);
             const newMs = performance.now() - begin;
             const at = [charId, row.file, index, state.players[side].actionId].join('/');
-            const p1 = replay.player1.inputWords[index], p2 = replay.player2.inputWords[index];
-            assert.deepEqual(advance(start, p1, p2, data, genericAdvanceOptions),
-              advance(state, p1, p2, data, {}), at + ' live worker step');
+            const p1 = replay.player1.inputWords[index],
+              p2 = replay.player2.inputWords[index];
+            assert.deepEqual(
+              advance(start, p1, p2, data, genericAdvanceOptions),
+              advance(state, p1, p2, data, {}),
+              at + ' live worker step',
+            );
             assert.deepEqual(start, state, at + ' forecast changed the replay state');
             assert.deepEqual(actual.macroMask, expected.macroMask, at);
             assert.deepEqual(actual.delayMask, expected.delayMask, at);
             assert.equal(actual.isCancelContext, expected.isCancelContext, at);
             assert.equal(actual.legalMacroCount, expected.legalMacroCount, at);
             // Exclude both implementations' one-time character setup from timing.
-            if (sampled > 0) { totals.oracleMs += oldMs; totals.optimizedMs += newMs; }
+            if (sampled > 0) {
+              totals.oracleMs += oldMs;
+              totals.optimizedMs += newMs;
+            }
             sampled++;
             totals.frames++;
             totals.entries += MACRO_NAMES.length;
@@ -361,8 +414,10 @@ test('high-Elo replay masks, delay buckets and live words match the step oracle'
               for (let b = 0; b < DELAY_BUCKETS.length; b++) {
                 if (!(bits & (1 << b))) continue;
                 for (const recordedOpponent of [false, true]) {
-                  const ref = oracle.createMacroExecutor(options), live = createMacroExecutor(options);
-                  let branch = start, frames = 0;
+                  const ref = oracle.createMacroExecutor(options),
+                    live = createMacroExecutor(options);
+                  let branch = start,
+                    frames = 0;
                   ref.startMacro(branch, m, DELAY_BUCKETS[b]);
                   live.startMacro(branch, m, DELAY_BUCKETS[b]);
                   while (!ref.needsDecision(branch) && ref.status().active) {
@@ -370,7 +425,7 @@ test('high-Elo replay masks, delay buckets and live words match the step oracle'
                     const word = ref.nextWord(branch);
                     assert.equal(live.nextWord(branch), word, at);
                     const tape = side ? replay.player1 : replay.player2;
-                    const other = recordedOpponent ? tape.inputWords[branch.inputIndex] ?? 0 : 0;
+                    const other = recordedOpponent ? (tape.inputWords[branch.inputIndex] ?? 0) : 0;
                     branch = advance(branch, side ? other : word, side ? word : other, data, {});
                     live.needsDecision(branch);
                   }

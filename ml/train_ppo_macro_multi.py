@@ -1,3 +1,4 @@
+# 链路 4 · 多模型训练入口。每个任务复用宏 PPO 的训练函数，并发模式各自持有环境池；轮转模式按更新数切段，用续训检查点衔接。
 """Train multiple macro PPO models in one Python process.
 
 Concurrent jobs own separate Node pools. Round-robin jobs release their pool
@@ -59,7 +60,11 @@ def job_flags(overrides):
 
 def load_jobs(config, defaults, schedule):
     entries = json.loads(config.read_text(encoding="utf-8-sig"))
-    if not isinstance(entries, list) or len(entries) < 2 or (schedule == "concurrent" and len(entries) > 4):
+    if (
+        not isinstance(entries, list)
+        or len(entries) < 2
+        or (schedule == "concurrent" and len(entries) > 4)
+    ):
         raise ValueError("Configure 2–4 concurrent jobs or at least 2 round-robin jobs")
     jobs, names, outputs = [], set(), set()
     for entry in entries:
@@ -73,8 +78,11 @@ def load_jobs(config, defaults, schedule):
         if overrides.get("out_tag") is None and overrides.get("out-tag") is None:
             overrides["out_tag"] = name
         flags = [*defaults, *job_flags(overrides)]
-        disabled = {key for key in ("verify_parity", "reset_best_on_resume")
-                    if overrides.get(key, overrides.get(key.replace("_", "-"))) is False}
+        disabled = {
+            key
+            for key in ("verify_parity", "reset_best_on_resume")
+            if overrides.get(key, overrides.get(key.replace("_", "-"))) is False
+        }
         disabled_flags = {f"--{key.replace('_', '-')}" for key in disabled}
         flags = [flag for flag in flags if flag not in disabled_flags]
         args = ppo.args_for_run(flags)
@@ -85,9 +93,11 @@ def load_jobs(config, defaults, schedule):
         if start >= args.total_updates:
             raise ValueError(f"{name} needs --updates above its last completed update {start}")
         # Reserve both possible stems before any actor writes its artifacts.
-        paths = {os.path.normcase(str(args.out_dir.resolve() / f"{tag}{suffix}"))
-                 for tag in (args.out_tag, f"youmu_{args.out_tag}")
-                 for suffix in ("", "_final", "_metrics", "_resume", "_pool")}
+        paths = {
+            os.path.normcase(str(args.out_dir.resolve() / f"{tag}{suffix}"))
+            for tag in (args.out_tag, f"youmu_{args.out_tag}")
+            for suffix in ("", "_final", "_metrics", "_resume", "_pool")
+        }
         if paths & outputs:
             raise ValueError(f"Job output tags overlap for {name}")
         outputs.update(paths)
@@ -107,17 +117,31 @@ def run_jobs(jobs, schedule, chunk_updates, device, stop, results):
             args.reset_best_on_resume = False
         elif schedule == "round-robin" and args.resume_ckpt:
             args.resume_state = ppo.args_for_run(job.flags).resume_state
-        report = ppo.run_training(args, device, stop, compute_lock=lock, end_update=end,
-                                  force_resume=True, continuing=continuing)
+        report = ppo.run_training(
+            args,
+            device,
+            stop,
+            compute_lock=lock,
+            end_update=end,
+            force_resume=True,
+            continuing=continuing,
+        )
         stem = args.out_dir.resolve() / args.model_stem
         job.resume = stem.with_name(f"{stem.name}_resume.pt")
         rows = [row for row in report["updates"] if row["update"] > job.start_update]
         results[job.name] = {
-            "metrics": str(stem.with_name(f"{stem.name}_metrics.json")), "resume": str(job.resume),
-            "lastUpdate": rows[-1]["update"], "selectedUpdate": report["selectedUpdate"],
+            "metrics": str(stem.with_name(f"{stem.name}_metrics.json")),
+            "resume": str(job.resume),
+            "lastUpdate": rows[-1]["update"],
+            "selectedUpdate": report["selectedUpdate"],
             "cleanWorkerShutdown": report["cleanWorkerShutdown"],
-            "updates": [{key: row[key] for key in ("update", "updateSec", "macroSteps", "gameFrames", "gameFps")}
-                        for row in rows],
+            "updates": [
+                {
+                    key: row[key]
+                    for key in ("update", "updateSec", "macroSteps", "gameFrames", "gameFps")
+                }
+                for row in rows
+            ],
         }
         return rows[-1]["update"]
 
@@ -132,12 +156,15 @@ def run_jobs(jobs, schedule, chunk_updates, device, stop, results):
                     stop.set()
                     raise
 
-        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="macro-train") as executor:
+        with ThreadPoolExecutor(
+            max_workers=len(jobs), thread_name_prefix="macro-train"
+        ) as executor:
             futures = [executor.submit(run, job) for job in jobs]
             for future in as_completed(futures):
                 future.result()
         return
 
+    # 进度按任务单独推进；某个任务达到目标更新数后，后续轮次只调度尚未完成的任务。
     progress = {job.name: job.start_update for job in jobs}
     while not stop.is_set():
         for job in jobs:
@@ -153,13 +180,26 @@ def run_jobs(jobs, schedule, chunk_updates, device, stop, results):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     epilog="Other flags are shared defaults from train_ppo_macro.py.")
-    parser.add_argument("--jobs-config", type=Path, required=True,
-                        help="JSON array of named jobs and single-trainer overrides. Updates are absolute on resume.")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        allow_abbrev=False,
+        epilog="Other flags are shared defaults from train_ppo_macro.py.",
+    )
+    parser.add_argument(
+        "--jobs-config",
+        type=Path,
+        required=True,
+        help="JSON array of named jobs and single-trainer overrides. Updates are absolute on resume.",
+    )
     parser.add_argument("--schedule", choices=("concurrent", "round-robin"), default="concurrent")
-    parser.add_argument("--round-robin-chunk", "--chunk-updates", dest="chunk_updates", type=ppo.positive_int, default=1,
-                        help="Updates per round-robin turn before saving and releasing its worker pool")
+    parser.add_argument(
+        "--round-robin-chunk",
+        "--chunk-updates",
+        dest="chunk_updates",
+        type=ppo.positive_int,
+        default=1,
+        help="Updates per round-robin turn before saving and releasing its worker pool",
+    )
     parser.add_argument("--out-dir", type=Path)
     opts, defaults = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
     if opts.out_dir is not None:
@@ -169,14 +209,21 @@ def main(argv=None):
         device = ppo.training_device(jobs[0].args)
         limits = ("torch_threads", "gpu_mem_fraction", "process_priority")
         first = jobs[0].args
-        if any(ppo.training_device(job.args) != device or any(getattr(job.args, key) != getattr(first, key)
-               for key in limits) for job in jobs[1:]):
-            raise ValueError("All jobs must share --device, --torch-threads, --gpu-mem-fraction and --process-priority")
+        if any(
+            ppo.training_device(job.args) != device
+            or any(getattr(job.args, key) != getattr(first, key) for key in limits)
+            for job in jobs[1:]
+        ):
+            raise ValueError(
+                "All jobs must share --device, --torch-threads, --gpu-mem-fraction and --process-priority"
+            )
     except (ValueError, OSError) as error:
         parser.error(str(error))
 
     ppo.check_gae()
-    ppo.configure_training(next((job.args for job in jobs if job.args.rollout_infer_device == "cpu"), first), device)
+    ppo.configure_training(
+        next((job.args for job in jobs if job.args.rollout_infer_device == "cpu"), first), device
+    )
     stop, results = Event(), {}
     started = time.perf_counter()
     status = "failed"
@@ -189,13 +236,20 @@ def main(argv=None):
     finally:
         wall = time.perf_counter() - started
         rows = [row for result in results.values() for row in result["updates"]]
-        ppo.json_atomic(summary_dir / "multi_run_summary.json", {
-            "status": status, "schedule": opts.schedule, "chunkUpdates": opts.chunk_updates,
-            "device": str(device), "pythonPid": os.getpid(), "wallSeconds": wall,
-            "gameFps": sum(row["gameFrames"] for row in rows) / wall,
-            "macroStepsPerSec": sum(row["macroSteps"] for row in rows) / wall,
-            "jobs": {job.name: results.get(job.name) for job in jobs},
-        })
+        ppo.json_atomic(
+            summary_dir / "multi_run_summary.json",
+            {
+                "status": status,
+                "schedule": opts.schedule,
+                "chunkUpdates": opts.chunk_updates,
+                "device": str(device),
+                "pythonPid": os.getpid(),
+                "wallSeconds": wall,
+                "gameFps": sum(row["gameFrames"] for row in rows) / wall,
+                "macroStepsPerSec": sum(row["macroSteps"] for row in rows) / wall,
+                "jobs": {job.name: results.get(job.name) for job in jobs},
+            },
+        )
 
 
 if __name__ == "__main__":

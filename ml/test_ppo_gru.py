@@ -10,8 +10,19 @@ from torch import nn
 
 class RivalTests(unittest.TestCase):
     def test_export_character_and_prefix(self):
-        checkpoint = dict(hidden_dim=2, delay=0, mask_prev_input=True, self_dim=1, env_dim=1,
-                          self_vocab=[0], opp_vocab=[0], self_mean=[0], env_mean=[0], self_std=[1], env_std=[1])
+        checkpoint = dict(
+            hidden_dim=2,
+            delay=0,
+            mask_prev_input=True,
+            self_dim=1,
+            env_dim=1,
+            self_vocab=[0],
+            opp_vocab=[0],
+            self_mean=[0],
+            env_mean=[0],
+            self_std=[1],
+            env_std=[1],
+        )
         for char, key in [(2, "sakuya"), (6, "remilia")]:
             for tag in ["ppo_gru_v1", key + "_ppo_gru_v1"]:
                 args = SimpleNamespace(p1_char=char, out_tag=tag, action_repeat=1)

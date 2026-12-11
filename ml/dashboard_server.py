@@ -1,3 +1,4 @@
+# 链路 4 · 实时训练面板。HTTP 首页展示磁盘上的训练指标，/api/runs 列出运行，/api/run 按 tag 返回更新记录和评估数据。
 """Serve the local PPO dashboard and read live metrics from disk."""
 
 import argparse
@@ -9,7 +10,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from render_dashboard import (
-    benchmark_table, chart_data_json, make_page, read_json, read_metrics, summary_cards, timing_labels, training_timing,
+    benchmark_table,
+    chart_data_json,
+    make_page,
+    read_json,
+    read_metrics,
+    summary_cards,
+    timing_labels,
+    training_timing,
 )
 
 
@@ -17,8 +25,14 @@ RUN_PREFIX = "youmu_"
 RUN_SUFFIX = "_metrics.json"
 EVAL_PREFIX = "eval_vs_lua_"
 BENCHMARK_ORDER = (
-    "v0", "v01", "ppo_v1", "ppo_v2", "ppo_v2_final", "bc_gru_v1",
-    "ppo_gru_v1", "ppo_gru_v1_final",
+    "v0",
+    "v01",
+    "ppo_v1",
+    "ppo_v2",
+    "ppo_v2_final",
+    "bc_gru_v1",
+    "ppo_gru_v1",
+    "ppo_gru_v1_final",
 )
 
 
@@ -210,6 +224,7 @@ def read_snapshot(path, journal=None):
         try:
             if any(source.is_symlink() for source in sources):
                 return None
+            # 读取前后比对快照和增量日志的文件标识、时间与大小；训练器恰在写入时可重新读取。
             before = signature()
             data = read_json(path) if journal is None else read_metrics(path)
             after = signature()
@@ -225,8 +240,10 @@ def read_snapshot(path, journal=None):
 def discover_runs(models_dir, tag=None):
     now = time.time()
     runs = []
-    paths = {*models_dir.glob(f"*{RUN_SUFFIX}"),
-             *(path.with_suffix(".json") for path in models_dir.glob(f"*{RUN_SUFFIX}l"))}
+    paths = {
+        *models_dir.glob(f"*{RUN_SUFFIX}"),
+        *(path.with_suffix(".json") for path in models_dir.glob(f"*{RUN_SUFFIX}l")),
+    }
     for path in paths:
         # Keep the established short tag if a custom run uses the same name.
         if not path.name.startswith(RUN_PREFIX) and models_dir / (RUN_PREFIX + path.name) in paths:
@@ -246,20 +263,25 @@ def discover_runs(models_dir, tag=None):
         latest = updates[-1] if updates else {}
         elapsed, average, _ = training_timing(metrics)
         elapsed_label, average_label = timing_labels(elapsed, average)
-        runs.append(({
-            "tag": name,
-            "updatesCount": len(updates),
-            "selectedUpdate": metrics.get("selectedUpdate"),
-            "mtime": mtime,
-            "live": now - mtime < 120,
-            "latestUpdate": latest.get("update"),
-            "rollingWinRate": latest.get("rollingWinRate"),
-            "rollingLuaWinRate": latest.get("rollingLuaWinRate"),
-            "rollingPoolWinRate": latest.get("rollingPoolWinRate"),
-            "fps": latest.get("fps"),
-            "elapsedTime": elapsed_label,
-            "avgUpdateTime": average_label,
-        }, metrics))
+        runs.append(
+            (
+                {
+                    "tag": name,
+                    "updatesCount": len(updates),
+                    "selectedUpdate": metrics.get("selectedUpdate"),
+                    "mtime": mtime,
+                    "live": now - mtime < 120,
+                    "latestUpdate": latest.get("update"),
+                    "rollingWinRate": latest.get("rollingWinRate"),
+                    "rollingLuaWinRate": latest.get("rollingLuaWinRate"),
+                    "rollingPoolWinRate": latest.get("rollingPoolWinRate"),
+                    "fps": latest.get("fps"),
+                    "elapsedTime": elapsed_label,
+                    "avgUpdateTime": average_label,
+                },
+                metrics,
+            )
+        )
     return sorted(runs, key=lambda run: (-run[0]["mtime"], run[0]["tag"]))
 
 
@@ -285,8 +307,13 @@ def read_evaluations(models_dir):
 
 
 def live_page():
-    return make_page(TAG="Live", EXTRA_CSS=LIVE_CSS, CONTROLS=CONTROLS,
-                     DATA=chart_data_json({"updates": [], "baseline": {}}), EXTRA_SCRIPT=LIVE_SCRIPT)
+    return make_page(
+        TAG="Live",
+        EXTRA_CSS=LIVE_CSS,
+        CONTROLS=CONTROLS,
+        DATA=chart_data_json({"updates": [], "baseline": {}}),
+        EXTRA_SCRIPT=LIVE_SCRIPT,
+    )
 
 
 def make_handler(models_dir):
@@ -332,15 +359,17 @@ def make_handler(models_dir):
             run, metrics = matches[0]
             evaluations = read_evaluations(models_dir)
             v01 = evaluations.get("v01", {})
-            self.send_json({
-                **run,
-                "updates": metrics["updates"],
-                "arch": metrics.get("arch"),
-                "baseline": {key: v01.get(key) for key in ("avgDmgDealt", "avgDmgTaken")},
-                "evaluations": evaluations,
-                "cardsHtml": summary_cards(metrics),
-                "benchmarkHtml": benchmark_table(evaluations),
-            })
+            self.send_json(
+                {
+                    **run,
+                    "updates": metrics["updates"],
+                    "arch": metrics.get("arch"),
+                    "baseline": {key: v01.get(key) for key in ("avgDmgDealt", "avgDmgTaken")},
+                    "evaluations": evaluations,
+                    "cardsHtml": summary_cards(metrics),
+                    "benchmarkHtml": benchmark_table(evaluations),
+                }
+            )
 
     return DashboardHandler
 

@@ -1,3 +1,4 @@
+// 链路 1｜把 2C、623C 展开为逐帧输入字。executeMove 按起手朝向生成整串输入，返回各帧观测。
 const DOWN = 1 << 1;
 const LEFT = 1 << 2;
 const RIGHT = 1 << 3;
@@ -13,6 +14,7 @@ export function moveInputs(move, direction, previousInput = 0) {
   const name = move.toUpperCase();
   if (!Object.hasOwn(moves, name)) throw new RangeError(`Unsupported move: ${move}`);
   const words = moves[name](direction === 1 ? RIGHT : LEFT);
+  // 若首帧需要 C 且上一帧仍按住 C，先松开一帧以产生新的按下沿。
   if ((words[0] & previousInput & C) !== 0) words.unshift(0);
   return words;
 }

@@ -1,3 +1,4 @@
+// 链路 4 · 通用宏覆盖率审计。按目标方评分为四个角色各挑五场不同 set 的已验证回放，重放并统计可复现的宏决策与失败原因。
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -63,6 +64,7 @@ export async function audit() {
           window = w;
           sampled = 0;
         }
+        // 每场按输入进度分八段，每段最多取六次决策；下一次从当前宏的 dt 之后开始，避免重复采同一段输入。
         if (state.matchState === fighting && sampled < 6 && state.frame >= next) {
           const result = labelGenericDecision(copy(state), replay, r.side, data);
           if (result) {
@@ -113,9 +115,13 @@ function markdown({ protocol, groups }) {
   groups.forEach((g, i) =>
     lines.push(
       '| ' +
-        [names[i], g.rows.length, g.valid + ' / ' + g.decisions, g.commands, g.percent.toFixed(2) + '%'].join(
-          ' | ',
-        ) +
+        [
+          names[i],
+          g.rows.length,
+          g.valid + ' / ' + g.decisions,
+          g.commands,
+          g.percent.toFixed(2) + '%',
+        ].join(' | ') +
         ' |',
     ),
   );
@@ -130,7 +136,11 @@ function markdown({ protocol, groups }) {
       '|---|---:|---:|---:|---:|',
     );
     for (const name of MACRO_NAMES.slice(28, 51)) {
-      lines.push('| ' + [name, ...groups.map((g) => g.moves[stance][name]?.join(', ') ?? '—')].join(' | ') + ' |');
+      lines.push(
+        '| ' +
+          [name, ...groups.map((g) => g.moves[stance][name]?.join(', ') ?? '—')].join(' | ') +
+          ' |',
+      );
     }
   }
   lines.push(
@@ -207,7 +217,10 @@ export async function writeAudit(report) {
       g.fixtures[key] = MACRO_NAMES.filter((_, i) => macroMask[i]);
     }
   }
-  await writeFile(resolve('output/analysis/generic-macro-coverage.json'), JSON.stringify(report, null, 2) + '\n');
+  await writeFile(
+    resolve('output/analysis/generic-macro-coverage.json'),
+    JSON.stringify(report, null, 2) + '\n',
+  );
   await writeFile(resolve('output/analysis/generic-macro-coverage.md'), markdown(report));
 }
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url)

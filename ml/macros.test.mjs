@@ -3,12 +3,27 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { advance, copy, loadMatchData } from '../battle/engine.mjs';
 import { cloneYoumuTrainingFrame } from '../battle/advance-frame.mjs';
-import { Eb as context, Ha as fighting, W as timeStop, ba as weather, sa as setAction, ua as drawCard } from '../battle/game-rules.mjs';
+import {
+  Eb as context,
+  Ha as fighting,
+  W as timeStop,
+  ba as weather,
+  sa as setAction,
+  ua as drawCard,
+} from '../battle/game-rules.mjs';
 import { loadYoumuDriver } from '../battle/youmu-ai.mjs';
 import { startYoumuDeckMatch } from './youmu-decks.mjs';
 import {
-  createMacroExecutor, extractMacroMasks, extractMacroExtraFeatures,
-  MACRO_NAMES, MACRO_COUNT, MACRO_EXTRA_DIM, DELAY_BUCKETS, DELAY_COUNT, DEFAULT_HOLD_CADENCE, hasMacroDecision,
+  createMacroExecutor,
+  extractMacroMasks,
+  extractMacroExtraFeatures,
+  MACRO_NAMES,
+  MACRO_COUNT,
+  MACRO_EXTRA_DIM,
+  DELAY_BUCKETS,
+  DELAY_COUNT,
+  DEFAULT_HOLD_CADENCE,
+  hasMacroDecision,
 } from './macros.mjs';
 
 const data = await loadMatchData(5, 5);
@@ -30,18 +45,26 @@ function waitUntil(state, predicate, step = tick, limit = 90) {
     if (predicate(state)) return state;
     if (age < limit) state = step(state);
   }
-  assert.fail(`Wait expired at frame ${state.frame}, actions ${state.players.map(p => p.actionId)}`);
+  assert.fail(
+    `Wait expired at frame ${state.frame}, actions ${state.players.map((p) => p.actionId)}`,
+  );
 }
 
 function masks(state, side = 0) {
   return extractMacroMasks(state, side, { data });
 }
 
-function run(state, macro, { side = 0, delay = 0, step = (s, w) => tick(s, w, 0, side), expect, actionable = false } = {}) {
+function run(
+  state,
+  macro,
+  { side = 0, delay = 0, step = (s, w) => tick(s, w, 0, side), expect, actionable = false } = {},
+) {
   const controller = createMacroExecutor({ side, data, actionable });
   const bit = 1 << DELAY_BUCKETS.indexOf(delay);
-  assert.ok(extractMacroMasks(state, side, { data, actionable }).delayMask[macro] & bit,
-    `${MACRO_NAMES[macro]} +${delay} masked on ${state.players[side].actionId}`);
+  assert.ok(
+    extractMacroMasks(state, side, { data, actionable }).delayMask[macro] & bit,
+    `${MACRO_NAMES[macro]} +${delay} masked on ${state.players[side].actionId}`,
+  );
   controller.startMacro(state, macro, delay);
   const words = [];
   let active = 0;
@@ -95,15 +118,22 @@ function forceAction(state, id, airborne = false) {
 
 function highAir(side = 0) {
   const launch = run(fixture(210, side), 8, { side, expect: 208 }).state;
-  return waitUntil(launch, s => s.players[side].positionY > 140 && s.players[side].poseCancellable,
-    s => tick(s, 0, 0, side));
+  return waitUntil(
+    launch,
+    (s) => s.players[side].positionY > 140 && s.players[side].poseCancellable,
+    (s) => tick(s, 0, 0, side),
+  );
 }
 
 function ready(state, action, macro, step = tick) {
-  return waitUntil(state, s => {
-    assert.equal(s.players[0].actionId, action, `source changed before ${MACRO_NAMES[macro]}`);
-    return masks(s).macroMask[macro] !== 0;
-  }, step);
+  return waitUntil(
+    state,
+    (s) => {
+      assert.equal(s.players[0].actionId, action, `source changed before ${MACRO_NAMES[macro]}`);
+      return masks(s).macroMask[macro] !== 0;
+    },
+    step,
+  );
 }
 
 function verifyMask(state, { macroMask, delayMask, isCancelContext }) {
@@ -120,7 +150,8 @@ function verifyMask(state, { macroMask, delayMask, isCancelContext }) {
 
 test('the opt-in training clone preserves standard engine trajectories and isolated input rings', () => {
   const options = { cloneFrame: cloneYoumuTrainingFrame };
-  let standard = fixture(), training = copy(standard);
+  let standard = fixture(),
+    training = copy(standard);
   for (let frame = 0; frame < 160; frame++) {
     const p1 = [136, 24, 0, 2, 8, 74, 129, 0][Math.floor(frame / 5) % 8];
     const p2 = [4, 0, 20, 132, 0, 34, 0][Math.floor(frame / 7) % 7];
@@ -130,28 +161,44 @@ test('the opt-in training clone preserves standard engine trajectories and isola
     assert.deepEqual(training, standard);
     for (const side of [0, 1]) {
       assert.notEqual(training.players[side].history, previous.players[side].history);
-      assert.notEqual(training.players[side].inputData.commandInputBuffer, previous.players[side].inputData.commandInputBuffer);
+      assert.notEqual(
+        training.players[side].inputData.commandInputBuffer,
+        previous.players[side].inputData.commandInputBuffer,
+      );
     }
   }
 });
 
 test('actionable masks recover buffered dial A, flight release and the last tick of guard recovery', () => {
   let jab = run(fixture(60), 28, { expect: 300 }).state;
-  jab = waitUntil(jab, s => s.players[0].collisionType === 1 && s.players[0].hitstop <= 4);
+  jab = waitUntil(jab, (s) => s.players[0].collisionType === 1 && s.players[0].hitstop <= 4);
   assert.ok(jab.players[0].hitstop >= 3);
-  jab = waitUntil(jab, s => s.players[0].hitstop === 0, s => tick(s, 16));
+  jab = waitUntil(
+    jab,
+    (s) => s.players[0].hitstop === 0,
+    (s) => tick(s, 16),
+  );
   assert.ok(jab.players[0].inputManager.a > 1);
   assert.equal(tick(jab, 16).players[0].actionId, 320);
   const dial = run(jab, 28, { expect: 320, actionable: true });
   assert.equal(dial.words.length, 1);
 
   const flight = run(highAir(), 17, { expect: 214 }).state;
-  const released = waitUntil(flight, s => s.players[0].actionId === 214 &&
-    get16(s.players[0], 2006) >= 10 && tick(s, 16).players[0].actionId === 306, s => tick(s, 136), 30);
+  const released = waitUntil(
+    flight,
+    (s) =>
+      s.players[0].actionId === 214 &&
+      get16(s.players[0], 2006) >= 10 &&
+      tick(s, 16).players[0].actionId === 306,
+    (s) => tick(s, 136),
+    30,
+  );
   assert.equal(run(released, 28, { expect: 306, actionable: true }).words.length, 1);
 
-  const recovering = waitUntil(forceAction(fixture(), 156), s =>
-    s.players[0].actionId === 156 && tick(s, 136).players[0].actionId === 200);
+  const recovering = waitUntil(
+    forceAction(fixture(), 156),
+    (s) => s.players[0].actionId === 156 && tick(s, 136).players[0].actionId === 200,
+  );
   assert.equal(masks(recovering).macroMask[11], 0);
   assert.equal(run(recovering, 11, { expect: 200, actionable: true }).words.length, 1);
 });
@@ -175,8 +222,12 @@ test('IDs, mask buffers and finite features are stable and the mask leaves the e
   assert.equal(new Set(MACRO_NAMES).size, MACRO_COUNT);
   assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 4, 8, 14]);
   assert.equal(DEFAULT_HOLD_CADENCE, 4);
-  assert.deepEqual(base.players.map(p => p.deck.length), [20, 20]);
-  const macroMask = new Uint8Array(55), delayMask = new Uint8Array(55);
+  assert.deepEqual(
+    base.players.map((p) => p.deck.length),
+    [20, 20],
+  );
+  const macroMask = new Uint8Array(55),
+    delayMask = new Uint8Array(55);
   const state = fixture();
   const before = copy(state);
   const actual = extractMacroMasks(state, 0, { data, macroMask, delayMask });
@@ -191,12 +242,28 @@ test('IDs, mask buffers and finite features are stable and the mask leaves the e
   assert.throws(() => controller.startMacro(state, 44), /Illegal macro/);
   assert.throws(() => controller.startMacro(state, 28, 4), /Illegal macro/);
   state.matchState = 5;
-  assert.equal(masks(state).macroMask.reduce((n, bit) => n + bit, 0), 1);
+  assert.equal(
+    masks(state).macroMask.reduce((n, bit) => n + bit, 0),
+    1,
+  );
 });
 
 test('ground locomotion, directional jumps and dash continuation use real engine states on both sides', () => {
-  const cases = [[0, 0], [1, 4], [2, 5], [3, 1], [4, 1], [5, 6], [6, 7], [7, 8],
-    [8, 208], [9, 209], [10, 210], [11, 200], [12, 201]];
+  const cases = [
+    [0, 0],
+    [1, 4],
+    [2, 5],
+    [3, 1],
+    [4, 1],
+    [5, 6],
+    [6, 7],
+    [7, 8],
+    [8, 208],
+    [9, 209],
+    [10, 210],
+    [11, 200],
+    [12, 201],
+  ];
   for (const side of [0, 1]) {
     for (const [macro, action] of cases) {
       const { words } = run(fixture(65, side), macro, { side, expect: action });
@@ -205,7 +272,11 @@ test('ground locomotion, directional jumps and dash continuation use real engine
     const dash = run(fixture(100, side), 11, { side, expect: 200 }).state;
     const held = run(dash, 11, { side, expect: 200 });
     assert.deepEqual(held.words, Array(4).fill(side ? 4 : 8));
-    const fromDash = waitUntil(held.state, s => masks(s, side).macroMask[9], s => tick(s, side ? 4 : 8, 0, side));
+    const fromDash = waitUntil(
+      held.state,
+      (s) => masks(s, side).macroMask[9],
+      (s) => tick(s, side ? 4 : 8, 0, side),
+    );
     run(fromDash, 9, { side, expect: 212 });
   }
 });
@@ -239,9 +310,33 @@ test('air dash and eight flight directions, steering, altitude and Tempest restr
 });
 
 test('ground and air normals, far normals, dash attacks and charge', () => {
-  const ground = [[28, 300], [29, 330], [30, 303], [31, 304], [32, 302], [34, 400], [35, 402],
-    [36, 401], [37, 410], [38, 412], [39, 411], [40, 305], [41, 408], [42, 418]];
-  const air = [[28, 306], [30, 308], [32, 307], [33, 309], [34, 404], [35, 406], [37, 414], [38, 416], [39, 415]];
+  const ground = [
+    [28, 300],
+    [29, 330],
+    [30, 303],
+    [31, 304],
+    [32, 302],
+    [34, 400],
+    [35, 402],
+    [36, 401],
+    [37, 410],
+    [38, 412],
+    [39, 411],
+    [40, 305],
+    [41, 408],
+    [42, 418],
+  ];
+  const air = [
+    [28, 306],
+    [30, 308],
+    [32, 307],
+    [33, 309],
+    [34, 404],
+    [35, 406],
+    [37, 414],
+    [38, 416],
+    [39, 415],
+  ];
   for (const side of [0, 1]) {
     for (const [macro, action] of ground) run(fixture(65, side), macro, { side, expect: action });
     const airborne = highAir(side);
@@ -250,7 +345,11 @@ test('ground and air normals, far normals, dash attacks and charge', () => {
   run(fixture(230), 28, { expect: 301 });
   run(fixture(230), 30, { expect: 311 });
   const dash = run(fixture(), 11, { expect: 200 }).state;
-  for (const [macro, action] of [[40, 305], [41, 408], [42, 418]]) {
+  for (const [macro, action] of [
+    [40, 305],
+    [41, 408],
+    [42, 418],
+  ]) {
     assert.equal(run(dash, macro, { expect: action }).words.length, 1);
   }
   const charge = run(fixture(), 34, { expect: 400 }).state;
@@ -264,14 +363,25 @@ test('ground and air normals, far normals, dash attacks and charge', () => {
 
 test('special families, real skill upgrades, and history suffix reuse', () => {
   for (const side of [0, 1]) {
-    for (const [macro, action] of [[43, 500], [45, 520], [46, 521], [47, 540], [48, 541], [49, 560], [50, 561]]) {
+    for (const [macro, action] of [
+      [43, 500],
+      [45, 520],
+      [46, 521],
+      [47, 540],
+      [48, 541],
+      [49, 560],
+      [50, 561],
+    ]) {
       run(fixture(175, side), macro, { side, expect: action });
     }
   }
   assert.equal(masks(fixture()).macroMask[44], 0, 'default 236 has a canonical button');
-  for (const [card, b, first] of [[108, 43, 510], [101, 45, 520]]) {
+  for (const [card, b, first] of [
+    [108, 43, 510],
+    [101, 45, 520],
+  ]) {
     const upgraded = run(withCards(fixture(), 0, card), 54, { expect: 690 }).state;
-    const free = waitUntil(upgraded, s => s.players[0].actionId === 0);
+    const free = waitUntil(upgraded, (s) => s.players[0].actionId === 0);
     assert.equal(extractMacroExtraFeatures(free, 0)[card === 108 ? 4 : 5], 0.25);
     run(free, b, { expect: first });
     run(free, b + 1, { expect: first + 1 });
@@ -291,7 +401,11 @@ test('movement priority and in-tick spirit debit are reflected in the legal mask
   assert.deepEqual(jump.words, [1], 'the HJ macro reuses the down-up history');
   const startup = tick(tick(tick(tick(jump.state))));
   assert.equal(startup.players[0].positionY, 0);
-  assert.equal(masks(startup).macroMask[28], 0, 'jump physics can change stance before the next dispatch');
+  assert.equal(
+    masks(startup).macroMask[28],
+    0,
+    'jump physics can change stance before the next dispatch',
+  );
 
   let air = highAir();
   air.players[0].airDashCount = 2;
@@ -315,7 +429,7 @@ test('dial A hits, 2C hits into fastest 623C, 6B into 214B, and 66A into 22B int
   assert.ok(state.players[1].hp < 10000);
 
   const twoC = run(fixture(150), 38, { expect: 412 }).state;
-  const hit = waitUntil(twoC, s => s.players[0].actionId === 412 && s.players[1].hp < 10000);
+  const hit = waitUntil(twoC, (s) => s.players[0].actionId === 412 && s.players[1].hp < 10000);
   assert.ok(hit.players[1].actionId >= 50 && hit.players[1].actionId < 150);
   assert.deepEqual(run(hit, 46, { expect: 521 }).words, [8, 2, 74]);
   const primed = tick(tick(hit, 8), 2);
@@ -326,7 +440,10 @@ test('dial A hits, 2C hits into fastest 623C, 6B into 214B, and 66A into 22B int
   run(ready(state, 401, 47), 47, { expect: 540 });
   state = run(fixture(), 40, { expect: 305 }).state;
   state = run(ready(state, 305, 49), 49, { expect: 560 }).state;
-  state = waitUntil(state, s => s.players[0].actionId === 560 && s.players[0].collisionType === 1);
+  state = waitUntil(
+    state,
+    (s) => s.players[0].actionId === 560 && s.players[0].collisionType === 1,
+  );
   run(ready(state, 560, 8), 8, { expect: 208 });
 });
 
@@ -344,13 +461,23 @@ test('2C to neutral HJ into a real j.A, j.6A, j.6C air chain', () => {
 test('blockstring delay offsets count active ticks and mask the end of the window', () => {
   const block = (s, w = 0) => tick(s, w, 8);
   const jab = run(fixture(60), 28, { step: block, expect: 300 }).state;
-  const stopped = waitUntil(jab, s => s.players[0].collisionType === 2, block);
+  const stopped = waitUntil(jab, (s) => s.players[0].collisionType === 2, block);
   assert.ok(stopped.players[0].hitstop > 0);
   assert.equal(masks(stopped).isCancelContext, true);
-  assert.equal(masks(stopped).delayMask[28] & (1 << 5), 0, '14 active frames exceeds the dial A window');
-  const results = [0, 4, 8].map(delay => run(stopped, 28, { delay, step: block, expect: 320 }));
-  assert.deepEqual(results.map(r => r.active), [1, 5, 9]);
-  assert.deepEqual(results.map(r => r.words.length), [0, 4, 8].map(d => stopped.players[0].hitstop + 1 + d));
+  assert.equal(
+    masks(stopped).delayMask[28] & (1 << 5),
+    0,
+    '14 active frames exceeds the dial A window',
+  );
+  const results = [0, 4, 8].map((delay) => run(stopped, 28, { delay, step: block, expect: 320 }));
+  assert.deepEqual(
+    results.map((r) => r.active),
+    [1, 5, 9],
+  );
+  assert.deepEqual(
+    results.map((r) => r.words.length),
+    [0, 4, 8].map((d) => stopped.players[0].hitstop + 1 + d),
+  );
 
   // Spell time stop uses a separate clock and can overlap remaining hitstop.
   const stoppedAgain = copy(stopped);
@@ -371,10 +498,14 @@ test('stand block, crouch block, real hit interruption, and cross-up guard direc
   const guarded = (macro, step) => {
     let s = fixture();
     const ex = createMacroExecutor({ side: 0, data });
-    return waitUntil(s, x => x.players[0].actionId >= 150, (x) => {
-      if (ex.needsDecision(x)) ex.startMacro(x, macro);
-      return step(x, ex.nextWord(x));
-    });
+    return waitUntil(
+      s,
+      (x) => x.players[0].actionId >= 150,
+      (x) => {
+        if (ex.needsDecision(x)) ex.startMacro(x, macro);
+        return step(x, ex.nextWord(x));
+      },
+    );
   };
   assert.equal(guarded(2, high).players[0].actionId, 150);
   assert.equal(guarded(4, low).players[0].actionId, 154);
@@ -390,7 +521,7 @@ test('stand block, crouch block, real hit interruption, and cross-up guard direc
   assert.equal(hold.nextWord(state), 10);
 
   const jab = tick(fixture(55), 0, 16);
-  const approach = waitUntil(jab, s => s.players[1].currentFrame === 5);
+  const approach = waitUntil(jab, (s) => s.players[1].currentFrame === 5);
   const wait = createMacroExecutor({ side: 0, data });
   wait.startMacro(approach, 0);
   const struck = tick(approach, wait.nextWord(approach));
@@ -399,13 +530,21 @@ test('stand block, crouch block, real hit interruption, and cross-up guard direc
 });
 
 test('ground and air border escapes and all available wake-up directions', () => {
-  for (const [id, expected] of [[21, 220], [22, 222], [23, 223], [24, 224]]) {
+  for (const [id, expected] of [
+    [21, 220],
+    [22, 222],
+    [23, 223],
+    [24, 224],
+  ]) {
     const guarded = forceAction(fixture(), 151);
     const result = run(guarded, id, { expect: expected });
     assert.equal(result.state.players[0].maxSpirit, 800);
     assert.equal(result.words[0], 128);
   }
-  for (const [id, expected] of [[23, 226], [24, 225]]) {
+  for (const [id, expected] of [
+    [23, 226],
+    [24, 225],
+  ]) {
     const guard = forceAction(fixture(), 158, true);
     run(guard, id, { expect: expected });
   }
@@ -416,10 +555,17 @@ test('ground and air border escapes and all available wake-up directions', () =>
   assert.equal(run(guard, 21, { expect: 220 }).state.players[0].maxSpirit, 100);
   assert.equal(masks(forceAction(fixture(), 159)).macroMask[21], 0);
 
-  for (const [macro, action] of [[25, 197], [26, 198], [27, 199]]) {
+  for (const [macro, action] of [
+    [25, 197],
+    [26, 198],
+    [27, 199],
+  ]) {
     run(forceAction(fixture(), 98), macro, { expect: action });
   }
-  for (const [macro, action] of [[25, 180], [26, 181]]) {
+  for (const [macro, action] of [
+    [25, 180],
+    [26, 181],
+  ]) {
     const hit = forceAction(fixture(), 71, true);
     hit.players[0].untech = 1;
     assert.equal(masks(hit).macroMask[macro], 0);
@@ -434,11 +580,14 @@ test('ground and air border escapes and all available wake-up directions', () =>
 });
 
 test('both air-tech directions recover on the first tick after holding A', () => {
-  for (const [macro, expected] of [[25, 180], [26, 181]]) {
+  for (const [macro, expected] of [
+    [25, 180],
+    [26, 181],
+  ]) {
     const state = forceAction(tick(fixture(), 16), 71, true);
     assert.ok(state.players[0].prevWord & 16);
     state.players[0].untech = 0;
-    const executor = createMacroExecutor({side: 0, data, v3: true, actionable: true});
+    const executor = createMacroExecutor({ side: 0, data, v3: true, actionable: true });
     executor.startMacro(state, macro);
     const word = executor.nextWord(state);
     assert.equal(word & 240, 32);
@@ -448,15 +597,24 @@ test('both air-tech directions recover on the first tick after holding A', () =>
 
 test('cards use hand costs, cycle and use receipts, weather exceptions and A Penny Saved', () => {
   const hand = withCards(fixture(), 0, 108, 2);
-  const ids = hand.players[0].hand.cards.map(card => card.id);
+  const ids = hand.players[0].hand.cards.map((card) => card.id);
   const cycled = run(hand, 52).state;
-  assert.deepEqual(cycled.players[0].hand.cards.map(card => card.id), [ids[1], ids[0]]);
+  assert.deepEqual(
+    cycled.players[0].hand.cards.map((card) => card.id),
+    [ids[1], ids[0]],
+  );
 
-  for (const [card, cost, side] of [[201, 3, 1], [202, 2, 0], [203, 5, 0], [204, 4, 0], [205, 5, 0]]) {
+  for (const [card, cost, side] of [
+    [201, 3, 1],
+    [202, 2, 0],
+    [203, 5, 0],
+    [204, 4, 0],
+    [205, 5, 0],
+  ]) {
     const ready = withCards(fixture(180, side), side, card, cost);
     assert.equal(ready.players[side].hand.cards[0].cost, cost);
     const cast = run(ready, 51, { side, expect: 400 + card }).state;
-    const spent = waitUntil(cast, s => s.players[side].hand.used.includes(card));
+    const spent = waitUntil(cast, (s) => s.players[side].hand.used.includes(card));
     assert.equal(spent.players[side].hand.cards.length, 0);
     assert.equal(masks(withCards(fixture(180, side), side, card, cost - 1), side).macroMask[51], 0);
   }
@@ -481,12 +639,16 @@ test('cards use hand costs, cycle and use receipts, weather exceptions and A Pen
   assert.equal(spentPenny.hand.cards[0].id, 12);
 });
 
-test('600 seeded decisions against normal Lua exercise masks and executor at engine speed', t => {
+test('600 seeded decisions against normal Lua exercise masks and executor at engine speed', (t) => {
   return stress(t);
 });
 
 async function stress(t) {
-  const options = { data, macroMask: new Uint8Array(MACRO_COUNT), delayMask: new Uint8Array(MACRO_COUNT) };
+  const options = {
+    data,
+    macroMask: new Uint8Array(MACRO_COUNT),
+    delayMask: new Uint8Array(MACRO_COUNT),
+  };
   let seed = 123;
   function pick(n) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -495,7 +657,12 @@ async function stress(t) {
   let state = copy(base);
   let driver = await loadYoumuDriver(data, { side: 1, seed: 99, difficulty: 'normal' });
   let executor = createMacroExecutor({ side: 0, data });
-  let frames = 0, decisions = 0, rounds = 1, committed = 0, interrupted = 0, maskMs = 0;
+  let frames = 0,
+    decisions = 0,
+    rounds = 1,
+    committed = 0,
+    interrupted = 0,
+    maskMs = 0;
   const started = performance.now();
   while (frames < 16000) {
     if (state.matchState !== fighting) {
@@ -529,6 +696,8 @@ async function stress(t) {
   assert.ok(committed > 400);
   assert.deepEqual(driver.status().errors, []);
   const ms = performance.now() - started;
-  t.diagnostic(`${decisions} decisions, ${frames} engine frames, ${committed} committed, ${interrupted} interrupted, ` +
-    `${(frames / ms * 1000).toFixed(1)} mask + Lua + step FPS, ${(decisions / maskMs * 1000).toFixed(0)} masks/s`);
+  t.diagnostic(
+    `${decisions} decisions, ${frames} engine frames, ${committed} committed, ${interrupted} interrupted, ` +
+      `${((frames / ms) * 1000).toFixed(1)} mask + Lua + step FPS, ${((decisions / maskMs) * 1000).toFixed(0)} masks/s`,
+  );
 }

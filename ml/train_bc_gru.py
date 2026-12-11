@@ -1,3 +1,5 @@
+# 链路 3 旧版逐帧 GRU：按回合切序列，训练方向与按键预测头。
+# ml/train_bc_macro.py 仍导入 RecurrentEncoder、episode_windows、gru_json_metadata 等，用于编码、切窗和导出。
 """Train a recurrent frame policy on sequences from character-specific replay episodes."""
 
 import argparse
@@ -33,20 +35,36 @@ class RecurrentEncoder(nn.Module):
         super().__init__()
         self.self_act_emb = nn.Embedding(self_vocab_size, 24)
         self.opp_act_emb = nn.Embedding(opp_vocab_size, 24)
-        self.enc = nn.Sequential(nn.Linear(self_dim + env_dim + 48, 192), nn.LayerNorm(192), nn.SiLU())
+        self.enc = nn.Sequential(
+            nn.Linear(self_dim + env_dim + 48, 192), nn.LayerNorm(192), nn.SiLU()
+        )
         self.gru = nn.GRU(192, hidden_dim, batch_first=True)
         self.out_ln = nn.LayerNorm(hidden_dim)
 
     def encode_inputs(self, self_x, env_x, self_act, opp_act):
-        return self.enc(torch.cat((
-            self_x, env_x, self.self_act_emb(self_act), self.opp_act_emb(opp_act),
-        ), dim=-1))
+        return self.enc(
+            torch.cat(
+                (
+                    self_x,
+                    env_x,
+                    self.self_act_emb(self_act),
+                    self.opp_act_emb(opp_act),
+                ),
+                dim=-1,
+            )
+        )
 
     def encode(self, self_x, env_x, self_act, opp_act, h, done_mask):
-        return self.encode_recurrent(self.encode_inputs(self_x, env_x, self_act, opp_act), h, done_mask)
+        return self.encode_recurrent(
+            self.encode_inputs(self_x, env_x, self_act, opp_act), h, done_mask
+        )
 
     def encode_recurrent(self, z, h, done_mask):
-        reset_steps = [] if done_mask is None else done_mask.any(dim=0).nonzero(as_tuple=False).squeeze(-1).tolist()
+        reset_steps = (
+            []
+            if done_mask is None
+            else done_mask.any(dim=0).nonzero(as_tuple=False).squeeze(-1).tolist()
+        )
         if not reset_steps:
             out, h = self.gru(z, h)
         else:
@@ -78,31 +96,44 @@ class YoumuGRUNet(RecurrentEncoder):
 
 def model_dimensions(checkpoint):
     return (
-        checkpoint["self_dim"], checkpoint["env_dim"],
-        len(checkpoint["self_vocab"]) + 1, len(checkpoint["opp_vocab"]) + 1,
+        checkpoint["self_dim"],
+        checkpoint["env_dim"],
+        len(checkpoint["self_vocab"]) + 1,
+        len(checkpoint["opp_vocab"]) + 1,
         checkpoint["hidden_dim"],
     )
 
 
 def gru_json_metadata(checkpoint, version):
     metadata = {
-        "version": version, "arch": "gru", "hiddenDim": checkpoint["hidden_dim"],
-        "delay": checkpoint["delay"], "maskPrevInput": checkpoint["mask_prev_input"],
-        "selfDim": checkpoint["self_dim"], "envDim": checkpoint["env_dim"],
-        "selfVocab": checkpoint["self_vocab"], "oppVocab": checkpoint["opp_vocab"],
+        "version": version,
+        "arch": "gru",
+        "hiddenDim": checkpoint["hidden_dim"],
+        "delay": checkpoint["delay"],
+        "maskPrevInput": checkpoint["mask_prev_input"],
+        "selfDim": checkpoint["self_dim"],
+        "envDim": checkpoint["env_dim"],
+        "selfVocab": checkpoint["self_vocab"],
+        "oppVocab": checkpoint["opp_vocab"],
         "featureVersion": checkpoint.get("feature_version", 1),
         "useActionMask": checkpoint.get("use_action_mask", False),
     }
     if "macro_schema" in checkpoint:
-        metadata.update(macroSchema=checkpoint["macro_schema"], oppActLayout=checkpoint["opp_act_layout"])
+        metadata.update(
+            macroSchema=checkpoint["macro_schema"], oppActLayout=checkpoint["opp_act_layout"]
+        )
     if "char_id" in checkpoint:
         metadata["charId"] = checkpoint["char_id"]
     if "macro_mode" in checkpoint:
         metadata["macroMode"] = checkpoint["macro_mode"]
     if "myon_delivery_gate" in checkpoint:
         metadata["myonDeliveryGate"] = checkpoint["myon_delivery_gate"]
-    for name, key in (("selfMean", "self_mean"), ("selfStd", "self_std"),
-                      ("envMean", "env_mean"), ("envStd", "env_std")):
+    for name, key in (
+        ("selfMean", "self_mean"),
+        ("selfStd", "self_std"),
+        ("envMean", "env_mean"),
+        ("envStd", "env_std"),
+    ):
         metadata[name] = np.asarray(checkpoint[key]).tolist()
     return metadata
 
@@ -119,10 +150,17 @@ def parse_args():
     parser.add_argument("--data", type=Path, default=Path("output/ml-data/youmu-mirror"))
     parser.add_argument("--out-dir", type=Path, default=Path("output/ml-models"))
     parser.add_argument("--tag")
-    parser.add_argument("--out-stem", help="Exact output filename stem for the checkpoint, JSON and metrics")
+    parser.add_argument(
+        "--out-stem", help="Exact output filename stem for the checkpoint, JSON and metrics"
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"))
     add_limits(parser, positive_int)
-    parser.add_argument("--batch-sleep-ms", type=nonnegative, default=0., help="Idle milliseconds after each training and validation minibatch")
+    parser.add_argument(
+        "--batch-sleep-ms",
+        type=nonnegative,
+        default=0.0,
+        help="Idle milliseconds after each training and validation minibatch",
+    )
     parser.add_argument("--delay", type=int, default=0)
     parser.add_argument("--seq-len", type=positive_int, default=64)
     parser.add_argument("--stride", type=positive_int, default=32)
@@ -134,8 +172,14 @@ def parse_args():
     parser.add_argument("--attack-onset-weight", type=float, default=5.0)
     parser.add_argument("--mask-prev-input", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--split-from-report", type=Path, help="Use the held-out opponent groups in a metrics report")
-    parser.add_argument("--max-chunks", type=positive_int, help="Cap chunks per split for a smoke run")
+    parser.add_argument(
+        "--split-from-report",
+        type=Path,
+        help="Use the held-out opponent groups in a metrics report",
+    )
+    parser.add_argument(
+        "--max-chunks", type=positive_int, help="Cap chunks per split for a smoke run"
+    )
     args = parser.parse_args()
     if args.out_stem and Path(args.out_stem).name != args.out_stem:
         parser.error("--out-stem must be a filename stem")
@@ -184,7 +228,9 @@ class ReplaySequences:
             shifts = np.arange(6, dtype=np.uint8)
             self.btn_mask = ((masks[:, None] >> shifts) & 1).astype(bool)
             self.btn_weight = np.where(
-                (supervision[:, None] >> shifts) & 1, 1.0, AMBIGUOUS_BUTTON_WEIGHT,
+                (supervision[:, None] >> shifts) & 1,
+                1.0,
+                AMBIGUOUS_BUTTON_WEIGHT,
             ).astype(np.float32)
             self.pure_hitstun = (masks & 0x40) != 0
 
@@ -197,13 +243,20 @@ class ReplaySequences:
             split = json.loads(split_report.read_text(encoding="utf-8"))
             requested = set(split["valGroups"])
             if not requested or not requested < set(groups):
-                raise ValueError("split report must specify a nonempty subset of dataset opponent groups")
+                raise ValueError(
+                    "split report must specify a nonempty subset of dataset opponent groups"
+                )
             self.val_groups = sorted(requested)
         elif "charId" in meta and folds_path.exists():
             folds = json.loads(folds_path.read_bytes())
             train_sets, val_sets = set(folds["trainSets"]), set(folds["valSets"])
-            if (not train_sets or not val_sets or train_sets & val_sets or
-                    train_sets | val_sets != set(groups) or set(groups) & set(meta["heldSets"])):
+            if (
+                not train_sets
+                or not val_sets
+                or train_sets & val_sets
+                or train_sets | val_sets != set(groups)
+                or set(groups) & set(meta["heldSets"])
+            ):
                 raise ValueError("Dataset folds disagree with replay sets or benchmark exclusion")
             self.val_groups = sorted(val_sets)
         else:
@@ -212,11 +265,11 @@ class ReplaySequences:
         starts = np.zeros(frames, dtype=np.int64)
         for episode in episodes:
             start, length = episode["start"], episode["length"]
-            starts[start:start + length] = start
+            starts[start : start + length] = start
             (val if episode["group"] in self.val_groups else train).append(episode)
-        train_indices = np.concatenate([
-            np.arange(ep["start"], ep["start"] + ep["length"]) for ep in train
-        ])
+        train_indices = np.concatenate(
+            [np.arange(ep["start"], ep["start"] + ep["length"]) for ep in train]
+        )
         self.train_frames = len(train_indices)
         self.val_frames = sum(ep["length"] for ep in val)
         self.train_windows = episode_windows(train, args.seq_len, args.stride)
@@ -228,7 +281,12 @@ class ReplaySequences:
             self_x[:, 19:29] = 0
         self_mean, self_std = self.standardize(self_x, train_indices, masked=mask_prev_input)
         env_mean, env_std = self.standardize(env_x, train_indices)
-        self.inputs = self_x, env_x, map_actions(actions[:, 0], self_vocab), map_actions(actions[:, 1], opp_vocab)
+        self.inputs = (
+            self_x,
+            env_x,
+            map_actions(actions[:, 0], self_vocab),
+            map_actions(actions[:, 1], opp_vocab),
+        )
         all_indices = np.arange(frames)
         self.delayed = np.maximum(starts, all_indices - args.delay)
         if len(targets) != frames:
@@ -249,7 +307,9 @@ class ReplaySequences:
             known_changed = changed & ((supervision & prev_sup).astype(np.uint16) << 4)
             known_onset = onset_bits & (supervision.astype(np.uint16) << 4)
             self.weights.fill(1)
-            self.weights[self.transition & (dir_change | (known_changed != 0))] = args.transition_weight
+            self.weights[self.transition & (dir_change | (known_changed != 0))] = (
+                args.transition_weight
+            )
             self.weights[onset & (known_onset != 0)] = args.attack_onset_weight
         self.dirs = (targets & 0xF).astype(np.int64)
         self.buttons = ((targets[:, None] >> np.arange(4, 10)) & 1).astype(np.float32)
@@ -262,15 +322,26 @@ class ReplaySequences:
             positives = train_buttons.sum(axis=0)
             opportunities = self.train_frames
         self.pos_weight = np.clip(
-            (opportunities - positives) / np.maximum(positives, 1), 1, args.pos_weight_cap,
+            (opportunities - positives) / np.maximum(positives, 1),
+            1,
+            args.pos_weight_cap,
         ).astype(np.float32)
         self.metadata = {
-            "arch": "gru", "hidden_dim": 256, "self_dim": self_dim, "env_dim": env_dim,
-            "delay": args.delay, "mask_prev_input": meta.get("maskPrevInput", mask_prev_input),
+            "arch": "gru",
+            "hidden_dim": 256,
+            "self_dim": self_dim,
+            "env_dim": env_dim,
+            "delay": args.delay,
+            "mask_prev_input": meta.get("maskPrevInput", mask_prev_input),
             "char_id": meta.get("charId", 5),
-            "feature_version": feature_version, "use_action_mask": has_masks,
-            "self_vocab": self_vocab, "opp_vocab": opp_vocab,
-            "self_mean": self_mean, "self_std": self_std, "env_mean": env_mean, "env_std": env_std,
+            "feature_version": feature_version,
+            "use_action_mask": has_masks,
+            "self_vocab": self_vocab,
+            "opp_vocab": opp_vocab,
+            "self_mean": self_mean,
+            "self_std": self_std,
+            "env_mean": env_mean,
+            "env_std": env_std,
         }
 
     @staticmethod
@@ -286,21 +357,36 @@ class ReplaySequences:
     def batches(self, windows, args, device):
         positions = np.arange(args.seq_len)
         for start in range(0, len(windows), args.batch_size):
-            batch = windows[start:start + args.batch_size]
+            batch = windows[start : start + args.batch_size]
             lengths = batch[:, 1, None]
             valid = positions < lengths
             index = batch[:, 0, None] + np.minimum(positions, lengths - 1)
             delay_index = self.delayed[index]
             self_x, env_x, self_act, opp_act = self.inputs
             arrays = (
-                self_x[index], env_x[delay_index], self_act[index], opp_act[delay_index],
-                self.dirs[index], self.buttons[index], self.weights[index], self.transition[index], valid,
+                self_x[index],
+                env_x[delay_index],
+                self_act[index],
+                opp_act[delay_index],
+                self.dirs[index],
+                self.buttons[index],
+                self.weights[index],
+                self.transition[index],
+                valid,
             )
-            masks = (None, None, None) if self.btn_mask is None else (
-                self.btn_mask[index], self.btn_weight[index], self.pure_hitstun[index],
+            masks = (
+                (None, None, None)
+                if self.btn_mask is None
+                else (
+                    self.btn_mask[index],
+                    self.btn_weight[index],
+                    self.pure_hitstun[index],
+                )
             )
-            yield tuple(torch.from_numpy(array).to(device) if array is not None else None
-                        for array in (*arrays, *masks))
+            yield tuple(
+                torch.from_numpy(array).to(device) if array is not None else None
+                for array in (*arrays, *masks)
+            )
 
 
 @torch.no_grad()
@@ -309,9 +395,20 @@ def evaluate(model, data, windows, args, device):
     counts = torch.zeros(6, dtype=torch.int64, device=device)
     button_counts = torch.zeros(3, 6, dtype=torch.int64, device=device)
     runtime_counts = torch.zeros_like(button_counts)
-    for self_x, env_x, self_act, opp_act, dirs, buttons, _, transition, valid, btn_mask, _, _ in data.batches(
-        windows, args, device
-    ):
+    for (
+        self_x,
+        env_x,
+        self_act,
+        opp_act,
+        dirs,
+        buttons,
+        _,
+        transition,
+        valid,
+        btn_mask,
+        _,
+        _,
+    ) in data.batches(windows, args, device):
         dir_logits, btn_logits, _ = model(self_x, env_x, self_act, opp_act)
         correct = dir_logits.argmax(dim=-1) == dirs
         transition = transition & valid
@@ -322,20 +419,31 @@ def evaluate(model, data, windows, args, device):
         eligible = valid.unsqueeze(-1)
         exact_words = correct & valid & (predicted == actual).all(dim=-1)
         runtime_exact = correct & valid & (deployed == actual).all(dim=-1)
-        counts += torch.stack(((correct & valid).sum(), valid.sum(),
-                               (correct & transition).sum(), transition.sum(),
-                               exact_words.sum(), runtime_exact.sum()))
-        button_counts += torch.stack((
-            (predicted & actual & eligible).sum(dim=(0, 1)),
-            (predicted & ~actual & eligible).sum(dim=(0, 1)),
-            (~predicted & actual & eligible).sum(dim=(0, 1)),
-        ))
+        counts += torch.stack(
+            (
+                (correct & valid).sum(),
+                valid.sum(),
+                (correct & transition).sum(),
+                transition.sum(),
+                exact_words.sum(),
+                runtime_exact.sum(),
+            )
+        )
+        button_counts += torch.stack(
+            (
+                (predicted & actual & eligible).sum(dim=(0, 1)),
+                (predicted & ~actual & eligible).sum(dim=(0, 1)),
+                (~predicted & actual & eligible).sum(dim=(0, 1)),
+            )
+        )
         if btn_mask is not None:
-            runtime_counts += torch.stack((
-                (deployed & actual & eligible).sum(dim=(0, 1)),
-                (deployed & ~actual & eligible).sum(dim=(0, 1)),
-                (~deployed & actual & eligible).sum(dim=(0, 1)),
-            ))
+            runtime_counts += torch.stack(
+                (
+                    (deployed & actual & eligible).sum(dim=(0, 1)),
+                    (deployed & ~actual & eligible).sum(dim=(0, 1)),
+                    (~deployed & actual & eligible).sum(dim=(0, 1)),
+                )
+            )
         idle(args.batch_sleep_ms / 1000, device)
     correct, total, trans_correct, trans_total, exact_correct, runtime_exact = counts.tolist()
     tp, fp, fn = button_counts.cpu().numpy()
@@ -369,11 +477,17 @@ def main():
         args.tag = f"gru_v{data.metadata['feature_version']}"
     train, val = data.train_windows, data.val_windows
     if args.max_chunks is not None:
-        train = train[rng.permutation(len(train))[:args.max_chunks]]
-        val = val[rng.permutation(len(val))[:args.max_chunks]]
-    print(f"Split by opponent group: train={data.train_frames} frames ({len(train)} chunks), "
-          f"val={data.val_frames} frames ({len(val)} chunks)", flush=True)
-    print(f"Training YoumuGRUNet ({args.tag}) on {device} (delay={args.delay}f, seq_len={args.seq_len})", flush=True)
+        train = train[rng.permutation(len(train))[: args.max_chunks]]
+        val = val[rng.permutation(len(val))[: args.max_chunks]]
+    print(
+        f"Split by opponent group: train={data.train_frames} frames ({len(train)} chunks), "
+        f"val={data.val_frames} frames ({len(val)} chunks)",
+        flush=True,
+    )
+    print(
+        f"Training YoumuGRUNet ({args.tag}) on {device} (delay={args.delay}f, seq_len={args.seq_len})",
+        flush=True,
+    )
     model = YoumuGRUNet(*model_dimensions(data.metadata)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
@@ -387,13 +501,27 @@ def main():
         frame_count = torch.zeros((), device=device)
         masked_btn_loss_sum = torch.zeros((), device=device)
         masked_btn_weight_sum = torch.zeros((), device=device)
-        for self_x, env_x, self_act, opp_act, dirs, buttons, weights, _, valid, _, btn_weight, pure_hitstun in data.batches(
-            rng.permutation(train), args, device
-        ):
+        for (
+            self_x,
+            env_x,
+            self_act,
+            opp_act,
+            dirs,
+            buttons,
+            weights,
+            _,
+            valid,
+            _,
+            btn_weight,
+            pure_hitstun,
+        ) in data.batches(rng.permutation(train), args, device):
             dir_logits, btn_logits, _ = model(self_x, env_x, self_act, opp_act)
             dir_loss = F.cross_entropy(dir_logits.transpose(1, 2), dirs, reduction="none")
             btn_loss = F.binary_cross_entropy_with_logits(
-                btn_logits, buttons, pos_weight=pos_weight, reduction="none",
+                btn_logits,
+                buttons,
+                pos_weight=pos_weight,
+                reduction="none",
             )
             count = valid.sum()
             if btn_weight is None:
@@ -401,7 +529,9 @@ def main():
                 loss = weighted / count
             else:
                 frame_weights = weights * valid
-                dir_weights = torch.where(pure_hitstun, frame_weights * HITSTUN_DIRECTION_WEIGHT, frame_weights)
+                dir_weights = torch.where(
+                    pure_hitstun, frame_weights * HITSTUN_DIRECTION_WEIGHT, frame_weights
+                )
                 weighted = (dir_loss * dir_weights).sum()
                 btn_weights = btn_weight * frame_weights.unsqueeze(-1)
                 btn_sum = (btn_loss * btn_weights).sum()
@@ -417,18 +547,25 @@ def main():
             idle(args.batch_sleep_ms / 1000, device)
         scheduler.step()
         metrics = evaluate(model, data, val, args, device)
-        loss = (loss_sum / frame_count + masked_btn_loss_sum / masked_btn_weight_sum.clamp_min(1.0)).item()
+        loss = (
+            loss_sum / frame_count + masked_btn_loss_sum / masked_btn_weight_sum.clamp_min(1.0)
+        ).item()
         elapsed = time.perf_counter() - start
         score = metrics["trans_dir9_acc"] + metrics["btn_macro_f1"]
         if score > best_score:
             best_score = score
             best_epoch = epoch
             best_metrics = metrics
-            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            best_state = {
+                key: value.detach().cpu().clone() for key, value in model.state_dict().items()
+            }
         history.append({"epoch": epoch, "train_loss": loss, "sec": elapsed, **metrics})
-        print(f"Epoch {epoch}/{args.epochs} ({elapsed:.1f}s) | loss={loss:.4f} | "
-              f"dir9={metrics['dir9_acc']:.4f} | trans_dir9={metrics['trans_dir9_acc']:.4f} | "
-              f"btn_f1={metrics['btn_macro_f1']:.4f}", flush=True)
+        print(
+            f"Epoch {epoch}/{args.epochs} ({elapsed:.1f}s) | loss={loss:.4f} | "
+            f"dir9={metrics['dir9_acc']:.4f} | trans_dir9={metrics['trans_dir9_acc']:.4f} | "
+            f"btn_f1={metrics['btn_macro_f1']:.4f}",
+            flush=True,
+        )
 
     stem = args.out_stem or f"youmu_bc_{args.tag}"
     pt_path, json_path, metrics_path = (
@@ -439,12 +576,23 @@ def main():
     model.load_state_dict(best_state)
     export_json_weights(model, json_path, gru_json_metadata(data.metadata, stem))
     report = {
-        "tag": args.tag, "trainFrames": data.train_frames, "valFrames": data.val_frames,
-        "charId": data.metadata["char_id"], "device": str(device), "gpuMemFraction": args.gpu_mem_fraction,
-        "torchThreads": args.torch_threads, "batchSleepMs": args.batch_sleep_ms, "batchSize": args.batch_size,
-        "trainChunks": len(train), "valChunks": len(val), "valGroups": data.val_groups,
-        "delayFrames": args.delay, "maskPrevInput": data.metadata["mask_prev_input"],
-        "seqLen": args.seq_len, "stride": args.stride, "bestEpoch": best_epoch,
+        "tag": args.tag,
+        "trainFrames": data.train_frames,
+        "valFrames": data.val_frames,
+        "charId": data.metadata["char_id"],
+        "device": str(device),
+        "gpuMemFraction": args.gpu_mem_fraction,
+        "torchThreads": args.torch_threads,
+        "batchSleepMs": args.batch_sleep_ms,
+        "batchSize": args.batch_size,
+        "trainChunks": len(train),
+        "valChunks": len(val),
+        "valGroups": data.val_groups,
+        "delayFrames": args.delay,
+        "maskPrevInput": data.metadata["mask_prev_input"],
+        "seqLen": args.seq_len,
+        "stride": args.stride,
+        "bestEpoch": best_epoch,
         "bestValMetrics": best_metrics,
         "epochs": history,
     }

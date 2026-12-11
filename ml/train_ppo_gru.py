@@ -1,3 +1,5 @@
+# 链路 4 旧版逐帧 GRU PPO。train_ppo_macro.py 仍直接导入 BINARY_HEADER、BinaryWorkerGroup、read_exact、write_binary 处理二进制 IPC，
+# 并复用 SingleFrameBatch、map_actions、as_chunks 处理批数据，使用 snapshot 保存模型参数快照。
 """Fine-tune a frame GRU policy with chunked recurrent PPO."""
 
 import argparse
@@ -21,8 +23,23 @@ from torch.nn import functional as F
 from lua_difficulties import DEFAULT_MIX, parse_mix
 from training_throttle import add_limits, apply_limits, idle, nonnegative
 from train_bc import export_json_weights
-from train_bc_gru import RecurrentEncoder, YoumuGRUNet, configure_gru_precision, gru_json_metadata, model_dimensions
-from train_ppo import MODEL_DIR, REPO_ROOT, close_worker, compute_gae, positive_int, receive, save_metrics, send
+from train_bc_gru import (
+    RecurrentEncoder,
+    YoumuGRUNet,
+    configure_gru_precision,
+    gru_json_metadata,
+    model_dimensions,
+)
+from train_ppo import (
+    MODEL_DIR,
+    REPO_ROOT,
+    close_worker,
+    compute_gae,
+    positive_int,
+    receive,
+    save_metrics,
+    send,
+)
 
 
 class CriticGRUNet(RecurrentEncoder):
@@ -35,19 +52,47 @@ class CriticGRUNet(RecurrentEncoder):
         return self.value_head(out).squeeze(-1), h_next
 
 
-CHAR_KEYS = ("reimu", "marisa", "sakuya", "alice", "patchouli", "youmu", "remilia", "yuyuko", "yukari",
-             "suika", "reisen", "aya", "komachi", "iku", "tenshi", "sanae", "cirno", "meiling", "utsuho", "suwako")
+CHAR_KEYS = (
+    "reimu",
+    "marisa",
+    "sakuya",
+    "alice",
+    "patchouli",
+    "youmu",
+    "remilia",
+    "yuyuko",
+    "yukari",
+    "suika",
+    "reisen",
+    "aya",
+    "komachi",
+    "iku",
+    "tenshi",
+    "sanae",
+    "cirno",
+    "meiling",
+    "utsuho",
+    "suwako",
+)
 
 
 def output_stem(args):
     key = CHAR_KEYS[args.p1_char]
-    return args.out_tag if key != "youmu" and args.out_tag.startswith(key + "_") else f"{key}_{args.out_tag}"
+    return (
+        args.out_tag
+        if key != "youmu" and args.out_tag.startswith(key + "_")
+        else f"{key}_{args.out_tag}"
+    )
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bc-ckpt", type=Path)
-    parser.add_argument("--scheme1", action="store_true", help="Train with V2 observations, decks, and one decision per frame")
+    parser.add_argument(
+        "--scheme1",
+        action="store_true",
+        help="Train with V2 observations, decks, and one decision per frame",
+    )
     parser.add_argument("--resume-ckpt", type=Path)
     parser.add_argument("--out-dir", type=Path, default=MODEL_DIR)
     parser.add_argument("--out-tag")
@@ -82,25 +127,38 @@ def parse_args():
     parser.add_argument("--max-snapshots", type=int, default=6)
     parser.add_argument("--opp-temp", type=float, default=0.6)
     parser.add_argument("--opp-btn-temp", type=float, default=0.9)
-    parser.add_argument("--p1-char", type=int, choices=range(20), help="P1 character ID (default: 5)")
-    parser.add_argument("--p2-char", type=int, choices=range(20), help="P2 character ID (default: 5)")
+    parser.add_argument(
+        "--p1-char", type=int, choices=range(20), help="P1 character ID (default: 5)"
+    )
+    parser.add_argument(
+        "--p2-char", type=int, choices=range(20), help="P2 character ID (default: 5)"
+    )
     parser.add_argument("--lua-difficulties", type=parse_mix)
     add_limits(parser, positive_int)
-    parser.add_argument("--minibatch-sleep-ms", type=nonnegative, default=0.)
-    parser.add_argument("--update-sleep", type=nonnegative, default=0.)
+    parser.add_argument("--minibatch-sleep-ms", type=nonnegative, default=0.0)
+    parser.add_argument("--update-sleep", type=nonnegative, default=0.0)
     args = parser.parse_args()
     args.explicit_characters = args.p1_char is not None or args.p2_char is not None
     args.p1_char = 5 if args.p1_char is None else args.p1_char
     args.p2_char = 5 if args.p2_char is None else args.p2_char
     if args.lua_difficulties is None:
         # Preserve the seeded normal-only schedule of pre-character Youmu mirror runs.
-        multi_lua = args.scheme1 and args.p2_char == 5 and (
-            args.explicit_characters or args.gpu_mem_fraction is not None or args.torch_threads is not None
-            or args.minibatch_sleep_ms or args.update_sleep
+        multi_lua = (
+            args.scheme1
+            and args.p2_char == 5
+            and (
+                args.explicit_characters
+                or args.gpu_mem_fraction is not None
+                or args.torch_threads is not None
+                or args.minibatch_sleep_ms
+                or args.update_sleep
+            )
         )
         args.lua_difficulties = parse_mix(DEFAULT_MIX if multi_lua else "normal:1")
     if args.p2_char != 5 and (args.lua_prob or not args.opponent_pool):
-        parser.error("Youmu Lua requires --p2-char 5; use a neural pool and --lua-prob 0 for other characters")
+        parser.error(
+            "Youmu Lua requires --p2-char 5; use a neural pool and --lua-prob 0 for other characters"
+        )
     if args.p1_char != args.p2_char and args.snapshot_interval:
         parser.error("Self-play snapshots require matching character IDs")
     if args.bc_ckpt is None:
@@ -189,14 +247,19 @@ class JsonlWorkerGroup:
 
 
 class BinaryWorkerGroup:
-    def __init__(self, workers, envs_per_worker, self_dim=SELF_DIM, env_dim=ENV_DIM, use_action_mask=False):
+    def __init__(
+        self, workers, envs_per_worker, self_dim=SELF_DIM, env_dim=ENV_DIM, use_action_mask=False
+    ):
         self.workers = workers
         self.envs_per_worker = envs_per_worker
         k = envs_per_worker
         fields = [
-            ("self", "<f4", (k, self_dim)), ("env", "<f4", (k, env_dim)),
-            ("selfAct", "<i4", (k,)), ("oppAct", "<i4", (k,)),
-            ("reward", "<f4", (k,)), ("done", "u1", (k,)),
+            ("self", "<f4", (k, self_dim)),
+            ("env", "<f4", (k, env_dim)),
+            ("selfAct", "<i4", (k,)),
+            ("oppAct", "<i4", (k,)),
+            ("reward", "<f4", (k,)),
+            ("done", "u1", (k,)),
         ]
         if use_action_mask:
             fields.append(("buttonMask", "u1", (k,)))
@@ -204,8 +267,10 @@ class BinaryWorkerGroup:
         n = len(workers) * k
         self.obs_keys = ("self", "env", "selfAct", "oppAct")
         self.observations = (
-            np.empty((n, self_dim), dtype=np.float32), np.empty((n, env_dim), dtype=np.float32),
-            np.empty(n, dtype=np.int32), np.empty(n, dtype=np.int32),
+            np.empty((n, self_dim), dtype=np.float32),
+            np.empty((n, env_dim), dtype=np.float32),
+            np.empty(n, dtype=np.int32),
+            np.empty(n, dtype=np.int32),
         )
         if use_action_mask:
             self.obs_keys += ("buttonMask",)
@@ -215,11 +280,15 @@ class BinaryWorkerGroup:
 
     def receive(self, worker):
         try:
-            js_ms, metadata_size = BINARY_HEADER.unpack(read_exact(worker.stdout, BINARY_HEADER.size))
+            js_ms, metadata_size = BINARY_HEADER.unpack(
+                read_exact(worker.stdout, BINARY_HEADER.size)
+            )
             body = read_exact(worker.stdout, self.body_dtype.itemsize)
             episodes = json.loads(read_exact(worker.stdout, metadata_size)) if metadata_size else []
         except EOFError as error:
-            raise RuntimeError(f"Environment worker {worker.pid} closed its output (exit={worker.poll()})") from error
+            raise RuntimeError(
+                f"Environment worker {worker.pid} closed its output (exit={worker.poll()})"
+            ) from error
         return np.frombuffer(body, dtype=self.body_dtype, count=1)[0], episodes, js_ms
 
     def reset(self, indices, make_config):
@@ -242,7 +311,7 @@ class BinaryWorkerGroup:
         # Each worker has at most one request in flight. Replies are read separately.
         k = self.envs_per_worker
         for i, worker in enumerate(self.workers[worker_slice]):
-            write_binary(worker, b"\x02" + actions[i * k:(i + 1) * k].tobytes())
+            write_binary(worker, b"\x02" + actions[i * k : (i + 1) * k].tobytes())
 
     def recv_step(self, worker_slice):
         k = self.envs_per_worker
@@ -293,14 +362,18 @@ class SingleFrameBatch:
             torch.empty(num_envs, dtype=torch.long, **storage),
             torch.empty(num_envs, dtype=torch.long, **storage),
         )
-        self.self_x, self.env_x, self.self_act, self.opp_act = (tensor.numpy() for tensor in self.tensors)
+        self.self_x, self.env_x, self.self_act, self.opp_act = (
+            tensor.numpy() for tensor in self.tensors
+        )
         self.self_mean = np.asarray(checkpoint["self_mean"], dtype=np.float32)
         self.self_std = np.asarray(checkpoint["self_std"], dtype=np.float32)
         self.env_mean = np.asarray(checkpoint["env_mean"], dtype=np.float32)
         self.env_std = np.asarray(checkpoint["env_std"], dtype=np.float32)
         self.self_vocab = action_lookup(checkpoint["self_vocab"])
         self.opp_vocab = action_lookup(checkpoint["opp_vocab"])
-        self.mask_prev_input = checkpoint.get("feature_version", 1) == 1 and checkpoint["mask_prev_input"]
+        self.mask_prev_input = (
+            checkpoint.get("feature_version", 1) == 1 and checkpoint["mask_prev_input"]
+        )
         self.button_masks = None
         if checkpoint.get("use_action_mask", False):
             self.button_masks = torch.empty(num_envs, dtype=torch.uint8, **storage)
@@ -354,7 +427,8 @@ def sample_actions_raw(dir_logits, btn_logits, button_weights, button_masks=None
     step_buttons = sampled.to(btn_logits.dtype)
     log_prob = dir_logits.log_softmax(dim=-1).gather(-1, step_dirs.unsqueeze(-1)).squeeze(-1)
     log_prob = log_prob - sum_button_terms(
-        F.binary_cross_entropy_with_logits(btn_logits, step_buttons, reduction="none"), allowed,
+        F.binary_cross_entropy_with_logits(btn_logits, step_buttons, reduction="none"),
+        allowed,
     )
     masks = (step_buttons.long() * button_weights).sum(-1)
     commands = torch.stack((step_dirs, masks), dim=-1).to(torch.uint8)
@@ -367,7 +441,9 @@ class CudaGraphActorRunner:
         batch_size = host_inputs[0].size(0)
         self.g_inputs = tuple(torch.zeros_like(tensor, device=device) for tensor in host_inputs)
         self.g_h = self.g_inputs[0].new_zeros(1, batch_size, actor.gru.hidden_size)
-        self.g_button_masks = torch.zeros(batch_size, dtype=torch.uint8, device=device) if use_action_mask else None
+        self.g_button_masks = (
+            torch.zeros(batch_size, dtype=torch.uint8, device=device) if use_action_mask else None
+        )
         self.g_dir = torch.empty(batch_size, dtype=torch.long, device=device)
         self.g_btn = self.g_h.new_empty(batch_size, button_weights.numel())
         self.g_log_prob = self.g_h.new_empty(batch_size)
@@ -379,7 +455,9 @@ class CudaGraphActorRunner:
             inputs = tuple(tensor.unsqueeze(1) for tensor in self.g_inputs)
             dir_logits, btn_logits, next_h = actor(*inputs, self.g_h)
             self.g_h.copy_(next_h)
-            result = sample_actions_raw(dir_logits[:, 0], btn_logits[:, 0], button_weights, self.g_button_masks)
+            result = sample_actions_raw(
+                dir_logits[:, 0], btn_logits[:, 0], button_weights, self.g_button_masks
+            )
             for dest, source in zip((self.g_dir, self.g_btn, self.g_log_prob, self.g_cmd), result):
                 dest.copy_(source)
 
@@ -401,8 +479,9 @@ def as_chunks(tensor, chunk_len):
     return tensor.unflatten(0, (-1, chunk_len)).transpose(1, 2).flatten(0, 1)
 
 
-def rollout_value_and_bc(critic, bc_ref, obs, prev_dones, critic_h, bc_h, chunk_len,
-                         critic_initial, values, bc_logits):
+def rollout_value_and_bc(
+    critic, bc_ref, obs, prev_dones, critic_h, bc_h, chunk_len, critic_initial, values, bc_logits
+):
     for chunk, resets in enumerate(prev_dones.split(chunk_len)):
         steps = slice(chunk * chunk_len, (chunk + 1) * chunk_len)
         chunk_obs = tuple(features[steps].transpose(0, 1) for features in obs)
@@ -417,17 +496,42 @@ def rollout_value_and_bc(critic, bc_ref, obs, prev_dones, critic_h, bc_h, chunk_
     return critic_h, bc_h
 
 
-def optimize(args, actor, critic, optimizer, params, obs, actions, old_log_probs,
-             advantages, returns, prev_dones, chunk_initial, bc_logits, kl_coef, button_masks, button_weights):
+def optimize(
+    args,
+    actor,
+    critic,
+    optimizer,
+    params,
+    obs,
+    actions,
+    old_log_probs,
+    advantages,
+    returns,
+    prev_dones,
+    chunk_initial,
+    bc_logits,
+    kl_coef,
+    button_masks,
+    button_weights,
+):
     obs = tuple(as_chunks(features, args.chunk_len) for features in obs)
     dirs, buttons, old_log_probs, advantages, returns, prev_dones = (
-        as_chunks(tensor, args.chunk_len) for tensor in (
-            *actions, old_log_probs, advantages, returns, prev_dones,
+        as_chunks(tensor, args.chunk_len)
+        for tensor in (
+            *actions,
+            old_log_probs,
+            advantages,
+            returns,
+            prev_dones,
         )
     )
     initial = tuple(state.flatten(0, 1) for state in chunk_initial)
     bc_dir_logits, bc_btn_logits = (as_chunks(logits, args.chunk_len) for logits in bc_logits)
-    allowed = allowed_buttons(as_chunks(button_masks, args.chunk_len), button_weights) if button_masks is not None else None
+    allowed = (
+        allowed_buttons(as_chunks(button_masks, args.chunk_len), button_weights)
+        if button_masks is not None
+        else None
+    )
     sums = advantages.new_zeros(5)
     chunk_count = len(advantages)
     for _ in range(args.ppo_epochs):
@@ -443,7 +547,9 @@ def optimize(args, actor, critic, optimizer, params, obs, actions, old_log_probs
             values, _ = critic(*mb_obs, critic_h, resets)
             bc_direction, bc_button = distributions(bc_dir_logits[batch], bc_btn_logits[batch])
             mb_allowed = allowed[batch] if allowed is not None else None
-            log_prob = direction.log_prob(dirs[batch]) + sum_button_terms(button.log_prob(buttons[batch]), mb_allowed)
+            log_prob = direction.log_prob(dirs[batch]) + sum_button_terms(
+                button.log_prob(buttons[batch]), mb_allowed
+            )
             ratio = (log_prob - old_log_probs[batch]).exp()
             clipped = ratio.clamp(1 - args.clip_eps, 1 + args.clip_eps)
             advantage = advantages[batch]
@@ -451,7 +557,8 @@ def optimize(args, actor, critic, optimizer, params, obs, actions, old_log_probs
             value_loss = (values - returns[batch]).square().mean()
             entropy = (direction.entropy() + sum_button_terms(button.entropy(), mb_allowed)).mean()
             kl = (
-                kl_divergence(direction, bc_direction) + sum_button_terms(kl_divergence(button, bc_button), mb_allowed)
+                kl_divergence(direction, bc_direction)
+                + sum_button_terms(kl_divergence(button, bc_button), mb_allowed)
             ).mean()
             loss = policy_loss + args.vf_coef * value_loss - args.ent_coef * entropy + kl_coef * kl
             optimizer.zero_grad(set_to_none=True)
@@ -460,7 +567,9 @@ def optimize(args, actor, critic, optimizer, params, obs, actions, old_log_probs
             optimizer.step()
             idle(args.minibatch_sleep_ms / 1000, advantages.device)
             clip_frac = ((ratio.detach() - 1).abs() > args.clip_eps).float().mean()
-            sums += torch.stack((policy_loss, value_loss, clip_frac, kl, entropy)).detach() * len(batch)
+            sums += torch.stack((policy_loss, value_loss, clip_frac, kl, entropy)).detach() * len(
+                batch
+            )
     return (sums / (args.ppo_epochs * chunk_count)).tolist()
 
 
@@ -473,14 +582,20 @@ def episode_average(episodes, key):
 
 
 def win_rate(episodes):
-    return sum(episode["winner"] == "neural_p1" for episode in episodes) / len(episodes) if episodes else None
+    return (
+        sum(episode["winner"] == "neural_p1" for episode in episodes) / len(episodes)
+        if episodes
+        else None
+    )
 
 
 class OpponentPool:
     def __init__(self, args):
         self.lua_prob = args.lua_prob
         self.difficulties, self.weights = zip(*args.lua_difficulties)
-        self.anchors = tuple(dict.fromkeys(path.resolve(strict=True) for path in args.opponent_pool))
+        self.anchors = tuple(
+            dict.fromkeys(path.resolve(strict=True) for path in args.opponent_pool)
+        )
         self.snapshots = deque(maxlen=args.max_snapshots)
         self.outcomes = {}
         self.rng = random.Random(args.seed)
@@ -506,12 +621,21 @@ class OpponentPool:
 
     def sample(self):
         if not len(self) or self.lua_prob == 1 or self.rng.random() < self.lua_prob:
-            difficulty = self.difficulties[0] if len(self.difficulties) == 1 else self.rng.choices(self.difficulties, self.weights)[0]
+            difficulty = (
+                self.difficulties[0]
+                if len(self.difficulties) == 1
+                else self.rng.choices(self.difficulties, self.weights)[0]
+            )
             return {"type": "lua", "difficulty": difficulty}
         paths = [str(path) for path in (*self.anchors, *self.snapshots)]
         path = self.rng.choices(paths, weights=[self.weight(name) for name in paths])[0]
-        return {"type": "neural", "modelPath": path, "name": path,
-                "temp": self.temp, "btnTemp": self.btn_temp}
+        return {
+            "type": "neural",
+            "modelPath": path,
+            "name": path,
+            "temp": self.temp,
+            "btnTemp": self.btn_temp,
+        }
 
 
 def train(args, checkpoint, actor, critic, bc_ref, workers, device):
@@ -522,10 +646,16 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
     seeds = count(args.seed)
     pool = OpponentPool(args)
     reset = {
-        "cmd": "reset", "singleFrame": True, "maxFrames": args.max_frames,
-        "delay": checkpoint["delay"], "maskPrevInput": checkpoint["mask_prev_input"],
-        "actionRepeat": args.action_repeat, "dmgTakenWeight": args.dmg_taken_weight, "winBonus": args.win_bonus,
+        "cmd": "reset",
+        "singleFrame": True,
+        "maxFrames": args.max_frames,
+        "delay": checkpoint["delay"],
+        "maskPrevInput": checkpoint["mask_prev_input"],
+        "actionRepeat": args.action_repeat,
+        "dmgTakenWeight": args.dmg_taken_weight,
+        "winBonus": args.win_bonus,
     }
+
     def reset_config():
         return {**reset, "seed": next(seeds), "opponent": pool.sample()}
 
@@ -533,8 +663,10 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
     cuda = device.type == "cuda"
     batch = SingleFrameBatch(checkpoint, args.num_envs, pin_memory=cuda)
     shape = (args.rollout_steps, args.num_envs)
-    obs = tuple(torch.empty((args.rollout_steps, *tensor.shape), dtype=tensor.dtype, device=device)
-                for tensor in batch.tensors)
+    obs = tuple(
+        torch.empty((args.rollout_steps, *tensor.shape), dtype=tensor.dtype, device=device)
+        for tensor in batch.tensors
+    )
     dirs = torch.empty(shape, dtype=torch.long, device=device)
     buttons = torch.empty((*shape, 6), device=device)
     button_masks = torch.empty(shape, dtype=torch.uint8, device=device) if args.scheme1 else None
@@ -572,7 +704,10 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
         actor.gru.flatten_parameters()
         for envs in (group_a[1], group_b[1]) if pipeline else (all_envs,):
             runners[envs.start] = CudaGraphActorRunner(
-                actor, tuple(t[envs] for t in batch.tensors), button_weights, args.scheme1,
+                actor,
+                tuple(t[envs] for t in batch.tensors),
+                button_weights,
+                args.scheme1,
             )
     else:
         actor_h = torch.zeros(hidden_shape, device=device)
@@ -602,15 +737,21 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
             runner.graph.replay()
             result = runner.g_dir, runner.g_btn, runner.g_log_prob, runner.g_cmd
         else:
-            dir_logits, btn_logits, next_h = actor(*(tensor.unsqueeze(1) for tensor in step_obs), hidden)
+            dir_logits, btn_logits, next_h = actor(
+                *(tensor.unsqueeze(1) for tensor in step_obs), hidden
+            )
             hidden.copy_(next_h)
-            result = sample_actions_raw(dir_logits[:, 0], btn_logits[:, 0], button_weights, step_masks)
+            result = sample_actions_raw(
+                dir_logits[:, 0], btn_logits[:, 0], button_weights, step_masks
+            )
         step_dirs, step_buttons, log_prob, commands = result
         dirs[step, envs].copy_(step_dirs)
         buttons[step, envs].copy_(step_buttons)
         log_probs[step, envs].copy_(log_prob)
         # The blocking D2H copy also protects the pinned observations from reuse before H2D completes.
-        commands = (runner.cpu_cmd.copy_(commands) if runner is not None else commands.cpu()).numpy()
+        commands = (
+            runner.cpu_cmd.copy_(commands) if runner is not None else commands.cpu()
+        ).numpy()
         infer_sec += time.perf_counter() - infer_start
         return commands
 
@@ -687,8 +828,16 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
             infer_start = time.perf_counter()
             prev_dones_t = torch.as_tensor(prev_dones, device=device)
             critic_h, bc_h = rollout_value_and_bc(
-                critic, bc_ref, obs, prev_dones_t, critic_h, bc_h, args.chunk_len,
-                critic_initial, values, bc_logits,
+                critic,
+                bc_ref,
+                obs,
+                prev_dones_t,
+                critic_h,
+                bc_h,
+                args.chunk_len,
+                critic_initial,
+                values,
+                bc_logits,
             )
             dones_t = torch.as_tensor(dones, device=device)
             final_resets = dones_t[-1].view(1, -1, 1)
@@ -698,8 +847,12 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
             next_obs = tuple(tensor.to(device).unsqueeze(1) for tensor in batch.tensors)
             next_values, _ = critic(*next_obs, critic_h)
             advantages, returns = compute_gae(
-                torch.as_tensor(rewards, device=device), dones_t,
-                values, next_values[:, 0], args.gamma, args.gae_lambda,
+                torch.as_tensor(rewards, device=device),
+                dones_t,
+                values,
+                next_values[:, 0],
+                args.gamma,
+                args.gae_lambda,
             )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -723,9 +876,22 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
 
         optimize_start = time.perf_counter()
         policy_loss, value_loss, clip_frac, kl, entropy = optimize(
-            args, actor, critic, optimizer, params, obs, (dirs, buttons), log_probs,
-            advantages.view(shape), returns.view(shape), prev_dones_t,
-            (actor_initial, critic_initial), bc_logits, kl_coef, button_masks, button_weights,
+            args,
+            actor,
+            critic,
+            optimizer,
+            params,
+            obs,
+            (dirs, buttons),
+            log_probs,
+            advantages.view(shape),
+            returns.view(shape),
+            prev_dones_t,
+            (actor_initial, critic_initial),
+            bc_logits,
+            kl_coef,
+            button_masks,
+            button_weights,
         )
         end = time.perf_counter()
         ppo_sec = end - optimize_start
@@ -737,27 +903,45 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
             pool.add_snapshot(path.resolve())
             print(f"Saved snapshot {path}", flush=True)
         stats = {
-            "update": update, "completedEpisodes": len(completed),
-            "winRate": win_rate(completed), "avgReward": episode_average(completed, "reward"),
+            "update": update,
+            "completedEpisodes": len(completed),
+            "winRate": win_rate(completed),
+            "avgReward": episode_average(completed, "reward"),
             "avgDmgDealt": episode_average(completed, "dmgDealt"),
             "avgDmgTaken": episode_average(completed, "dmgTaken"),
-            "rolloutMeanStepReward": float(rewards.mean()), "rollingEpisodes": len(recent),
-            "rollingWinRate": win_rate(recent), "rollingAvgReward": rolling_reward,
-            "rollingLuaWinRate": win_rate(recent_lua), "rollingLuaAvgReward": lua_reward,
-            "rollingPoolWinRate": win_rate(recent_pool), "rollingPoolAvgReward": pool_reward,
+            "rolloutMeanStepReward": float(rewards.mean()),
+            "rollingEpisodes": len(recent),
+            "rollingWinRate": win_rate(recent),
+            "rollingAvgReward": rolling_reward,
+            "rollingLuaWinRate": win_rate(recent_lua),
+            "rollingLuaAvgReward": lua_reward,
+            "rollingPoolWinRate": win_rate(recent_pool),
+            "rollingPoolAvgReward": pool_reward,
             "poolSize": len(pool),
-            "opponentEpisodes": dict(Counter(
-                (ep.get("difficulty") or "normal") if ep["opponentType"] == "lua" else Path(ep["opponentName"]).stem
-                for ep in completed
-            )),
+            "opponentEpisodes": dict(
+                Counter(
+                    (ep.get("difficulty") or "normal")
+                    if ep["opponentType"] == "lua"
+                    else Path(ep["opponentName"]).stem
+                    for ep in completed
+                )
+            ),
             "rollingAvgDmgDealt": episode_average(recent, "dmgDealt"),
             "rollingAvgDmgTaken": episode_average(recent, "dmgTaken"),
-            "policyLoss": policy_loss, "valueLoss": value_loss, "clipFrac": clip_frac,
-            "kl": kl, "entropy": entropy, "fps": fps, "gameFps": fps * args.action_repeat,
-            "updateSec": update_sec, "rolloutInferSec": infer_sec, "rolloutEnvSec": env_sec,
+            "policyLoss": policy_loss,
+            "valueLoss": value_loss,
+            "clipFrac": clip_frac,
+            "kl": kl,
+            "entropy": entropy,
+            "fps": fps,
+            "gameFps": fps * args.action_repeat,
+            "updateSec": update_sec,
+            "rolloutInferSec": infer_sec,
+            "rolloutEnvSec": env_sec,
             "rolloutJsSimSec": js_sim_sec,
             "rolloutIpcSec": max(0.0, env_sec - js_sim_sec) if js_sim_sec is not None else None,
-            "rolloutResetSec": reset_sec, "ppoUpdateSec": ppo_sec,
+            "rolloutResetSec": reset_sec,
+            "ppoUpdateSec": ppo_sec,
             "otherSec": max(0.0, update_sec - (infer_sec + env_sec + reset_sec + ppo_sec)),
         }
         updates.append(stats)
@@ -770,23 +954,39 @@ def train(args, checkpoint, actor, critic, bc_ref, workers, device):
 
 
 def export_policy(args, checkpoint, actor, path):
-    export_json_weights(actor, path, {
-        **gru_json_metadata(checkpoint, path.stem), "charId": args.p1_char, "actionRepeat": args.action_repeat,
-    })
+    export_json_weights(
+        actor,
+        path,
+        {
+            **gru_json_metadata(checkpoint, path.stem),
+            "charId": args.p1_char,
+            "actionRepeat": args.action_repeat,
+        },
+    )
 
 
 def save_outputs(args, checkpoint, actor, critic, best_state):
     stem = output_stem(args)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    metadata = {key: value for key, value in checkpoint.items() if key not in ("model_state", "critic_state")}
+    metadata = {
+        key: value
+        for key, value in checkpoint.items()
+        if key not in ("model_state", "critic_state")
+    }
 
     def save_checkpoint(name, actor_state, critic_state):
         pt_path = args.out_dir / f"{name}.pt"
         json_path = args.out_dir / f"{name}.json"
-        torch.save({
-            **metadata, "char_id": args.p1_char, "action_repeat": args.action_repeat,
-            "model_state": actor_state, "critic_state": critic_state,
-        }, pt_path)
+        torch.save(
+            {
+                **metadata,
+                "char_id": args.p1_char,
+                "action_repeat": args.action_repeat,
+                "model_state": actor_state,
+                "critic_state": critic_state,
+            },
+            pt_path,
+        )
         export_policy(args, checkpoint, actor, json_path)
         print(f"Saved {json_path}, {pt_path}", flush=True)
 
@@ -808,8 +1008,14 @@ def main():
         raise ValueError("--bc-ckpt must be a GRU checkpoint")
     feature_version = checkpoint.get("feature_version", 1)
     if args.scheme1:
-        if feature_version != 2 or not checkpoint.get("use_action_mask") or checkpoint["delay"] != 0:
-            raise ValueError("--scheme1 requires a V2 GRU BC checkpoint with action masks and zero delay")
+        if (
+            feature_version != 2
+            or not checkpoint.get("use_action_mask")
+            or checkpoint["delay"] != 0
+        ):
+            raise ValueError(
+                "--scheme1 requires a V2 GRU BC checkpoint with action masks and zero delay"
+            )
     elif feature_version != 1 or checkpoint.get("use_action_mask"):
         raise ValueError("Pass --scheme1 with a V2 GRU BC checkpoint")
     if checkpoint.get("char_id", args.p1_char) != args.p1_char:
@@ -829,7 +1035,9 @@ def main():
             resume_meta.setdefault("charId", 5)
             bc_meta.setdefault("charId", 5)
             if resume_meta != bc_meta:
-                raise ValueError("--resume-ckpt and --bc-ckpt must use the same GRU features and vocabulary")
+                raise ValueError(
+                    "--resume-ckpt and --bc-ckpt must use the same GRU features and vocabulary"
+                )
         actor.load_state_dict(resume["model_state"])
         if "critic_state" in resume:
             critic.load_state_dict(resume["critic_state"])
@@ -839,8 +1047,12 @@ def main():
         binary = args.ipc == "binary"
         if binary:
             command = [
-                "node", "ml/rl-env-worker-batch.mjs", str(args.envs_per_worker), str(feature_version),
-                str(checkpoint["self_dim"]), str(checkpoint["env_dim"]),
+                "node",
+                "ml/rl-env-worker-batch.mjs",
+                str(args.envs_per_worker),
+                str(feature_version),
+                str(checkpoint["self_dim"]),
+                str(checkpoint["env_dim"]),
             ]
             if args.explicit_characters:
                 command.extend([str(args.p1_char), str(args.p2_char)])
@@ -850,13 +1062,25 @@ def main():
             options = {"text": True, "encoding": "utf-8", "bufsize": 1}
         for _ in range(args.num_envs // args.envs_per_worker):
             worker = subprocess.Popen(
-                command, cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options,
+                command,
+                cwd=REPO_ROOT,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                **options,
             )
             cleanup.callback(close_binary_worker if binary else close_worker, worker)
             workers.append(worker)
-        group = BinaryWorkerGroup(
-            workers, args.envs_per_worker, checkpoint["self_dim"], checkpoint["env_dim"], args.scheme1,
-        ) if binary else JsonlWorkerGroup(workers)
+        group = (
+            BinaryWorkerGroup(
+                workers,
+                args.envs_per_worker,
+                checkpoint["self_dim"],
+                checkpoint["env_dim"],
+                args.scheme1,
+            )
+            if binary
+            else JsonlWorkerGroup(workers)
+        )
         best_state = train(args, checkpoint, actor, critic, bc_ref, group, device)
     save_outputs(args, checkpoint, actor, critic, best_state)
 

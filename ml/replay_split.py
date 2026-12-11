@@ -1,3 +1,5 @@
+# 链路 2｜将录像按 set 分入训练集或验证集，同组的回合和视角共享分区。
+# 先排序去重再按种子打乱；验证集取约五分之一，至少保留一组。
 """Assign complete replay sets to the same train/validation fold."""
 
 import json

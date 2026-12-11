@@ -1,19 +1,26 @@
-import {rewardIndex} from './behavior-telemetry.mjs';
-import {recoveryLeft} from './combat-recovery.mjs';
-import {crush, guard, hitstun, spellWindows} from './youmu-combat-audit.mjs';
-import ledgerSpec from './normal-reward-table.json' with {type:'json'};
+// 链路 4 · 命名奖励账本。rival_normal_v3_3 和 clean_v2 共用 normal-reward-table.json 的系数与上限；clean_v2 要求学习方为妖梦。
+// 每帧从引擎事件和双方状态记账，take 取走本次增量，ledger 保留整局明细。
+import { rewardIndex } from './behavior-telemetry.mjs';
+import { recoveryLeft } from './combat-recovery.mjs';
+import { crush, guard, hitstun, spellWindows } from './youmu-combat-audit.mjs';
+import ledgerSpec from './normal-reward-table.json' with { type: 'json' };
 
 export const rewardProfiles = Object.freeze(['legacy', 'rival_normal_v3_3', 'clean_v2']);
 // Coefficients are from the point of view of the actor dealing the event.
 // HP and match outcomes are naturally limited by the match.
-export const normalRewardTable = Object.freeze(Object.fromEntries(Object.entries(ledgerSpec).map(
-  ([key, spec]) => [key, Object.freeze([spec.coefficient, spec.capPerSide ?? Infinity])],
-)));
+export const normalRewardTable = Object.freeze(
+  Object.fromEntries(
+    Object.entries(ledgerSpec).map(([key, spec]) => [
+      key,
+      Object.freeze([spec.coefficient, spec.capPerSide ?? Infinity]),
+    ]),
+  ),
+);
 
-const attacking = id => id >= 300 && id < 690;
-const damageState = id => id >= 50 && id < 150;
-const downed = id => [88, 89, 96, 97, 98, 197, 198, 199].includes(id);
-const signed = n => n << 16 >> 16;
+const attacking = (id) => id >= 300 && id < 690;
+const damageState = (id) => id >= 50 && id < 150;
+const downed = (id) => [88, 89, 96, 97, 98, 197, 198, 199].includes(id);
+const signed = (n) => (n << 16) >> 16;
 const wireName = (term, own) => {
   if (term === 'damage') return own ? 'damageDealt' : 'damageTaken';
   if (term === 'match') return 'winBonus';
@@ -24,16 +31,25 @@ const wireName = (term, own) => {
 };
 
 export function normalMatchReward(profile, side, data, initial, snapshot, observer) {
-  if (profile === 'legacy' || !rewardProfiles.includes(profile)) throw Error('Expected a named normal reward profile');
-  if (profile === 'clean_v2' && initial.players[side].characterId !== 5) throw Error('clean_v2 requires Youmu as learner');
-  const ledger = Object.fromEntries(Object.keys(normalRewardTable).map(key => [key,
-    [0, 1].map(() => ({raw: 0, credited: 0, signed: 0}))]));
-  const totals = Object.fromEntries(Object.keys(normalRewardTable).map(k => [k, 0]));
-  let reward = 0, matchClosed = false;
+  if (profile === 'legacy' || !rewardProfiles.includes(profile))
+    throw Error('Expected a named normal reward profile');
+  if (profile === 'clean_v2' && initial.players[side].characterId !== 5)
+    throw Error('clean_v2 requires Youmu as learner');
+  const ledger = Object.fromEntries(
+    Object.keys(normalRewardTable).map((key) => [
+      key,
+      [0, 1].map(() => ({ raw: 0, credited: 0, signed: 0 })),
+    ]),
+  );
+  const totals = Object.fromEntries(Object.keys(normalRewardTable).map((k) => [k, 0]));
+  let reward = 0,
+    matchClosed = false;
   function add(term, actor, amount = 1) {
     if (ledgerSpec[term].profile && ledgerSpec[term].profile !== profile) return;
-    const own = side === actor, record = ledger[term][own ? 0 : 1];
+    const own = side === actor,
+      record = ledger[term][own ? 0 : 1];
     const [coefficient, cap] = normalRewardTable[term];
+    // 双方分别消耗各自的额度。raw 记原始量，credited 记限额内的量，signed 记换算到学习方视角的奖励。
     const units = Math.min(amount, cap - record.credited);
     const delta = (own ? 1 : -1) * units * coefficient;
     record.raw += amount;
@@ -44,79 +60,138 @@ export function normalMatchReward(profile, side, data, initial, snapshot, observ
     reward += delta;
     if (observer?.active) observer.reward(rewardIndex[wireName(term, own)], delta);
   }
-  const moves = [null, null], combos = [null, null], victimOfHit = [null, null];
-  const startedCombo = i => ({limit: signed(initial.players[1-i].realLimit) >= 100, attempted: false, knockedDown: false});
-  for (const i of [0, 1]) if (initial.players[i].comboCount > 0 && hitstun(initial.players[1-i].actionId)) {
-    combos[i] = startedCombo(i);
-  }
+  const moves = [null, null],
+    combos = [null, null],
+    victimOfHit = [null, null];
+  const startedCombo = (i) => ({
+    limit: signed(initial.players[1 - i].realLimit) >= 100,
+    attempted: false,
+    knockedDown: false,
+  });
+  for (const i of [0, 1])
+    if (initial.players[i].comboCount > 0 && hitstun(initial.players[1 - i].actionId)) {
+      combos[i] = startedCombo(i);
+    }
   let spells;
   if (profile === 'clean_v2') {
-    spells = spellWindows(side, (id, char) => char === 5 && (id === 603 || id === 604),
-      cast => { cast.confirmed ||= Boolean(moves[1-side]?.blockedDP); },
+    spells = spellWindows(
+      side,
+      (id, char) => char === 5 && (id === 603 || id === 604),
+      (cast) => {
+        cast.confirmed ||= Boolean(moves[1 - side]?.blockedDP);
+      },
       (cast, unresolved) => {
-        if (!unresolved && !cast.confirmed && !cast.damageContact && !cast.blocked && !cast.chip && !cast.guardCrush) {
+        if (
+          !unresolved &&
+          !cast.confirmed &&
+          !cast.damageContact &&
+          !cast.blocked &&
+          !cast.chip &&
+          !cast.guardCrush
+        ) {
           add('rawSpellWhiff', side);
         }
-      }, data);
+      },
+      data,
+    );
   }
   function beginMove(i, p, q, restored = false) {
     const dp = p.characterId === 5 && p.actionId === 521;
-    const m = {id: p.actionId, elapsed: p.currentFrame, released: false, window: false, paid: false,
-      comboDP: dp && hitstun(q.actionId), blockedDP: dp && restored && snapshot?.tag === 'blocked_623c'};
+    const m = {
+      id: p.actionId,
+      elapsed: p.currentFrame,
+      released: false,
+      window: false,
+      paid: false,
+      comboDP: dp && hitstun(q.actionId),
+      blockedDP: dp && restored && snapshot?.tag === 'blocked_623c',
+    };
     moves[i] = m;
     return m;
   }
   function witnessTail(i, p, q) {
     let m = moves[i];
-    if (!attacking(p.actionId)) { moves[i] = null; return; }
-    if (!m || m.id !== p.actionId || p.currentFrame < m.elapsed && p.sequenceId === 0) m = beginMove(i, p, q);
+    if (!attacking(p.actionId)) {
+      moves[i] = null;
+      return;
+    }
+    if (!m || m.id !== p.actionId || (p.currentFrame < m.elapsed && p.sequenceId === 0))
+      m = beginMove(i, p, q);
     m.elapsed = p.currentFrame;
     if (m.paid) return;
     const poses = data?.actionSequences(p.characterId, p.actionId).sequences[p.sequenceId]?.poses;
     const pose = poses?.[p.poseId];
     if (!pose) return;
-    m.released ||= Boolean(pose.hitBoxes.length) || p.characterId === 6 &&
-      (p.actionId === 564 || p.actionId === 560 && p.sequenceId === 5);
+    m.released ||=
+      Boolean(pose.hitBoxes.length) ||
+      (p.characterId === 6 && (p.actionId === 564 || (p.actionId === 560 && p.sequenceId === 5)));
     // An observed positive-damage hit is the feasibility witness. Once the
     // opportunity is open, it remains eligible down to the last recovery tick.
     const left = recoveryLeft(poses, p.poseId, p.poseFrame, m.released);
     if (!left) m.window = false;
-    else if (left >= 15 && !q.hitstop && !damageState(q.actionId) && !guard(q.actionId) && !p.hitstop) m.window = true;
+    else if (
+      left >= 15 &&
+      !q.hitstop &&
+      !damageState(q.actionId) &&
+      !guard(q.actionId) &&
+      !p.hitstop
+    )
+      m.window = true;
   }
-  if (snapshot) for (const i of [0, 1]) {
-    const p = initial.players[i], q = initial.players[1-i];
-    if (!attacking(p.actionId)) continue;
-    const m = beginMove(i, p, q, true);
-    const poses = data?.actionSequences(p.characterId, p.actionId).sequences[p.sequenceId]?.poses;
-    m.released = Boolean(poses?.slice(0, p.poseId).some(pose => pose.hitBoxes.length)) ||
-      snapshot.category === 'punish' && i !== side;
-  }
+  if (snapshot)
+    for (const i of [0, 1]) {
+      const p = initial.players[i],
+        q = initial.players[1 - i];
+      if (!attacking(p.actionId)) continue;
+      const m = beginMove(i, p, q, true);
+      const poses = data?.actionSequences(p.characterId, p.actionId).sequences[p.sequenceId]?.poses;
+      m.released =
+        Boolean(poses?.slice(0, p.poseId).some((pose) => pose.hitBoxes.length)) ||
+        (snapshot.category === 'punish' && i !== side);
+    }
   function closeCombo(i, victim, censored) {
     const combo = combos[i];
-    if (combo?.attempted && !combo.limit && !combo.knockedDown && !censored && victim.hp > 0) add('comboDrop', i);
+    if (combo?.attempted && !combo.limit && !combo.knockedDown && !censored && victim.hp > 0)
+      add('comboDrop', i);
     combos[i] = null;
   }
   return {
-    ledger, totals,
+    ledger,
+    totals,
     before(state) {
-      for (const i of [0, 1]) witnessTail(i, state.players[i], state.players[1-i]);
+      for (const i of [0, 1]) witnessTail(i, state.players[i], state.players[1 - i]);
       victimOfHit.fill(null);
     },
     event(e, state) {
       spells?.event(e);
-      const i = e.side, other = 1-i;
-      const p = state.players[i], q = state.players[other];
+      const i = e.side,
+        other = 1 - i;
+      const p = state.players[i],
+        q = state.players[other];
       switch (e.kind) {
-        case 'counterHit': add('counterHit', i); break;
-        case 'guardCrush': add('guardCrush', other); break;
-        case 'spiritBlocked': if (e.amount > 0) add('spiritDamage', other, e.amount); break;
+        case 'counterHit':
+          add('counterHit', i);
+          break;
+        case 'guardCrush':
+          add('guardCrush', other);
+          break;
+        case 'spiritBlocked':
+          if (e.amount > 0) add('spiritDamage', other, e.amount);
+          break;
         case 'spawn':
           if (!e.spawner && moves[i]?.id === e.actionId) moves[i].released = true;
           break;
         case 'blockedContact': {
           const m = moves[other];
-          if (!e.object && q.characterId === 5 && q.actionId === 521 && e.actionId === 521 &&
-              m?.id === 521 && !m.comboDP) m.blockedDP = true;
+          if (
+            !e.object &&
+            q.characterId === 5 &&
+            q.actionId === 521 &&
+            e.actionId === 521 &&
+            m?.id === 521 &&
+            !m.comboDP
+          )
+            m.blockedDP = true;
           break;
         }
         case 'hit':
@@ -128,12 +203,19 @@ export function normalMatchReward(profile, side, data, initial, snapshot, observ
         case 'comboHit': {
           if (!(e.amount > 0)) break;
           const target = moves[other];
-          if (target && !target.paid && target.id === victimOfHit[i] && (target.window || target.blockedDP)) {
-            add('punish', i); target.paid = true;
+          if (
+            target &&
+            !target.paid &&
+            target.id === victimOfHit[i] &&
+            (target.window || target.blockedDP)
+          ) {
+            add('punish', i);
+            target.paid = true;
           }
           victimOfHit[i] = null;
-          if (moves[i]?.id === 521 && p.characterId === 5 && !moves[i].blockedDP) moves[i].comboDP = true;
-          const combo = combos[i] ??= {limit: false, attempted: false, knockedDown: false};
+          if (moves[i]?.id === 521 && p.characterId === 5 && !moves[i].blockedDP)
+            moves[i].comboDP = true;
+          const combo = (combos[i] ??= { limit: false, attempted: false, knockedDown: false });
           combo.attempted = false;
           combo.crossed ||= signed(q.realLimit) >= 100;
           break;
@@ -142,34 +224,63 @@ export function normalMatchReward(profile, side, data, initial, snapshot, observ
     },
     frame(before, after, roundEnd, terminal = roundEnd) {
       for (const i of [0, 1]) {
-        const p = after.players[i], old = before.players[i], q = after.players[1-i], foe = before.players[1-i];
+        const p = after.players[i],
+          old = before.players[i],
+          q = after.players[1 - i],
+          foe = before.players[1 - i];
         const hpLost = old.hp - p.hp;
         // HP recovery in fighting frames is signed as an inverse damage event.
-        if (hpLost) add('damage', 1-i, hpLost);
+        if (hpLost) add('damage', 1 - i, hpLost);
         const combo = combos[i];
         if (!combo) continue;
-        const entered = p.actionId !== old.actionId || p.currentFrame < old.currentFrame && p.sequenceId === 0;
-        if (entered && attacking(p.actionId) && hitstun(foe.actionId) && hitstun(q.actionId) &&
-            p.currentFrame <= 1 && p.comboCount === old.comboCount) combo.attempted = true;
+        const entered =
+          p.actionId !== old.actionId || (p.currentFrame < old.currentFrame && p.sequenceId === 0);
+        if (
+          entered &&
+          attacking(p.actionId) &&
+          hitstun(foe.actionId) &&
+          hitstun(q.actionId) &&
+          p.currentFrame <= 1 &&
+          p.comboCount === old.comboCount
+        )
+          combo.attempted = true;
         combo.knockedDown ||= downed(q.actionId) || downed(foe.actionId);
-        if (!combo.limit && (combo.crossed || signed(q.realLimit) >= 100) && damageState(q.actionId)) {
-          combo.limit = true; add('limit100', i);
+        if (
+          !combo.limit &&
+          (combo.crossed || signed(q.realLimit) >= 100) &&
+          damageState(q.actionId)
+        ) {
+          combo.limit = true;
+          add('limit100', i);
         }
         if (terminal || !damageState(q.actionId)) closeCombo(i, q, terminal);
       }
-      const own = before.players[side], enemy = before.players[1-side];
-      if (profile === 'clean_v2' && own.actionId === 214 && signed(own.spirit) <= 200 && !damageState(enemy.actionId)) {
+      const own = before.players[side],
+        enemy = before.players[1 - side];
+      if (
+        profile === 'clean_v2' &&
+        own.actionId === 214 &&
+        signed(own.spirit) <= 200 &&
+        !damageState(enemy.actionId)
+      ) {
         add('lowSpiritFlight', side);
       }
       spells?.frame(before, after, terminal);
-      if (roundEnd) { moves.fill(null); combos.fill(null); }
+      if (roundEnd) {
+        moves.fill(null);
+        combos.fill(null);
+      }
     },
+    // 只有完整对战结束、双方得分不同且从常规开局开始时才计胜负项；快照或截断仍保留逐帧奖励。
     finishMatch(complete, score) {
-      if (!matchClosed && complete && !snapshot && score[0] !== score[1]) add('match', Number(score[1] > score[0]));
+      if (!matchClosed && complete && !snapshot && score[0] !== score[1])
+        add('match', Number(score[1] > score[0]));
       matchClosed = true;
     },
     take() {
-      const amount = reward; reward = 0; return amount;
+      const amount = reward;
+      reward = 0;
+      return amount;
     },
   };
 }

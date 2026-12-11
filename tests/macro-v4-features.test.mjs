@@ -1,14 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { advance, loadMatchData, startMatch } from '../battle/engine.mjs';
-import { _K as managedObjects, Ip as objectAnimation, Eb as context, sa as setAction,
-  D as writePlayerI16, ba as weatherOffset } from '../battle/game-rules.mjs';
-import { B, C, D, RIGHT, CARD_EMBED_VOCAB, HAND_SLOTS, MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM,
-  MACRO_V4_SELF_DIM, MACRO_V4_ENV_DIM, canScheduleCardCycle, extractHandCardTokens,
-  extractSelfFeaturesV2, macroEnvFeatures } from '../ml/features.mjs';
+import {
+  _K as managedObjects,
+  Ip as objectAnimation,
+  Eb as context,
+  sa as setAction,
+  D as writePlayerI16,
+  ba as weatherOffset,
+} from '../battle/game-rules.mjs';
+import {
+  B,
+  C,
+  D,
+  RIGHT,
+  CARD_EMBED_VOCAB,
+  HAND_SLOTS,
+  MACRO_V3_SELF_DIM,
+  MACRO_V3_ENV_DIM,
+  MACRO_V4_SELF_DIM,
+  MACRO_V4_ENV_DIM,
+  canScheduleCardCycle,
+  extractHandCardTokens,
+  extractSelfFeaturesV2,
+  macroEnvFeatures,
+} from '../ml/features.mjs';
 import { extractMacroExtraFeatures } from '../ml/macros.mjs';
 
-const YOUMU = 5, SAKUYA = 2, REIMU = 0;
+const YOUMU = 5,
+  SAKUYA = 2,
+  REIMU = 0;
 const data = await loadMatchData([YOUMU, SAKUYA, REIMU]);
 const match = (opponent) => startMatch(data, YOUMU, 7, 14, opponent);
 const tick = (state, p1 = 0, p2 = 0) => advance(state, p1, p2, data, {});
@@ -19,7 +40,12 @@ const countFeature = (count) => Math.fround(Math.log1p(count) / Math.log1p(24));
 test('V4 preserves feature prefixes and encodes ordered hand slots and readiness', () => {
   const state = match(SAKUYA);
   const player = state.players[0];
-  player.hand.cards = [{ id: 0, cost: 1 }, { id: 100, cost: 1 }, { id: 203, cost: 5 }, { id: 202, cost: 4 }];
+  player.hand.cards = [
+    { id: 0, cost: 1 },
+    { id: 100, cost: 1 },
+    { id: 203, cost: 5 },
+    { id: 202, cost: 4 },
+  ];
   state.players[1].hand.cards = [null, { id: 255 }, { id: 256 }, { id: -1 }, { id: 100.5 }];
   const { selfCards, oppCards } = extractHandCardTokens(state, 0);
   assert.equal(CARD_EMBED_VOCAB, 257);
@@ -28,8 +54,14 @@ test('V4 preserves feature prefixes and encodes ordered hand slots and readiness
   assert.deepEqual(oppCards, new Uint16Array([0, 256, 0, 0, 0]));
   assert.deepEqual(extractHandCardTokens(state, 1), { selfCards: oppCards, oppCards: selfCards });
 
-  const selfV3 = [...extractSelfFeaturesV2(state, 0), ...extractMacroExtraFeatures(state, 0, { v3: true, data })];
-  const selfV4 = () => [...extractSelfFeaturesV2(state, 0), ...extractMacroExtraFeatures(state, 0, { v4: true, data })];
+  const selfV3 = [
+    ...extractSelfFeaturesV2(state, 0),
+    ...extractMacroExtraFeatures(state, 0, { v3: true, data }),
+  ];
+  const selfV4 = () => [
+    ...extractSelfFeaturesV2(state, 0),
+    ...extractMacroExtraFeatures(state, 0, { v4: true, data }),
+  ];
   const self = selfV4();
   assert.equal(self.length, MACRO_V4_SELF_DIM);
   assert.equal(self.length, 138);
@@ -51,7 +83,10 @@ test('V4 preserves feature prefixes and encodes ordered hand slots and readiness
   const env = envV4(state);
   assert.equal(env.length, 190);
   assert.ok(env.every(Number.isFinite));
-  assert.deepEqual(env.slice(0, MACRO_V3_ENV_DIM), macroEnvFeatures(state, 0, MACRO_V3_ENV_DIM, data));
+  assert.deepEqual(
+    env.slice(0, MACRO_V3_ENV_DIM),
+    macroEnvFeatures(state, 0, MACRO_V3_ENV_DIM, data),
+  );
 });
 
 test('live Sakuya needles group by action and leave a slot for the higher priority C shots', () => {
@@ -63,7 +98,8 @@ test('live Sakuya needles group by action and leave a slot for the higher priori
     state = tick(state, 0, frame === 1 ? B : frame >= 37 && frame % 2 === 1 ? C : 0);
   }
   const env = envV4(state);
-  const cShot = env.slice(102, 114), bNeedles = env.slice(114, 126);
+  const cShot = env.slice(102, 114),
+    bNeedles = env.slice(114, 126);
   assert.equal(cShot[0], 1);
   assert.equal(bNeedles[0], 1);
   assert.equal(cShot[1], countFeature(7));
@@ -75,8 +111,8 @@ test('live Sakuya needles group by action and leave a slot for the higher priori
   assert.equal(bNeedles[7], (10 + 1) / 32);
   assert.equal(bNeedles[8], 0);
   assert.equal(bNeedles[9], Math.fround(100 / 1000));
-  assert.ok(env.slice(126, ownStart).every(value => value === 0));
-  assert.ok(env.slice(ownStart).every(value => value === 0));
+  assert.ok(env.slice(126, ownStart).every((value) => value === 0));
+  assert.ok(env.slice(ownStart).every((value) => value === 0));
 
   const own = envV4(state, 1).slice(ownStart);
   assert.equal(own[1], cShot[1]);
@@ -93,10 +129,13 @@ test('spent needles disappear from V4 clusters on the frame they clash or are gr
     { word: D | RIGHT, frame: 20, type: 6, before: 3, after: 0 },
   ]) {
     let state = match(SAKUYA);
-    for (let i = 1; i < frame; i++) state = tick(state, i === 1 || type === 6 ? word : 0, i === 1 ? B : 0);
+    for (let i = 1; i < frame; i++)
+      state = tick(state, i === 1 || type === 6 ? word : 0, i === 1 ? B : 0);
     assert.equal(envV4(state)[103], countFeature(before));
     state = tick(state, type === 6 ? word : 0);
-    const spent = managedObjects(state.objectManagers[1]).filter(o => o.actionId === 800 && o.collisionType === type);
+    const spent = managedObjects(state.objectManagers[1]).filter(
+      (o) => o.actionId === 800 && o.collisionType === type,
+    );
     assert.equal(spent.length, before - after);
     assert.equal(envV4(state)[103], countFeature(after));
   }
@@ -106,7 +145,7 @@ test('ungrazeable projectile clusters read the currently active engine pose', ()
   let state = match(REIMU);
   setAction(context(state, data, {}), state.players[1], 571);
   for (let i = 0; i < 38; i++) state = tick(state);
-  const attack = managedObjects(state.objectManagers[1]).find(o => o.actionId === 827);
+  const attack = managedObjects(state.objectManagers[1]).find((o) => o.actionId === 827);
   const { frame } = objectAnimation({ state, data }, attack);
   assert.ok(frame.attackBoxes.length > 0);
   assert.equal(frame.attackFlags.grazable, false);

@@ -20,11 +20,14 @@ class PinnedBatchesTest(unittest.TestCase):
         self.data = Dataset.__new__(Dataset)
         self.data.tensors = None
         self.data.arrays = (
-            rng.random((rows, 4), dtype=np.float32), rng.random((rows, 3), dtype=np.float32),
+            rng.random((rows, 4), dtype=np.float32),
+            rng.random((rows, 3), dtype=np.float32),
             *(rng.integers(0, 4, rows) for _ in range(2)),
-            rng.integers(0, MACROS, rows), rng.integers(0, len(DELAYS), rows),
-            np.ones((rows, MACROS), np.uint8), np.full(rows, 63, np.uint8),
-            *(rng.random(rows) > .2 for _ in range(3)),
+            rng.integers(0, MACROS, rows),
+            rng.integers(0, len(DELAYS), rows),
+            np.ones((rows, MACROS), np.uint8),
+            np.full(rows, 63, np.uint8),
+            *(rng.random(rows) > 0.2 for _ in range(3)),
             *(rng.integers(0, 257, (rows, 5), dtype=np.int32) for _ in range(2)),
         )
 
@@ -34,7 +37,10 @@ class PinnedBatchesTest(unittest.TestCase):
         shifts = torch.arange(len(DELAYS), device=self.device)
         self.args.pin_memory = False
         expected = [
-            (tuple(t.cpu() for t in batch), combined_loss(get_losses(model, batch, shifts)[0], .5).item())
+            (
+                tuple(t.cpu() for t in batch),
+                combined_loss(get_losses(model, batch, shifts)[0], 0.5).item(),
+            )
             for batch in self.data.batches(self.windows, self.args, self.device)
         ]
         self.args.pin_memory = True
@@ -46,14 +52,19 @@ class PinnedBatchesTest(unittest.TestCase):
             for batch, (expected_batch, expected_loss) in zip(batches, expected, strict=True):
                 for actual, want in zip(batch, expected_batch, strict=True):
                     torch.testing.assert_close(actual.cpu(), want, rtol=0, atol=0)
-                loss = combined_loss(get_losses(model, batch, shifts)[0], .5).item()
+                loss = combined_loss(get_losses(model, batch, shifts)[0], 0.5).item()
                 self.assertAlmostEqual(loss, expected_loss, delta=1e-5)
 
         # Stress full training-sized slots across multiple reuses.
         self.args.batch_size, self.args.seq_len = 64, 64
-        self.data.arrays = (np.zeros((64, 138), np.float32), np.zeros((64, 190), np.float32),
-                            *self.data.arrays[2:])
-        for batch in self.data.batches(np.tile([[0, 64]], (64 * 16 + 3, 1)), self.args, self.device):
+        self.data.arrays = (
+            np.zeros((64, 138), np.float32),
+            np.zeros((64, 190), np.float32),
+            *self.data.arrays[2:],
+        )
+        for batch in self.data.batches(
+            np.tile([[0, 64]], (64 * 16 + 3, 1)), self.args, self.device
+        ):
             value = batch[0].sum()
         self.assertEqual(value.item(), 0)
         self.assertLess(torch.cuda.max_memory_allocated(self.device), 250_000_000)
@@ -86,10 +97,15 @@ class PinnedBatchesTest(unittest.TestCase):
             self.data.metadata.update({f"{side}_mean": mean, f"{side}_std": std})
             normalized.append((array - mean) / std)
         self.data.arrays = (*normalized, *original[2:])
-        expected = [tuple(t.cpu() for t in batch[:2]) for batch in self.data.batches(self.windows, self.args, self.device)]
+        expected = [
+            tuple(t.cpu() for t in batch[:2])
+            for batch in self.data.batches(self.windows, self.args, self.device)
+        ]
         self.data.arrays = original
         self.data.mmap_features = True
-        for batch, want in zip(self.data.batches(self.windows, self.args, self.device), expected, strict=True):
+        for batch, want in zip(
+            self.data.batches(self.windows, self.args, self.device), expected, strict=True
+        ):
             for actual, reference in zip(batch[:2], want):
                 torch.testing.assert_close(actual.cpu(), reference, rtol=1e-6, atol=1e-6)
 

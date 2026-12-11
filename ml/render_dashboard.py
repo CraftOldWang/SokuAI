@@ -1,3 +1,4 @@
+# 链路 4 · 静态训练报告。render_dashboard 将 PPO 指标与可选的 Lua 评估渲染为独立 HTML，可内嵌多次训练结果供切换。
 """Render PPO metrics and optional Lua arena benchmarks into a standalone HTML file."""
 
 import argparse
@@ -26,8 +27,15 @@ def read_metrics(path):
     if not journal.is_file():
         return metrics
 
-    latest = max((row["update"] for row in metrics["updates"]
-                  if isinstance(row, dict) and type(row.get("update")) is int), default=-math.inf)
+    latest = max(
+        (
+            row["update"]
+            for row in metrics["updates"]
+            if isinstance(row, dict) and type(row.get("update")) is int
+        ),
+        default=-math.inf,
+    )
+    # 以 JSON 快照的最新 update 为界，从 JSONL 补入更晚的记录，按更新号去重排序；遇到正在追加的残缺尾行就停读。
     newer = {}
     try:
         with journal.open("rb") as stream:
@@ -38,7 +46,11 @@ def read_metrics(path):
                     if not line.endswith(b"\n"):
                         break  # An append may still be in progress.
                     raise
-                if isinstance(row, dict) and type(row.get("update")) is int and row["update"] > latest:
+                if (
+                    isinstance(row, dict)
+                    and type(row.get("update")) is int
+                    and row["update"] > latest
+                ):
                     newer[row["update"]] = row
     except FileNotFoundError:
         return metrics  # The trainer may reset the journal when resuming.
@@ -73,7 +85,11 @@ def display_elapsed(seconds):
 def training_timing(metrics):
     updates = metrics["updates"]
     durations = [row.get("updateSec") for row in updates]
-    durations = [value for value in durations if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0]
+    durations = [
+        value
+        for value in durations
+        if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+    ]
     update_total = sum(durations) if durations else None
     elapsed = metrics.get("elapsedSeconds")
     if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0:
@@ -99,48 +115,93 @@ def summary_cards(metrics):
         ("Total Updates", str(len(updates)), ""),
         ("Total Elapsed Time", elapsed_label, '<span lang="zh-CN">总耗时</span>'),
         ("Avg Update Time", average_label, '<span lang="zh-CN">平均每轮耗时</span>'),
-        ("Trainer-selected Update", display(metrics.get("selectedUpdate")), "Selection recorded in training metrics"),
+        (
+            "Trainer-selected Update",
+            display(metrics.get("selectedUpdate")),
+            "Selection recorded in training metrics",
+        ),
     ]
-    if metrics.get("macroSchema") and all(isinstance(metrics.get(k), int) for k in ("selfDim", "envDim")):
-        cards.append(("Observation schema", html.escape(metrics["macroSchema"]),
-                      f'{int(metrics["selfDim"])} self / {int(metrics["envDim"])} environment'))
+    if metrics.get("macroSchema") and all(
+        isinstance(metrics.get(k), int) for k in ("selfDim", "envDim")
+    ):
+        cards.append(
+            (
+                "Observation schema",
+                html.escape(metrics["macroSchema"]),
+                f"{int(metrics['selfDim'])} self / {int(metrics['envDim'])} environment",
+            )
+        )
     rolling_metrics = [
         ("Rolling Win Rate", "rollingWinRate", max, True),
     ]
-    for title, key in (("对 Lua AI 胜率", "rollingLuaWinRate"), ("对对手池胜率", "rollingPoolWinRate")):
+    for title, key in (
+        ("对 Lua AI 胜率", "rollingLuaWinRate"),
+        ("对对手池胜率", "rollingPoolWinRate"),
+    ):
         if any(row.get(key) is not None for row in updates):
             rolling_metrics.append((title, key, max, True))
-    rolling_metrics.extend((
-        ("Rolling Avg Damage Dealt", "rollingAvgDmgDealt", max, False),
-        ("Rolling Avg Damage Taken", "rollingAvgDmgTaken", min, False),
-    ))
+    rolling_metrics.extend(
+        (
+            ("Rolling Avg Damage Dealt", "rollingAvgDmgDealt", max, False),
+            ("Rolling Avg Damage Taken", "rollingAvgDmgTaken", min, False),
+        )
+    )
     for title, key, best, percent in rolling_metrics:
         values = [row[key] for row in updates if row.get(key) is not None]
-        cards.append((
-            title,
-            display(latest.get(key), percent),
-            f"Latest · Best {display(best(values, default=None), percent)}",
-        ))
+        cards.append(
+            (
+                title,
+                display(latest.get(key), percent),
+                f"Latest · Best {display(best(values, default=None), percent)}",
+            )
+        )
     macro = metrics.get("arch") == "gru_macro"
-    cards.extend((
-        ("Final KL vs BC", display(latest.get("kl")), "Last recorded update"),
-        ("Mean macro steps/s" if macro else "Mean FPS", display(sum(fps) / len(fps) if fps else None), "Across recorded updates"),
-    ))
-    for label, key in (("Approximate PPO KL", "approxKl"), ("Explained variance", "explainedVariance"),
-                       ("Mean gradient norm", "gradNorm")):
+    cards.extend(
+        (
+            ("Final KL vs BC", display(latest.get("kl")), "Last recorded update"),
+            (
+                "Mean macro steps/s" if macro else "Mean FPS",
+                display(sum(fps) / len(fps) if fps else None),
+                "Across recorded updates",
+            ),
+        )
+    )
+    for label, key in (
+        ("Approximate PPO KL", "approxKl"),
+        ("Explained variance", "explainedVariance"),
+        ("Mean gradient norm", "gradNorm"),
+    ):
         if any(row.get(key) is not None for row in updates):
             cards.append((label, display(latest.get(key)), "Last recorded update"))
     if grpo := latest.get("grpo"):
-        cards.append(("GRPO groups", display(grpo.get("groups")), f"{grpo['trajectories']} trajectories in the last update"))
-        cards.append(("GRPO mean return", display(grpo.get("meanReturn")),
-                      f"Best {display(grpo.get('bestReturn'))} · Zero variance {display(grpo.get('zeroVarFrac'), True)}"))
+        cards.append(
+            (
+                "GRPO groups",
+                display(grpo.get("groups")),
+                f"{grpo['trajectories']} trajectories in the last update",
+            )
+        )
+        cards.append(
+            (
+                "GRPO mean return",
+                display(grpo.get("meanReturn")),
+                f"Best {display(grpo.get('bestReturn'))} · Zero variance {display(grpo.get('zeroVarFrac'), True)}",
+            )
+        )
     if macro:
         frames = sum(row.get("gameFrames", 0) for row in updates)
-        cards.append(("Game frames/s", display(frames / update_total if update_total else None),
-                      "Engine frames across all environments"))
+        cards.append(
+            (
+                "Game frames/s",
+                display(frames / update_total if update_total else None),
+                "Engine frames across all environments",
+            )
+        )
         for difficulty, rate in latest.get("rollingLuaDifficultyWinRate", {}).items():
             count = latest.get("rollingLuaDifficultyEpisodes", {}).get(difficulty, 0)
-            cards.append((f"Lua {html.escape(difficulty)}", display(rate, True), f"Last {count} rounds"))
+            cards.append(
+                (f"Lua {html.escape(difficulty)}", display(rate, True), f"Last {count} rounds")
+            )
     return "\n".join(
         f'<div class="card"><h2>{title}</h2><strong>{value}</strong><small>{detail}</small></div>'
         for title, value, detail in cards
@@ -153,7 +214,9 @@ def benchmark_table(evaluations):
 
     def wins(result):
         count, matches = result.get("wins"), result.get("matches")
-        return f"{count} / {matches}" if count is not None and matches is not None else display(count)
+        return (
+            f"{count} / {matches}" if count is not None and matches is not None else display(count)
+        )
 
     rows = [("Wins", [wins(result) for result in evaluations.values()])]
     for label, key in (
@@ -164,12 +227,20 @@ def benchmark_table(evaluations):
         ("Distinct Actions", "totalDistinctActions"),
     ):
         rows.append((label, [display(result.get(key)) for result in evaluations.values()]))
-    for label, key in (("Avg Net Damage", "avgNetDamage"), ("KOs", "koDealt"), ("KOs Suffered", "koTaken"),
-                       ("2C → 623C", "twoCTo623C"), ("2C → High Jump", "twoCToJump")):
+    for label, key in (
+        ("Avg Net Damage", "avgNetDamage"),
+        ("KOs", "koDealt"),
+        ("KOs Suffered", "koTaken"),
+        ("2C → 623C", "twoCTo623C"),
+        ("2C → High Jump", "twoCToJump"),
+    ):
         if any(key in result for result in evaluations.values()):
             rows.append((label, [display(result.get(key)) for result in evaluations.values()]))
     for button in ("A", "B", "C", "D", "AB", "BC"):
-        rates = [display((result.get("btnRates") or {}).get(button), True) for result in evaluations.values()]
+        rates = [
+            display((result.get("btnRates") or {}).get(button), True)
+            for result in evaluations.values()
+        ]
         rows.append((f"Button {button} Press Rate", rates))
 
     headings = "".join(f'<th scope="col">{html.escape(tag)}</th>' for tag in evaluations)
@@ -187,8 +258,10 @@ def benchmark_table(evaluations):
 
 def bo3_benchmark(evaluation_dir):
     results = [read_json(path) for path in sorted(evaluation_dir.glob("*.json"))]
-    show_iku_4a = any(result.get("mode") == "bo3" and "iku4aStartsPer1kFightingFrames" in result
-                      for result in results)
+    show_iku_4a = any(
+        result.get("mode") == "bo3" and "iku4aStartsPer1kFightingFrames" in result
+        for result in results
+    )
     rows = []
     for result in results:
         if result.get("mode") != "bo3":
@@ -198,22 +271,26 @@ def bo3_benchmark(evaluation_dir):
         if result["difficulty"]:
             parts = opponent.split("_")
             character = parts[1].capitalize() if len(parts) == 3 and parts[0].isdigit() else "Youmu"
-            opponent = f'{character} Lua {result["difficulty"]}'
+            opponent = f"{character} Lua {result['difficulty']}"
         guards = result["guardsPer1kFightingFrames"][0]
         wins, matches = result["wins"], result["completeMatches"]
         rate = result.get("iku4aStartsPer1kFightingFrames")
         starts = "" if not show_iku_4a else "<td>—</td>" if rate is None else f"<td>{rate:.2f}</td>"
-        rows.append(f'<tr><th scope="row">{html.escape(model)}</th><td>{html.escape(opponent)}</td>'
-                    f'<td>{wins}/{matches} ({wins/matches:.0%})</td>'
-                    f'<td>{result["avgDmgDealt"]:,.1f} / {result["avgDmgTaken"]:,.1f}</td>'
-                    f'<td>{guards:.2f}</td>{starts}</tr>')
+        rows.append(
+            f'<tr><th scope="row">{html.escape(model)}</th><td>{html.escape(opponent)}</td>'
+            f"<td>{wins}/{matches} ({wins / matches:.0%})</td>"
+            f"<td>{result['avgDmgDealt']:,.1f} / {result['avgDmgTaken']:,.1f}</td>"
+            f"<td>{guards:.2f}</td>{starts}</tr>"
+        )
     if not rows:
         raise ValueError(f"No BO3 results found in {evaluation_dir}")
-    header = '<th>Iku 4A starts / 1,000 fighting frames</th>' if show_iku_4a else ''
-    return ('<section class="panel benchmark"><h2>Rival BO3 benchmark</h2>'
-            '<div class="table-wrap"><table><thead><tr><th>Rival checkpoint</th><th>Opponent</th>'
-            '<th>Wins</th><th>Mean damage dealt / taken</th><th>Guards / 1,000 fighting frames</th>'
-            f'{header}</tr></thead><tbody>{"".join(rows)}</tbody></table></div></section>')
+    header = "<th>Iku 4A starts / 1,000 fighting frames</th>" if show_iku_4a else ""
+    return (
+        '<section class="panel benchmark"><h2>Rival BO3 benchmark</h2>'
+        '<div class="table-wrap"><table><thead><tr><th>Rival checkpoint</th><th>Opponent</th>'
+        "<th>Wins</th><th>Mean damage dealt / taken</th><th>Guards / 1,000 fighting frames</th>"
+        f"{header}</tr></thead><tbody>{''.join(rows)}</tbody></table></div></section>"
+    )
 
 
 PAGE = """<!doctype html>
@@ -766,8 +843,9 @@ renderCharts(initial.updates, initial.baseline, initial.arch);
 
 
 def make_page(**sections):
-    return "".join(sections.get(part, "") if index % 2 else part
-                   for index, part in enumerate(PAGE.split("@@")))
+    return "".join(
+        sections.get(part, "") if index % 2 else part for index, part in enumerate(PAGE.split("@@"))
+    )
 
 
 def chart_data_json(chart_data):
@@ -776,17 +854,25 @@ def chart_data_json(chart_data):
 
 
 def dashboard_run(tag, models_dir, metrics_path=None):
-    metrics = read_metrics(metrics_path if metrics_path is not None else models_dir / f"youmu_{tag}_metrics.json")
+    metrics = read_metrics(
+        metrics_path if metrics_path is not None else models_dir / f"youmu_{tag}_metrics.json"
+    )
     if "epochs" in metrics and "updates" not in metrics:
         best = metrics["bestValMetrics"]
-        cards = [("Epochs", len(metrics["epochs"])), ("Selected epoch", metrics["bestEpoch"]),
-                 ("Validation macro top-1", display(best["macro_top1"], percent=True)),
-                 ("Total elapsed time", display_elapsed(metrics.get("elapsedSeconds")))]
+        cards = [
+            ("Epochs", len(metrics["epochs"])),
+            ("Selected epoch", metrics["bestEpoch"]),
+            ("Validation macro top-1", display(best["macro_top1"], percent=True)),
+            ("Total elapsed time", display_elapsed(metrics.get("elapsedSeconds"))),
+        ]
         return {
             "updates": [dict(row, update=row["epoch"]) for row in metrics["epochs"]],
-            "arch": "bc_macro", "baseline": {},
-            "cards": "".join(f'<div class="card"><h2>{label}</h2><strong>{value}</strong></div>'
-                             for label, value in cards),
+            "arch": "bc_macro",
+            "baseline": {},
+            "cards": "".join(
+                f'<div class="card"><h2>{label}</h2><strong>{value}</strong></div>'
+                for label, value in cards
+            ),
             "benchmark": '<p class="muted">Behavior cloning validation is shown above.</p>',
         }
     evaluations = {}
@@ -835,11 +921,21 @@ runPicker.addEventListener("change", () => {
 """
 
 
-def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None, additional_metrics=(), published_models=(), out_dir=None):
+def render_dashboard(
+    tag,
+    models_dir,
+    metrics_path=None,
+    bo3_dir=None,
+    additional_metrics=(),
+    published_models=(),
+    out_dir=None,
+):
     run = dashboard_run(tag, models_dir, metrics_path)
     controls, extra_script = "", ""
     if additional_metrics:
-        label = f"youmu_{tag}" if metrics_path is None else metrics_path.stem.removesuffix("_metrics")
+        label = (
+            f"youmu_{tag}" if metrics_path is None else metrics_path.stem.removesuffix("_metrics")
+        )
         runs = {}
         for path in additional_metrics:
             name = path.stem.removesuffix("_metrics")
@@ -847,10 +943,20 @@ def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None, additiona
                 raise ValueError(f"Duplicate dashboard run: {name}")
             runs[name] = dashboard_run(name, models_dir, path)
         options = [f'<option value="">{html.escape(label)}</option>']
-        options.extend(f'<option value="{html.escape(name)}">{html.escape(name)}</option>' for name in runs)
-        controls = '<p><label>Training run <select id="static-run-picker">' + "".join(options) + "</select></label></p>"
-        extra_script = ('<script type="application/json" id="static-runs">'
-                        + chart_data_json(runs) + "</script>" + RUN_PICKER_SCRIPT)
+        options.extend(
+            f'<option value="{html.escape(name)}">{html.escape(name)}</option>' for name in runs
+        )
+        controls = (
+            '<p><label>Training run <select id="static-run-picker">'
+            + "".join(options)
+            + "</select></label></p>"
+        )
+        extra_script = (
+            '<script type="application/json" id="static-runs">'
+            + chart_data_json(runs)
+            + "</script>"
+            + RUN_PICKER_SCRIPT
+        )
     if published_models:
         rows = []
         for model in published_models:
@@ -864,14 +970,23 @@ def render_dashboard(tag, models_dir, metrics_path=None, bo3_dir=None, additiona
                 except ValueError:  # Windows paths on different drives have no relative URL.
                     href = path.resolve().as_uri()
                 links.append(f'<a href="{href}" download>{path.suffix[1:].upper()}</a>')
-            rows.append(f'<tr><th scope="row">{html.escape(model.stem)}</th><td>{" · ".join(links)}</td></tr>')
-        controls += ('<details class="panel benchmark"><summary>Published models</summary>'
-                     '<div class="table-wrap"><table><thead><tr><th>Checkpoint</th><th>Files</th></tr></thead>'
-                     '<tbody>' + ''.join(rows) + '</tbody></table></div></details>')
-    return make_page(TAG=html.escape(tag), CARDS=run["cards"],
-                     BENCHMARK=run["benchmark"], DATA=chart_data_json(run),
-                     CONTROLS=controls, EXTRA_SCRIPT=extra_script,
-                     BO3_BENCHMARK=bo3_benchmark(bo3_dir) if bo3_dir is not None else "")
+            rows.append(
+                f'<tr><th scope="row">{html.escape(model.stem)}</th><td>{" · ".join(links)}</td></tr>'
+            )
+        controls += (
+            '<details class="panel benchmark"><summary>Published models</summary>'
+            '<div class="table-wrap"><table><thead><tr><th>Checkpoint</th><th>Files</th></tr></thead>'
+            "<tbody>" + "".join(rows) + "</tbody></table></div></details>"
+        )
+    return make_page(
+        TAG=html.escape(tag),
+        CARDS=run["cards"],
+        BENCHMARK=run["benchmark"],
+        DATA=chart_data_json(run),
+        CONTROLS=controls,
+        EXTRA_SCRIPT=extra_script,
+        BO3_BENCHMARK=bo3_benchmark(bo3_dir) if bo3_dir is not None else "",
+    )
 
 
 def main():
@@ -879,19 +994,44 @@ def main():
     parser.add_argument("--tag")
     parser.add_argument("--models-dir", type=Path)
     parser.add_argument("--metrics", type=Path)
-    parser.add_argument("--additional-metrics", type=Path, nargs="+", default=(),
-                        help="Additional runs to include in a standalone dashboard")
+    parser.add_argument(
+        "--additional-metrics",
+        type=Path,
+        nargs="+",
+        default=(),
+        help="Additional runs to include in a standalone dashboard",
+    )
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--bo3-dir", type=Path, help="Directory of full-match evaluation JSON files")
-    parser.add_argument("--published-models", type=Path, nargs="+", default=(), help="Checkpoint filenames with matching JSON and binary exports")
+    parser.add_argument(
+        "--bo3-dir", type=Path, help="Directory of full-match evaluation JSON files"
+    )
+    parser.add_argument(
+        "--published-models",
+        type=Path,
+        nargs="+",
+        default=(),
+        help="Checkpoint filenames with matching JSON and binary exports",
+    )
     args = parser.parse_args()
-    tag = args.tag or (args.metrics.stem.removeprefix("youmu_").removesuffix("_metrics")
-                       if args.metrics is not None else "ppo_v1")
-    models_dir = args.models_dir or (args.metrics.parent if args.metrics is not None else Path("output/ml-models"))
+    tag = args.tag or (
+        args.metrics.stem.removeprefix("youmu_").removesuffix("_metrics")
+        if args.metrics is not None
+        else "ppo_v1"
+    )
+    models_dir = args.models_dir or (
+        args.metrics.parent if args.metrics is not None else Path("output/ml-models")
+    )
     out = args.out if args.out is not None else models_dir / f"{tag}_dashboard.html"
     try:
-        document = render_dashboard(tag, models_dir, args.metrics, args.bo3_dir, args.additional_metrics,
-                                    args.published_models, out.parent)
+        document = render_dashboard(
+            tag,
+            models_dir,
+            args.metrics,
+            args.bo3_dir,
+            args.additional_metrics,
+            args.published_models,
+            out.parent,
+        )
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(document, encoding="utf-8")
     except (OSError, ValueError, KeyError) as error:

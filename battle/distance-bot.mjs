@@ -1,3 +1,5 @@
+// 链路 1 旧示例：P1 按距离选择 2C 或 623C，并逐帧发送指令。
+// 通过实际 actionId 确认起招，转身、中断或超时会结束本次请求。
 import { moveInputs } from './move-inputs.mjs';
 
 const ACTION = { '2C': 412, '623C': 521 };
@@ -15,7 +17,11 @@ export function createDistanceBot({ nearDistance = 150, onEvent = () => {} } = {
   }
 
   return function chooseInput(observation) {
-    const { frame, players: [me, opponent], inputs } = observation;
+    const {
+      frame,
+      players: [me, opponent],
+      inputs,
+    } = observation;
     const forcedAction = me.actionId >= 50 && me.actionId < 200;
     const turned = lastDirection !== undefined && me.direction !== lastDirection;
     lastDirection = me.direction;
@@ -43,11 +49,14 @@ export function createDistanceBot({ nearDistance = 150, onEvent = () => {} } = {
       const near = Math.abs(me.positionX - opponent.positionX) <= nearDistance;
       const idle = me.positionY === 0 && me.actionId >= 0 && me.actionId <= 10;
       // Confirmed for an uninterrupted, uncharged 2C in this simulator.
-      const tryCancel = near && active?.move === '2C' && !active.triedCancel && frame - active.frame >= 24;
+      const tryCancel =
+        near && active?.move === '2C' && !active.triedCancel && frame - active.frame >= 24;
       if (!idle && !tryCancel) return 0;
       const move = near ? '623C' : '2C';
       request = {
-        move, frame, sentAt: null,
+        move,
+        frame,
+        sentAt: null,
         words: moveInputs(move, me.direction, inputs?.[0]),
       };
       if (tryCancel) active.triedCancel = true;

@@ -1,3 +1,5 @@
+// 链路 2｜parseReplayBinary 是宏数据导出仍使用的 v210 解析器，selectCharacterReplays 按角色筛选合格视角。
+// 直接运行本文件走旧版逐帧样本导出；宏决策样本由 export-macro-dataset.mjs 写入。
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -7,7 +9,10 @@ import { basename, dirname, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { replayStepper } from '../battle/advance-frame.mjs';
-import { readBenchmarkExclusions, readPartition } from '../analysis/pressure/training-snapshot-pool.mjs';
+import {
+  readBenchmarkExclusions,
+  readPartition,
+} from '../analysis/pressure/training-snapshot-pool.mjs';
 import { loadMatchData } from '../battle/engine.mjs';
 import { Ha as fighting, Ma as initialize } from '../battle/game-rules.mjs';
 import {
@@ -25,7 +30,9 @@ import {
   SELF_DIM_V2,
 } from './features.mjs';
 
-const DEFAULT_REPLAY_ROOT = resolve('【完整包】非想天则整合包2026-10-18/th123/replay/【联机对战Rep】');
+const DEFAULT_REPLAY_ROOT = resolve(
+  '【完整包】非想天则整合包2026-10-18/th123/replay/【联机对战Rep】',
+);
 const DEFAULT_OUT_DIR = resolve('output/ml-data/youmu-mirror');
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
@@ -64,11 +71,20 @@ function parseArgs(argv) {
   if (args.featureVersion === 2 && !argv.includes('--out')) {
     args.outDir = resolve('output/ml-data/youmu-mirror-v2');
   }
-  if (!args.manifest && (args.targetChar !== undefined || args.minElo !== undefined || args.benchmarkReport))
+  if (
+    !args.manifest &&
+    (args.targetChar !== undefined || args.minElo !== undefined || args.benchmarkReport)
+  )
     throw Error('Character and benchmark filters require --manifest');
   if (args.manifest) {
-    if (!Number.isInteger(args.targetChar) || args.targetChar < 0 || args.targetChar >= 20 ||
-        !Number.isInteger(args.minElo ?? 0) || !args.benchmarkReport || !argv.includes('--out'))
+    if (
+      !Number.isInteger(args.targetChar) ||
+      args.targetChar < 0 ||
+      args.targetChar >= 20 ||
+      !Number.isInteger(args.minElo ?? 0) ||
+      !args.benchmarkReport ||
+      !argv.includes('--out')
+    )
       throw Error('Manifest export needs --target-char 0..19, --benchmark-report and --out');
     args.featureVersion = 2;
     args.mirrorsOnly = false;
@@ -112,7 +128,16 @@ function parseReplayBinary(buf) {
     }
     const trailingZero = buf.readUInt16LE(offset + 6 + deckSize * 2);
     const unknown = buf[offset + 8 + deckSize * 2];
-    players.push({ character: { id: charId }, palette, deckSize, deck, side, trailingZero, unknown, inputWords: [] });
+    players.push({
+      character: { id: charId },
+      palette,
+      deckSize,
+      deck,
+      side,
+      trailingZero,
+      unknown,
+      inputWords: [],
+    });
     offset += 9 + 2 * deckSize;
   }
   const postPlayer = buf[offset];
@@ -124,6 +149,7 @@ function parseReplayBinary(buf) {
   if (buf.length !== offset + 2 * wordCount) {
     throw new Error('invalid input stream length');
   }
+  // P1、P2 的 16 位小端输入交错存放，每两个字算一帧；奇数个字时末字不计入双方输入。
   const frameCount = Math.floor(wordCount / 2);
   const p1Words = new Array(frameCount);
   const p2Words = new Array(frameCount);
@@ -133,7 +159,16 @@ function parseReplayBinary(buf) {
   }
   players[0].inputWords = p1Words;
   players[1].inputWords = p2Words;
-  return { stageId, musicId, randomSeed, postPlayer, wordCount, frameCount, player1: players[0], player2: players[1] };
+  return {
+    stageId,
+    musicId,
+    randomSeed,
+    postPlayer,
+    wordCount,
+    frameCount,
+    player1: players[0],
+    player2: players[1],
+  };
 }
 
 async function listReplays(dir) {
@@ -154,7 +189,7 @@ async function listReplays(dir) {
 
 function writeBuffer(stream, buf) {
   // Chunk buffers are reused once the write callback releases their storage.
-  return new Promise((res, rej) => stream.write(buf, err => err ? rej(err) : res()));
+  return new Promise((res, rej) => stream.write(buf, (err) => (err ? rej(err) : res())));
 }
 
 function closeStream(stream) {
@@ -242,7 +277,10 @@ async function runWorker(manifestPath, outPrefix, featureVersion) {
 
       const maxSteps = replay.frameCount + 10000;
       for (let step = 0; step < maxSteps; step++) {
-        if (state.matchState === 5 || (state.inputIndex >= replay.frameCount && state.matchState !== fighting)) {
+        if (
+          state.matchState === 5 ||
+          (state.inputIndex >= replay.frameCount && state.matchState !== fighting)
+        ) {
           break;
         }
         const idx = state.inputIndex;
@@ -267,7 +305,10 @@ async function runWorker(manifestPath, outPrefix, featureVersion) {
           const eFeat = envFeatures(state, side);
           const [sAct, oAct] = extractActionIds(state, side);
           const rawAction = side === 0 ? p1Word : p2Word;
-          const { dir9, buttons6, egoWord } = encodeEgoAction(rawAction, state.players[side].direction);
+          const { dir9, buttons6, egoWord } = encodeEgoAction(
+            rawAction,
+            state.players[side].direction,
+          );
           const targetWord = dir9 | (buttons6 << 4);
           const maskByte = hasMasks ? encodeActionMaskByteV2(state, side) : 0x3f;
 
@@ -308,34 +349,49 @@ async function runWorker(manifestPath, outPrefix, featureVersion) {
     }
     await flushChunk();
   } finally {
-    await Promise.all([selfStream, envStream, actsStream, targetsStream, masksStream, supervisionStream]
-      .filter(Boolean).map(closeStream));
+    await Promise.all(
+      [selfStream, envStream, actsStream, targetsStream, masksStream, supervisionStream]
+        .filter(Boolean)
+        .map(closeStream),
+    );
   }
 
   const summaryPath = `${outPrefix}.summary.json`;
-  await writeFile(summaryPath, JSON.stringify({
-    totalFrames,
-    replaysProcessed,
-    episodes,
-    selfActCounts,
-    oppActCounts,
-    dirCounts,
-    btnCounts,
-    ...(hasMasks ? { maskedBtnCounts } : {}),
-  }));
+  await writeFile(
+    summaryPath,
+    JSON.stringify({
+      totalFrames,
+      replaysProcessed,
+      episodes,
+      selfActCounts,
+      oppActCounts,
+      dirCounts,
+      btnCounts,
+      ...(hasMasks ? { maskedBtnCounts } : {}),
+    }),
+  );
 }
 
 function spawnWorker(manifestPath, outPrefix, featureVersion) {
   return new Promise((res, rej) => {
-    const child = spawn(process.execPath, [
-      SCRIPT_PATH,
-      '--worker-manifest', manifestPath,
-      '--worker-out', outPrefix,
-      '--feature-version', String(featureVersion),
-    ], { stdio: ['ignore', 'inherit', 'pipe'] });
+    const child = spawn(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        '--worker-manifest',
+        manifestPath,
+        '--worker-out',
+        outPrefix,
+        '--feature-version',
+        String(featureVersion),
+      ],
+      { stdio: ['ignore', 'inherit', 'pipe'] },
+    );
     let err = '';
-    child.stderr.on('data', d => { err += d; });
-    child.on('close', code => {
+    child.stderr.on('data', (d) => {
+      err += d;
+    });
+    child.on('close', (code) => {
       if (code === 0) res();
       else rej(new Error(err.trim() || `Worker exited with code ${code}`));
     });
@@ -349,40 +405,65 @@ async function appendFile(dstStream, srcPath) {
 }
 
 export async function selectCharacterReplays(args) {
-  let rows, sets, heldRows = [], heldSizes;
+  let rows,
+    sets,
+    heldRows = [],
+    heldSizes;
   if (args.verifiedManifest) {
     const data = await readFile(args.manifest);
     if (createHash('sha256').update(data).digest('hex') !== args.verifiedManifest) {
       throw Error('Verified training manifest SHA-256 mismatch');
     }
     ({ replays: rows } = JSON.parse(data));
-    if (!Array.isArray(rows) || rows.some(row => !row.verified?.ok || row.set == null ||
-        !/^[a-f0-9]{64}$/.test(row.sha256) || !Number.isSafeInteger(row.bytes) || row.bytes <= 0)) {
+    if (
+      !Array.isArray(rows) ||
+      rows.some(
+        (row) =>
+          !row.verified?.ok ||
+          row.set == null ||
+          !/^[a-f0-9]{64}$/.test(row.sha256) ||
+          !Number.isSafeInteger(row.bytes) ||
+          row.bytes <= 0,
+      )
+    ) {
       throw Error('Expected verified training replay provenance');
     }
     sets = new Set();
   } else if (args.excludePinnedBeforeRead) {
     const pinned = await readBenchmarkExclusions();
     const manifest = JSON.parse(await readFile(args.manifest, 'utf8'));
-    const extra = args.benchmarkReport ? await readPartition(args.manifest, args.benchmarkReport) : undefined;
+    const extra = args.benchmarkReport
+      ? await readPartition(args.manifest, args.benchmarkReport)
+      : undefined;
     sets = new Set([...pinned.sets, ...(extra?.sets ?? [])]);
-    heldSizes = new Set([...pinned.heldSizes, ...(extra?.heldRows.map(row => row.bytes) ?? [])]);
-    rows = manifest.replays.filter(row => row.verified?.ok && row.set != null &&
-      !sets.has(String(row.set)) && !pinned.heldIds.has(row.id));
+    heldSizes = new Set([...pinned.heldSizes, ...(extra?.heldRows.map((row) => row.bytes) ?? [])]);
+    rows = manifest.replays.filter(
+      (row) =>
+        row.verified?.ok &&
+        row.set != null &&
+        !sets.has(String(row.set)) &&
+        !pinned.heldIds.has(row.id),
+    );
   } else {
-    ({rows, sets, heldRows} = await readPartition(args.manifest, args.benchmarkReport));
+    ({ rows, sets, heldRows } = await readPartition(args.manifest, args.benchmarkReport));
   }
-  const fileOf = row => resolve(dirname(args.manifest), row.file);
-  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const fileOf = (row) => resolve(dirname(args.manifest), row.file);
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
   // Size also excludes renamed byte-identical copies before the first payload read.
-  if (heldRows.length) heldSizes = new Set(heldRows.map(row => row.bytes));
-  const heldHashes = new Set(heldRows.map(row => row.sha256).filter(Boolean));
-  const selected = [], seen = new Set();
+  if (heldRows.length) heldSizes = new Set(heldRows.map((row) => row.bytes));
+  const heldHashes = new Set(heldRows.map((row) => row.sha256).filter(Boolean));
+  // 角色和分数按侧筛选，回放内容按摘要去重；同一录像可能有两个合格视角。
+  const selected = [],
+    seen = new Set();
   for (const row of rows) {
-    const sides = [0, 1].filter(side => {
+    const sides = [0, 1].filter((side) => {
       const rating = row.ratings?.[side];
-      return row.characters[side] === args.targetChar &&
-        (Number.isFinite(rating) ? rating >= (args.minElo ?? 0) : args.allowUnrated && rating == null);
+      return (
+        row.characters[side] === args.targetChar &&
+        (Number.isFinite(rating)
+          ? rating >= (args.minElo ?? 0)
+          : args.allowUnrated && rating == null)
+      );
     });
     if (!sides.length) continue;
     const path = fileOf(row);
@@ -390,23 +471,39 @@ export async function selectCharacterReplays(args) {
       throw Error('Verified training replay size mismatch: ' + row.id);
     }
     if (heldSizes && (heldSizes.has(row.bytes) || heldSizes.has((await stat(path)).size))) continue;
-    const bytes = await readFile(path), hash = digest(bytes);
-    if (args.verifiedManifest && hash !== row.sha256) throw Error('Verified training replay SHA-256 mismatch: ' + row.id);
+    const bytes = await readFile(path),
+      hash = digest(bytes);
+    if (args.verifiedManifest && hash !== row.sha256)
+      throw Error('Verified training replay SHA-256 mismatch: ' + row.id);
     if (seen.has(hash) || heldHashes.has(hash)) continue;
-    const replay = parseReplayBinary(bytes), players = [replay.player1, replay.player2];
-    if (bytes.length !== row.bytes || replay.frameCount !== row.verified.frameCount ||
-        players.some((p, i) => p.character.id !== row.characters[i])) throw Error('Manifest mismatch: ' + row.id);
+    const replay = parseReplayBinary(bytes),
+      players = [replay.player1, replay.player2];
+    if (
+      bytes.length !== row.bytes ||
+      replay.frameCount !== row.verified.frameCount ||
+      players.some((p, i) => p.character.id !== row.characters[i])
+    )
+      throw Error('Manifest mismatch: ' + row.id);
     seen.add(hash);
     for (const side of sides) {
-      selected.push({path, replayId:row.id, group:String(row.set), side, oppCharId:players[1-side].character.id,
-        recordedFrames:replay.frameCount,
-        rating:row.ratings[side], deck:players[side].deck, hash});
+      selected.push({
+        path,
+        replayId: row.id,
+        group: String(row.set),
+        side,
+        oppCharId: players[1 - side].character.id,
+        recordedFrames: replay.frameCount,
+        rating: row.ratings[side],
+        deck: players[side].deck,
+        hash,
+      });
       if (args.limit && selected.length >= args.limit) break;
     }
     if (args.limit && selected.length >= args.limit) break;
   }
-  if (new Set(selected.map(x => x.group)).size < 2) throw Error('Need at least two qualifying sets');
-  return {selected, skipped:{heldOutSets:sets.size}, heldSets:[...sets].sort()};
+  if (new Set(selected.map((x) => x.group)).size < 2)
+    throw Error('Need at least two qualifying sets');
+  return { selected, skipped: { heldOutSets: sets.size }, heldSets: [...sets].sort() };
 }
 
 export async function selectReplays(args) {
@@ -460,13 +557,17 @@ export async function selectReplays(args) {
       path: filePath,
       replayId: sha.slice(0, 16),
       group,
-      side: args.playerFilter === "any" ? (p1 === target ? 0 : 1) : side,
+      side: args.playerFilter === 'any' ? (p1 === target ? 0 : 1) : side,
       mirror: p1 === target && p2 === target,
       oppCharId: p1 === target ? p2 : p1,
       recordedFrames: parsed.frameCount,
     });
-    if (args.limit > 0 && selected.length >= args.limit &&
-        (!hasMasks || args.limit === 1 || selected.some(item => item.group !== group))) break;
+    if (
+      args.limit > 0 &&
+      selected.length >= args.limit &&
+      (!hasMasks || args.limit === 1 || selected.some((item) => item.group !== group))
+    )
+      break;
   }
 
   if (selected.length === 0) {
@@ -485,8 +586,13 @@ async function main() {
   }
   const t0 = performance.now();
   const { selected, skipped, heldSets } = await selectReplays(args);
-  console.log(`Selected ${selected.length} unique replay(s) (mirrorsOnly=${args.mirrorsOnly}, `
-    + Object.entries(skipped).map(([key, count]) => `${key}=${count}`).join(', ') + ').');
+  console.log(
+    `Selected ${selected.length} unique replay(s) (mirrorsOnly=${args.mirrorsOnly}, ` +
+      Object.entries(skipped)
+        .map(([key, count]) => `${key}=${count}`)
+        .join(', ') +
+      ').',
+  );
 
   await mkdir(args.outDir, { recursive: true });
   const tmpDir = await mkdtemp(resolve(args.outDir, '.tmp-'));
@@ -511,7 +617,9 @@ async function main() {
   const outActs = createWriteStream(resolve(args.outDir, 'acts.i16'));
   const outTargets = createWriteStream(resolve(args.outDir, 'targets.u16'));
   const outMasks = hasMasks ? createWriteStream(resolve(args.outDir, 'masks.u8')) : null;
-  const outSupervision = hasMasks ? createWriteStream(resolve(args.outDir, 'supervision.u8')) : null;
+  const outSupervision = hasMasks
+    ? createWriteStream(resolve(args.outDir, 'supervision.u8'))
+    : null;
 
   const episodes = [];
   const selfActCounts = {};
@@ -553,8 +661,11 @@ async function main() {
       }
     }
   } finally {
-    await Promise.all([outSelf, outEnv, outActs, outTargets, outMasks, outSupervision]
-      .filter(Boolean).map(closeStream));
+    await Promise.all(
+      [outSelf, outEnv, outActs, outTargets, outMasks, outSupervision]
+        .filter(Boolean)
+        .map(closeStream),
+    );
   }
 
   await rm(tmpDir, { recursive: true, force: true });
@@ -563,43 +674,66 @@ async function main() {
   const meta = {
     generatedAt: new Date().toISOString(),
     mirrorsOnly: args.mirrorsOnly,
-    ...(args.manifest ? {charId:args.targetChar, minElo:args.minElo ?? 0, maskPrevInput:true, delay:0,
-      heldSets, replaySides:selected.map(({path, deck, ...row}) => row)} : {}),
+    ...(args.manifest
+      ? {
+          charId: args.targetChar,
+          minElo: args.minElo ?? 0,
+          maskPrevInput: true,
+          delay: 0,
+          heldSets,
+          replaySides: selected.map(({ path, deck, ...row }) => row),
+        }
+      : {}),
     selfDim: hasMasks ? SELF_DIM_V2 : SELF_DIM,
     envDim: hasMasks ? ENV_DIM_V2 : ENV_DIM,
-    ...(hasMasks ? {
-      featureVersion: args.featureVersion,
-      hasMasks,
-      maskSchema: 'runtime-and-supervision-v2',
-      maskedBtnCounts,
-      unmaskedBtnCounts: btnCounts.map((count, i) => count - maskedBtnCounts[i]),
-      skipped,
-    } : {}),
+    ...(hasMasks
+      ? {
+          featureVersion: args.featureVersion,
+          hasMasks,
+          maskSchema: 'runtime-and-supervision-v2',
+          maskedBtnCounts,
+          unmaskedBtnCounts: btnCounts.map((count, i) => count - maskedBtnCounts[i]),
+          skipped,
+        }
+      : {}),
     totalFrames,
     totalReplays,
     totalEpisodes: episodes.length,
-    uniqueGroups: new Set(episodes.map(e => e.group)).size,
+    uniqueGroups: new Set(episodes.map((e) => e.group)).size,
     elapsedMs: Math.round(elapsedMs),
     exportFps: Math.round(totalFrames / (elapsedMs / 1000)),
     dirCounts,
     btnCounts,
-    topSelfActions: Object.entries(selfActCounts).sort((a, b) => b[1] - a[1]).slice(0, 30),
-    topOppActions: Object.entries(oppActCounts).sort((a, b) => b[1] - a[1]).slice(0, 30),
+    topSelfActions: Object.entries(selfActCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 30),
+    topOppActions: Object.entries(oppActCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 30),
     episodes,
   };
 
   if (args.manifest) {
-    const split = spawnSync('python', [fileURLToPath(new URL('./replay_split.py', import.meta.url))],
-      {input:JSON.stringify(episodes.map(ep=>ep.group)), encoding:'utf8'});
+    const split = spawnSync(
+      'python',
+      [fileURLToPath(new URL('./replay_split.py', import.meta.url))],
+      { input: JSON.stringify(episodes.map((ep) => ep.group)), encoding: 'utf8' },
+    );
     if (split.error || split.status !== 0) throw split.error ?? Error(split.stderr);
     const folds = JSON.parse(split.stdout);
-    await writeFile(resolve(args.outDir, 'split.json'), JSON.stringify({...folds, heldOutSets:heldSets}, null, 2) + '\n');
+    await writeFile(
+      resolve(args.outDir, 'split.json'),
+      JSON.stringify({ ...folds, heldOutSets: heldSets }, null, 2) + '\n',
+    );
   }
   await writeFile(resolve(args.outDir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n', 'utf8');
-  console.log(`Export complete: ${totalReplays} replays, ${episodes.length} rounds/episodes, ${totalFrames} fighting frames in ${(elapsedMs / 1000).toFixed(1)}s (${meta.exportFps} FPS)`);
+  console.log(
+    `Export complete: ${totalReplays} replays, ${episodes.length} rounds/episodes, ${totalFrames} fighting frames in ${(elapsedMs / 1000).toFixed(1)}s (${meta.exportFps} FPS)`,
+  );
   console.log(`Output written to: ${relative(process.cwd(), args.outDir).replace(/\\/g, '/')}`);
 }
 
 export { DEFAULT_REPLAY_ROOT, parseReplayBinary };
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
+  await main();

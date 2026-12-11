@@ -1,3 +1,5 @@
+# 链路 4 旧版逐帧 PPO，使用单环境 JSON 行协议；send、receive、close_worker 供旧版 GRU 路径复用。
+# 宏训练器 train_ppo_macro.py 的二进制通信与批处理助手直接来自 train_ppo_gru.py。
 """Fine-tune the Youmu BC policy against Lua using PPO with a frozen reference."""
 
 import argparse
@@ -138,7 +140,9 @@ def send(worker, command):
 def receive(worker):
     line = worker.stdout.readline()
     if not line:
-        raise RuntimeError(f"Environment worker {worker.pid} closed its output (exit={worker.poll()})")
+        raise RuntimeError(
+            f"Environment worker {worker.pid} closed its output (exit={worker.poll()})"
+        )
     return json.loads(line)
 
 
@@ -203,7 +207,9 @@ def optimize(
             dirs, buttons = distributions(actor, mb_obs)
             with torch.no_grad():
                 bc_dirs, bc_buttons = distributions(bc_ref, mb_obs)
-            log_prob = dirs.log_prob(actions[0][batch]) + buttons.log_prob(actions[1][batch]).sum(-1)
+            log_prob = dirs.log_prob(actions[0][batch]) + buttons.log_prob(actions[1][batch]).sum(
+                -1
+            )
             ratio = (log_prob - old_log_probs[batch]).exp()
             advantage = advantages[batch]
             clipped_ratio = ratio.clamp(1 - args.clip_eps, 1 + args.clip_eps)
@@ -212,8 +218,10 @@ def optimize(
             entropy = dirs.entropy() + buttons.entropy().sum(-1)
             kl = kl_divergence(dirs, bc_dirs) + kl_divergence(buttons, bc_buttons).sum(-1)
             loss = (
-                policy_loss + args.vf_coef * value_loss
-                - args.ent_coef * entropy.mean() + args.kl_coef * kl.mean()
+                policy_loss
+                + args.vf_coef * value_loss
+                - args.ent_coef * entropy.mean()
+                + args.kl_coef * kl.mean()
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -322,17 +330,23 @@ def train(args, ckpt, actor, critic, bc_ref, workers, device):
             )
 
         episode_count = len(completed)
-        avg_reward = sum(episode["reward"] for episode in completed) / episode_count if completed else None
+        avg_reward = (
+            sum(episode["reward"] for episode in completed) / episode_count if completed else None
+        )
         recent_episodes.extend(completed)
         rolling_count = len(recent_episodes)
         rolling_avg_reward = (
-            sum(episode["reward"] for episode in recent_episodes) / rolling_count if recent_episodes else None
+            sum(episode["reward"] for episode in recent_episodes) / rolling_count
+            if recent_episodes
+            else None
         )
         # The actor that produced this rollout has completed update - 1.
         if rolling_count >= 8 and rolling_avg_reward > best_reward:
             best_reward = rolling_avg_reward
             selected_update = update - 1
-            best_state = {key: value.detach().cpu().clone() for key, value in actor.state_dict().items()}
+            best_state = {
+                key: value.detach().cpu().clone() for key, value in actor.state_dict().items()
+            }
 
         kl, entropy, policy_loss, value_loss, clip_frac = optimize(
             args,
@@ -352,25 +366,33 @@ def train(args, ckpt, actor, critic, bc_ref, workers, device):
             "completedEpisodes": episode_count,
             "winRate": (
                 sum(episode["winner"] == "neural_p1" for episode in completed) / episode_count
-                if completed else None
+                if completed
+                else None
             ),
             "avgReward": avg_reward,
-            "avgDmgDealt": sum(episode["dmgDealt"] for episode in completed) / episode_count if completed else None,
-            "avgDmgTaken": sum(episode["dmgTaken"] for episode in completed) / episode_count if completed else None,
+            "avgDmgDealt": sum(episode["dmgDealt"] for episode in completed) / episode_count
+            if completed
+            else None,
+            "avgDmgTaken": sum(episode["dmgTaken"] for episode in completed) / episode_count
+            if completed
+            else None,
             "rolloutMeanStepReward": float(rewards.mean()),
             "rollingEpisodes": rolling_count,
             "rollingWinRate": (
                 sum(episode["winner"] == "neural_p1" for episode in recent_episodes) / rolling_count
-                if recent_episodes else None
+                if recent_episodes
+                else None
             ),
             "rollingAvgReward": rolling_avg_reward,
             "rollingAvgDmgDealt": (
                 sum(episode["dmgDealt"] for episode in recent_episodes) / rolling_count
-                if recent_episodes else None
+                if recent_episodes
+                else None
             ),
             "rollingAvgDmgTaken": (
                 sum(episode["dmgTaken"] for episode in recent_episodes) / rolling_count
-                if recent_episodes else None
+                if recent_episodes
+                else None
             ),
             "policyLoss": policy_loss,
             "valueLoss": value_loss,
@@ -421,7 +443,10 @@ def save_outputs(args, ckpt, actor, metrics, selected_update, best_state):
         pt_path = args.out_dir / f"{name}.pt"
         json_path = args.out_dir / f"{name}.json"
         torch.save(
-            {**checkpoint, "model_state": {key: value.cpu() for key, value in actor.state_dict().items()}},
+            {
+                **checkpoint,
+                "model_state": {key: value.cpu() for key, value in actor.state_dict().items()},
+            },
             pt_path,
         )
         export_json_weights(actor, json_path, {**json_metadata, "version": name})
@@ -468,7 +493,9 @@ def main():
             )
             cleanup.callback(close_worker, worker)
             workers.append(worker)
-        metrics, selected_update, best_state = train(args, ckpt, actor, critic, bc_ref, workers, device)
+        metrics, selected_update, best_state = train(
+            args, ckpt, actor, critic, bc_ref, workers, device
+        )
     finally:
         cleanup.close()
 

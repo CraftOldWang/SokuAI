@@ -1,3 +1,5 @@
+# 链路 3 旧版逐帧行为克隆：用历史观测预测方向与按键。
+# 宏训练入口 ml/train_bc_macro.py 仍导入 build_vocab 和 map_actions 来构建词表并映射动作 ID。
 """Train Youmu Behavioral Cloning policy with configurable delay and history."""
 
 import argparse
@@ -73,7 +75,9 @@ def map_actions(arr: np.ndarray, vocab: dict[int, int]) -> np.ndarray:
     return mapped
 
 
-def gather_batch(indices, ep_starts, self_norm, env_norm, self_act_tok, opp_act_tok, targets, delay, offsets_arr):
+def gather_batch(
+    indices, ep_starts, self_norm, env_norm, self_act_tok, opp_act_tok, targets, delay, offsets_arr
+):
     ep_s = ep_starts[indices][:, None]
     s_idx = np.maximum(ep_s, indices[:, None] - offsets_arr[None, :])
     o_idx = np.maximum(ep_s, indices[:, None] - delay - offsets_arr[None, :])
@@ -117,11 +121,21 @@ def evaluate(
     batch_size = 4096
     with torch.no_grad():
         for start in range(0, total, batch_size):
-            batch_idx = val_indices[start:start + batch_size]
+            batch_idx = val_indices[start : start + batch_size]
             bx, be, bsa, boa, dir_y, btn_y = gather_batch(
-                batch_idx, ep_starts, self_norm, env_norm, self_act_tok, opp_act_tok, targets, delay, offsets_arr,
+                batch_idx,
+                ep_starts,
+                self_norm,
+                env_norm,
+                self_act_tok,
+                opp_act_tok,
+                targets,
+                delay,
+                offsets_arr,
             )
-            dir_logits, btn_logits = model(bx.to(device), be.to(device), bsa.to(device), boa.to(device))
+            dir_logits, btn_logits = model(
+                bx.to(device), be.to(device), bsa.to(device), boa.to(device)
+            )
             dir_pred = dir_logits.argmax(dim=-1).cpu()
             btn_pred = (torch.sigmoid(btn_logits) >= 0.5).cpu()
             btn_true = btn_y >= 0.5
@@ -221,7 +235,7 @@ def main():
     val_parts = []
     for ep in episodes:
         s, length = ep["start"], ep["length"]
-        ep_starts[s:s + length] = s
+        ep_starts[s : s + length] = s
         idx_range = np.arange(s, s + length, dtype=np.int64)
         if ep["group"] in val_groups:
             val_parts.append(idx_range)
@@ -230,7 +244,9 @@ def main():
 
     train_idx = np.concatenate(train_parts)
     val_idx = np.concatenate(val_parts)
-    print(f"Split by opponent group ({len(groups)} groups -> {len(val_groups)} val): train={len(train_idx)} frames, val={len(val_idx)} frames")
+    print(
+        f"Split by opponent group ({len(groups)} groups -> {len(val_groups)} val): train={len(train_idx)} frames, val={len(val_idx)} frames"
+    )
 
     # Compute transition & attack-onset masks and per-sample training weights
     all_idx = np.arange(n_frames, dtype=np.int64)
@@ -242,8 +258,8 @@ def main():
     sample_weights[is_transition] = args.transition_weight
     sample_weights[is_attack_onset] = args.attack_onset_weight
     print(
-        f"Sample weights: transition={int(is_transition.sum())} ({is_transition.mean()*100:.1f}%), "
-        f"attack_onset={int(is_attack_onset.sum())} ({is_attack_onset.mean()*100:.1f}%), mask_prev={args.mask_prev_input}",
+        f"Sample weights: transition={int(is_transition.sum())} ({is_transition.mean() * 100:.1f}%), "
+        f"attack_onset={int(is_attack_onset.sum())} ({is_attack_onset.mean() * 100:.1f}%), mask_prev={args.mask_prev_input}",
     )
 
     # Compute baselines on val set
@@ -254,7 +270,9 @@ def main():
     maj_dir_acc = float(np.mean(val_dir == maj_dir))
     repeat_dir_acc = float(np.mean((prev_targets[val_idx] & 0xF) == val_dir))
     repeat_exact_acc = float(np.mean(prev_targets[val_idx] == val_targets))
-    print(f"Baselines (val): majority_dir9={maj_dir_acc:.4f} (dir={maj_dir}), repeat_last_dir9={repeat_dir_acc:.4f}, repeat_exact={repeat_exact_acc:.4f}")
+    print(
+        f"Baselines (val): majority_dir9={maj_dir_acc:.4f} (dir={maj_dir}), repeat_last_dir9={repeat_dir_acc:.4f}, repeat_exact={repeat_exact_acc:.4f}"
+    )
 
     # Build action vocabularies from training set only
     self_vocab = build_vocab(acts_arr[train_idx, 0], max_size=256)
@@ -283,10 +301,14 @@ def main():
     pos_counts = np.maximum(train_btns.sum(axis=0), 1.0)
     neg_counts = len(train_idx) - pos_counts
     pos_weight = np.clip(neg_counts / pos_counts, 1.0, args.pos_weight_cap).astype(np.float32)
-    print(f"Button pos_weight (cap<={args.pos_weight_cap}): {dict(zip(BUTTON_NAMES, [round(float(x), 2) for x in pos_weight]))}")
+    print(
+        f"Button pos_weight (cap<={args.pos_weight_cap}): {dict(zip(BUTTON_NAMES, [round(float(x), 2) for x in pos_weight]))}"
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Training YoumuBCNet ({args.tag}) on {device} (delay={args.delay}f, offsets={offsets}, epochs={args.epochs})...")
+    print(
+        f"Training YoumuBCNet ({args.tag}) on {device} (delay={args.delay}f, offsets={offsets}, epochs={args.epochs})..."
+    )
 
     model = YoumuBCNet(
         self_dim=self_dim,
@@ -314,15 +336,28 @@ def main():
         batches = 0
 
         for start in range(0, len(perm), args.batch_size):
-            batch_idx = perm[start:start + args.batch_size]
+            batch_idx = perm[start : start + args.batch_size]
             bx, be, bsa, boa, dir_y, btn_y = gather_batch(
-                batch_idx, ep_starts, self_norm, env_norm, self_act_tok, opp_act_tok, targets, args.delay, offsets_arr,
+                batch_idx,
+                ep_starts,
+                self_norm,
+                env_norm,
+                self_act_tok,
+                opp_act_tok,
+                targets,
+                args.delay,
+                offsets_arr,
             )
             w_t = torch.from_numpy(sample_weights[batch_idx]).to(device)
-            dir_logits, btn_logits = model(bx.to(device), be.to(device), bsa.to(device), boa.to(device))
+            dir_logits, btn_logits = model(
+                bx.to(device), be.to(device), bsa.to(device), boa.to(device)
+            )
             loss_dir = F.cross_entropy(dir_logits, dir_y.to(device), reduction="none")
             loss_btn = F.binary_cross_entropy_with_logits(
-                btn_logits, btn_y.to(device), pos_weight=pos_weight_t, reduction="none",
+                btn_logits,
+                btn_y.to(device),
+                pos_weight=pos_weight_t,
+                reduction="none",
             ).mean(dim=-1)
             loss = ((loss_dir + loss_btn) * w_t).mean()
 
@@ -334,7 +369,18 @@ def main():
 
         scheduler.step()
         val_metrics = evaluate(
-            model, val_idx, ep_starts, self_norm, env_norm, self_act_tok, opp_act_tok, targets, is_transition, args.delay, offsets_arr, device,
+            model,
+            val_idx,
+            ep_starts,
+            self_norm,
+            env_norm,
+            self_act_tok,
+            opp_act_tok,
+            targets,
+            is_transition,
+            args.delay,
+            offsets_arr,
+            device,
         )
         dt = time.perf_counter() - t0
         avg_loss = loss_sum / max(1, batches)
@@ -343,7 +389,9 @@ def main():
             best_score = score
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
             best_metrics = val_metrics
-        history.append({"epoch": epoch, "train_loss": round(avg_loss, 4), "sec": round(dt, 1), **val_metrics})
+        history.append(
+            {"epoch": epoch, "train_loss": round(avg_loss, 4), "sec": round(dt, 1), **val_metrics}
+        )
         print(
             f"Epoch {epoch}/{args.epochs} ({dt:.1f}s) | loss={avg_loss:.4f} | "
             f"dir9={val_metrics['dir9_acc']:.4f} | trans_dir9={val_metrics['trans_dir9_acc']:.4f} | "
@@ -360,35 +408,42 @@ def main():
     json_path = args.out_dir / f"{stem}.json"
     metrics_path = args.out_dir / f"{stem}_metrics.json"
 
-    torch.save({
-        "model_state": model.state_dict(),
-        "self_dim": self_dim,
-        "env_dim": env_dim,
-        "delay": args.delay,
-        "history_offsets": offsets,
-        "mask_prev_input": args.mask_prev_input,
-        "self_vocab": self_vocab,
-        "opp_vocab": opp_vocab,
-        "self_mean": self_mean,
-        "self_std": self_std,
-        "env_mean": env_mean,
-        "env_std": env_std,
-    }, pt_path)
+    torch.save(
+        {
+            "model_state": model.state_dict(),
+            "self_dim": self_dim,
+            "env_dim": env_dim,
+            "delay": args.delay,
+            "history_offsets": offsets,
+            "mask_prev_input": args.mask_prev_input,
+            "self_vocab": self_vocab,
+            "opp_vocab": opp_vocab,
+            "self_mean": self_mean,
+            "self_std": self_std,
+            "env_mean": env_mean,
+            "env_std": env_std,
+        },
+        pt_path,
+    )
 
-    export_json_weights(model, json_path, {
-        "version": stem,
-        "delay": args.delay,
-        "historyOffsets": offsets,
-        "maskPrevInput": args.mask_prev_input,
-        "selfDim": self_dim,
-        "envDim": env_dim,
-        "selfVocab": {str(k): v for k, v in self_vocab.items()},
-        "oppVocab": {str(k): v for k, v in opp_vocab.items()},
-        "selfMean": self_mean.tolist(),
-        "selfStd": self_std.tolist(),
-        "envMean": env_mean.tolist(),
-        "envStd": env_std.tolist(),
-    })
+    export_json_weights(
+        model,
+        json_path,
+        {
+            "version": stem,
+            "delay": args.delay,
+            "historyOffsets": offsets,
+            "maskPrevInput": args.mask_prev_input,
+            "selfDim": self_dim,
+            "envDim": env_dim,
+            "selfVocab": {str(k): v for k, v in self_vocab.items()},
+            "oppVocab": {str(k): v for k, v in opp_vocab.items()},
+            "selfMean": self_mean.tolist(),
+            "selfStd": self_std.tolist(),
+            "envMean": env_mean.tolist(),
+            "envStd": env_std.tolist(),
+        },
+    )
 
     report = {
         "tag": args.tag,

@@ -5,7 +5,12 @@ import { Eb as context, ua as drawCard } from '../battle/game-rules.mjs';
 import { realizedEvent } from '../ml/export-macro-dataset.mjs';
 import { AB, BC, A, B, RIGHT } from '../ml/features.mjs';
 import { inverse, tapeFor } from '../ml/macro-replay-labeler.mjs';
-import { createMacroExecutor, didCycleHand, extractMacroMasks, hasMacroDecision } from '../ml/macros.mjs';
+import {
+  createMacroExecutor,
+  didCycleHand,
+  extractMacroMasks,
+  hasMacroDecision,
+} from '../ml/macros.mjs';
 import { startYoumuDeckMatch } from '../ml/youmu-decks.mjs';
 
 const data = await loadMatchData(5, 5);
@@ -19,7 +24,8 @@ function fixture(spell, distance) {
   const player = state.players[0];
   player.positionX = 200;
   state.players[1].positionX = 200 + distance;
-  for (const id of [spell, 12]) player.deck.unshift(...player.deck.splice(player.deck.indexOf(id), 1));
+  for (const id of [spell, 12])
+    player.deck.unshift(...player.deck.splice(player.deck.indexOf(id), 1));
   for (let slot = 0; slot < (spell === 202 ? 2 : 5); slot++) {
     assert.equal(drawCard(context(state, data, {}), player), true);
   }
@@ -56,7 +62,7 @@ function execute(state, macro) {
 
 function firstHit(spell, distance, starter) {
   const { state } = execute(fixture(spell, distance), starter);
-  return waitUntil(state, current => current.players[0].comboCount === 1);
+  return waitUntil(state, (current) => current.players[0].comboCount === 1);
 }
 
 test('V4 queues card cycling through hitstop and cancels 3A into a connecting 203', () => {
@@ -75,8 +81,11 @@ test('V4 queues card cycling through hitstop and cancels 3A into a connecting 20
   const cast = execute(cycled.state, USE_CARD);
   assert.deepEqual(cast.words, [BC]);
   assert.equal(cast.state.players[0].actionId, 603);
-  const confirmed = waitUntil(cast.state, state => {
-    assert.ok(state.players[1].actionId >= 50 && state.players[1].actionId < 150, 'Opponent left hitstun');
+  const confirmed = waitUntil(cast.state, (state) => {
+    assert.ok(
+      state.players[1].actionId >= 50 && state.players[1].actionId < 150,
+      'Opponent left hitstun',
+    );
     return state.players[0].comboCount === 2;
   });
   assert.equal(confirmed.players[0].hand.used.at(-1), 203);
@@ -92,8 +101,11 @@ test('V4 cancels into the 202 and 205 buffs while 6B projectiles continue the co
     const cast = execute(cycled.state, USE_CARD);
     assert.deepEqual(cast.words, [BC]);
     assert.equal(cast.state.players[0].actionId, spell + 400);
-    const confirmed = waitUntil(cast.state, state => {
-      assert.ok(state.players[1].actionId >= 50 && state.players[1].actionId < 150, 'Opponent left hitstun');
+    const confirmed = waitUntil(cast.state, (state) => {
+      assert.ok(
+        state.players[1].actionId >= 50 && state.players[1].actionId < 150,
+        'Opponent left hitstun',
+      );
       const player = state.players[0];
       return player.comboCount >= 2 && player.hand.used.includes(spell);
     });
@@ -103,7 +115,7 @@ test('V4 cancels into the 202 and 205 buffs while 6B projectiles continue the co
 
 test('V4 exposes cycling in non-cancellable recovery and keeps the attack timeline', () => {
   const { state } = execute(fixture(203, 400), 32);
-  const recovery = waitUntil(state, current => {
+  const recovery = waitUntil(state, (current) => {
     const p = current.players[0];
     return p.actionId === 302 && p.poseId >= 4 && !p.poseCancellable;
   });
@@ -114,7 +126,8 @@ test('V4 exposes cycling in non-cancellable recovery and keeps the attack timeli
   assert.equal(masks.delayMask[CHANGE_CARD], 1);
 
   const cycled = execute(recovery, CHANGE_CARD);
-  const p = cycled.state.players[0], unchanged = step(recovery).players[0];
+  const p = cycled.state.players[0],
+    unchanged = step(recovery).players[0];
   assert.deepEqual(cycled.words, [AB]);
   for (const key of ['actionId', 'sequenceId', 'currentFrame', 'poseId', 'poseFrame']) {
     assert.equal(p[key], unchanged[key]);
@@ -134,17 +147,33 @@ test('V4 replay inversion labels a physical A+B cycle during an ongoing combo', 
   const inputWords = new Uint16Array(start + press + 4);
   inputWords[start + press] = A | B;
   inputWords[start + press + 1] = BC;
-  const replay = { frameCount: inputWords.length, player1: { inputWords },
-    player2: { inputWords: new Uint16Array(inputWords.length) } };
-  const tape = tapeFor(stopped, replay, data, 0, true, { ...options, executor: createMacroExecutor,
-    labelEvent: (old, current) => realizedEvent(old, current, true, true) });
+  const replay = {
+    frameCount: inputWords.length,
+    player1: { inputWords },
+    player2: { inputWords: new Uint16Array(inputWords.length) },
+  };
+  const tape = tapeFor(stopped, replay, data, 0, true, {
+    ...options,
+    executor: createMacroExecutor,
+    labelEvent: (old, current) => realizedEvent(old, current, true, true),
+  });
 
-  assert.deepEqual(inverse(tape, 0, data, extractMacroMasks(stopped, 0, options), true),
-    { macro: CHANGE_CARD, bucket: 0, dt: press + 1, reason: null, command: true });
+  assert.deepEqual(inverse(tape, 0, data, extractMacroMasks(stopped, 0, options), true), {
+    macro: CHANGE_CARD,
+    bucket: 0,
+    dt: press + 1,
+    reason: null,
+    command: true,
+  });
   const cycled = tape.get(press + 1).state;
   tape.consume(press + 1);
-  assert.deepEqual(inverse(tape, 0, data, extractMacroMasks(cycled, 0, options), true),
-    { macro: USE_CARD, bucket: 0, dt: 1, reason: null, command: true });
+  assert.deepEqual(inverse(tape, 0, data, extractMacroMasks(cycled, 0, options), true), {
+    macro: USE_CARD,
+    bucket: 0,
+    dt: 1,
+    reason: null,
+    command: true,
+  });
 });
 
 test('V4 preserves held charge across a cycle and ignores the carried chord receipt', () => {

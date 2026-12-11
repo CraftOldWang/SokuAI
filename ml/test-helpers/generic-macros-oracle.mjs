@@ -31,16 +31,20 @@ const world = (w, face) => (face > 0 ? w : (w & ~12) | ((w & 4) << 1) | ((w & 8)
 const short = (p, k) => ((p.mem[k] | (p.mem[k + 1] << 8)) << 16) >> 16;
 const entered = (old, p) =>
   old.actionId !== p.actionId ||
-  (p.currentFrame === 0 && p.poseFrame === 0 && (old.currentFrame > 0 || old.sequenceId !== p.sequenceId));
+  (p.currentFrame === 0 &&
+    p.poseFrame === 0 &&
+    (old.currentFrame > 0 || old.sequenceId !== p.sequenceId));
 const inRange = (x, low, high) => x >= low && x <= high;
 const cache = new WeakMap();
 function character(p, charId) {
-  if (charId !== undefined && p.characterId !== charId) throw Error('Generic macro character mismatch');
+  if (charId !== undefined && p.characterId !== charId)
+    throw Error('Generic macro character mismatch');
   return p.characterId;
 }
 function charge(p) {
   if (!p.mem[2036] || !inRange(p.actionId, 300, 599)) return 0;
-  const held = p.prevWord & (p.actionId < 400 ? 16 : p.actionId < 410 ? 32 : p.actionId < 500 ? 64 : 96);
+  const held =
+    p.prevWord & (p.actionId < 400 ? 16 : p.actionId < 410 ? 32 : p.actionId < 500 ? 64 : 96);
   return held && !(held & (held - 1)) ? held : 0;
 }
 function attackWords(m, p, dashTicks = 1) {
@@ -110,14 +114,24 @@ function profile(data, p) {
   if (!char.dash) {
     char.dash = new Map();
     const normals = new Set(
-      Object.values(result).flatMap((table) => [...table].filter(([m]) => m < 40).flatMap(([, ids]) => [...ids])),
+      Object.values(result).flatMap((table) =>
+        [...table].filter(([m]) => m < 40).flatMap(([, ids]) => [...ids]),
+      ),
     );
     let dash = step(char.seed, 0, 136, data);
-    for (let tick = 1; tick <= 24 && dash.players[0].actionId === 200 && char.dash.size < 3; tick++) {
+    for (
+      let tick = 1;
+      tick <= 24 && dash.players[0].actionId === 200 && char.dash.size < 3;
+      tick++
+    ) {
       for (let m = 40; m <= 42; m++) {
         if (char.dash.has(m)) continue;
         const next = step(dash, 0, 8 | (16 << (m - 40)), data).players[0].actionId;
-        if (inRange(next, 300, 499) && !normals.has(next) && data.actionSequences(id, next).kind === 'ok') {
+        if (
+          inRange(next, 300, 499) &&
+          !normals.has(next) &&
+          data.actionSequences(id, next).kind === 'ok'
+        ) {
           char.dash.set(m, { id: next, tick });
           normals.add(next);
         }
@@ -160,7 +174,8 @@ function recipe(m, p, q, ground) {
   if (inRange(m, 13, 20)) return ground ? null : [128 | fly[m - 13]];
   if (inRange(m, 21, 24)) return guard(p.actionId) ? [128, 0, 128 | border[m - 21]] : null;
   if (inRange(m, 25, 27)) {
-    if ((ground && !downed(p.actionId)) || (!ground && (!inRange(p.actionId, 50, 149) || m === 27))) return null;
+    if ((ground && !downed(p.actionId)) || (!ground && (!inRange(p.actionId, 50, 149) || m === 27)))
+      return null;
     const button = !(p.prevWord & 16) ? 16 : !(p.prevWord & 32) ? 32 : 128;
     return [m === 27 ? 0 : (m === 25 ? 8 : 4) | button];
   }
@@ -168,17 +183,21 @@ function recipe(m, p, q, ground) {
   const card = p.hand.cards[0]?.id;
   if (m === 52) return p.hand.cards.length > 1 ? [256] : null;
   if (m === 51 || m === 54)
-    return card === undefined || (m === 54 && !inRange(card, 100, 199)) ? null : [512 | (m === 54 ? 2 : 0)];
+    return card === undefined || (m === 54 && !inRange(card, 100, 199))
+      ? null
+      : [512 | (m === 54 ? 2 : 0)];
   return null;
 }
 
 function receipt(m, old, p, ids) {
   const id = p.actionId;
-  if (m === 52) return p.inputData.keyInput.changeCard === 4 && old.inputData.keyInput.changeCard !== 4;
+  if (m === 52)
+    return p.inputData.keyInput.changeCard === 4 && old.inputData.keyInput.changeCard !== 4;
   if (m === 51 || m === 54) {
     const top = old.hand.cards[0]?.id;
     if (top === undefined) return false;
-    const consumed = p.hand.used.length > old.hand.used.length && p.hand.used[old.hand.used.length] === top;
+    const consumed =
+      p.hand.used.length > old.hand.used.length && p.hand.used[old.hand.used.length] === top;
     const skill = inRange(top, 100, 199);
     if (m === 54) return skill && consumed && id === 690 && old.actionId !== 690;
     if (id === 690) return false;
@@ -193,8 +212,10 @@ function receipt(m, old, p, ids) {
   if (m === 11 || m === 12) return id === m + 189 || id === m + 191;
   if (inRange(m, 13, 20)) return id === 214;
   if (inRange(m, 21, 24))
-    return inRange(old.actionId, 150, 158) &&
-      (id === [220, 222, 223, 224][m - 21] || (m === 23 && id === 226) || (m === 24 && id === 225));
+    return (
+      inRange(old.actionId, 150, 158) &&
+      (id === [220, 222, 223, 224][m - 21] || (m === 23 && id === 226) || (m === 24 && id === 225))
+    );
   return inRange(m, 25, 27) && (id === 197 + m - 25 || (m < 27 && id === 180 + m - 25));
 }
 
@@ -228,7 +249,8 @@ export function plansFor(state, side, { data, charId }) {
   const block = guard(p.actionId);
   const low = Boolean(p.prevWord & 2) || inRange(p.actionId, 154, 157) || p.actionId >= 163;
   const back = holdWord(low ? 4 : 2, p, q);
-  const neutralWaits = [{ node: root, wall: 0 }], guardedWaits = [{ node: root, wall: 0 }];
+  const neutralWaits = [{ node: root, wall: 0 }],
+    guardedWaits = [{ node: root, wall: 0 }];
   function delayed(activeTicks, guarded) {
     const waits = guarded ? guardedWaits : neutralWaits;
     while (waits.length <= activeTicks) {
@@ -259,8 +281,10 @@ export function plansFor(state, side, { data, charId }) {
     if (m <= 4 || m === 53 || (m >= 5 && m <= 10 && !ground)) continue;
     const ids = table.get(m);
     if ((inRange(m, 28, 50) && !ids) || (cancel && !open && m !== 52)) continue;
-    const escape = inRange(m, 21, 24), highJump = inRange(m, 8, 10);
-    const guardJump = block && highJump, guarded = guardJump || escape;
+    const escape = inRange(m, 21, 24),
+      highJump = inRange(m, 8, 10);
+    const guardJump = block && highJump,
+      guarded = guardJump || escape;
     const cardMove = m === 51 || m === 54;
     if (escape && !inRange(p.actionId, 150, 158)) continue;
     if (cardMove) {
@@ -273,10 +297,14 @@ export function plansFor(state, side, { data, charId }) {
     const facing = inRange(m, 25, 26) && !ground ? ownDirection(p, q) : p.direction;
     let words = base.map((w) => world(w, facing));
     // A held attack/card needs a fresh edge. Motions already release the button.
-    if (words.length === 1 && words[0] & p.prevWord & 1008 && !inRange(m, 25, 27)) words = [0, ...words];
+    if (words.length === 1 && words[0] & p.prevWord & 1008 && !inRange(m, 25, 27))
+      words = [0, ...words];
     const wake = ground && inRange(m, 25, 27);
-    for (const [bucket, delay] of (guarded || cancel && open && m !== 52 ? DELAY_BUCKETS : [0]).entries()) {
-      const end = guardJump ? DELAY_BUCKETS[bucket + 1] ?? delay + 1 : delay + 1;
+    for (const [bucket, delay] of (guarded || (cancel && open && m !== 52)
+      ? DELAY_BUCKETS
+      : [0]
+    ).entries()) {
+      const end = guardJump ? (DELAY_BUCKETS[bucket + 1] ?? delay + 1) : delay + 1;
       for (let tick = delay; tick < end && !plans[m].has(delay); tick++) {
         const wait = delayed(tick, guarded);
         const start = wait?.node.state.players[side];
@@ -288,7 +316,7 @@ export function plansFor(state, side, { data, charId }) {
         } else if (highJump) {
           variants = [[world(base[0], start.direction)]];
         } else if (cardMove) {
-          const press = 512 | (m === 54 ? (start.prevWord & 14) || 2 : 0);
+          const press = 512 | (m === 54 ? start.prevWord & 14 || 2 : 0);
           variants = [[press]];
           if (start.inputData.keyInput.spellcard || start.inputData.bufferedKeyInput.spellcard)
             variants.push([press & 15, press]);
@@ -299,7 +327,8 @@ export function plansFor(state, side, { data, charId }) {
           let old = node.state.players[side];
           if (escape && !inRange(old.actionId, 150, 158)) continue;
           const after = step(node.state, side, input.at(-1), data);
-          let now = after.players[side], elapsed = input.length;
+          let now = after.players[side],
+            elapsed = input.length;
           if (wake && downed(now.actionId)) {
             const replay = replayStepper(after, data);
             while (downed(after.players[side].actionId) && elapsed < 150) {
@@ -310,7 +339,13 @@ export function plansFor(state, side, { data, charId }) {
             now = after.players[side];
           }
           if (!receipt(m, old, now, ids)) continue;
-          const plan = {words:input, wait:wait.wall, elapsed:elapsed + wait.wall, expected:now.actionId, ids};
+          const plan = {
+            words: input,
+            wait: wait.wall,
+            elapsed: elapsed + wait.wall,
+            expected: now.actionId,
+            ids,
+          };
           if (guarded && wait.wall) plan.waitWord = back;
           plans[m].set(delay, plan);
           break;
@@ -335,8 +370,12 @@ export function extractMacroMasks(state, side, options) {
     for (const [delay, plan] of list) {
       delayMask[m] |= 1 << DELAY_BUCKETS.indexOf(delay);
       const action = state.players[side].actionId;
-      if (!plan.hold && (m !== 52 && inRange(action, 300, 599) ||
-          guard(action) && (inRange(m, 8, 10) || inRange(m, 21, 24)))) isCancelContext = true;
+      if (
+        !plan.hold &&
+        ((m !== 52 && inRange(action, 300, 599)) ||
+          (guard(action) && (inRange(m, 8, 10) || inRange(m, 21, 24))))
+      )
+        isCancelContext = true;
     }
   }
   return { macroMask, delayMask, legalMacroCount, isCancelContext };
@@ -387,7 +426,8 @@ export function createMacroExecutor(options) {
     startMacro(state, m, delay = 0) {
       observe(state);
       const plan = plansFor(state, side, options)[m]?.get(delay);
-      if (active || !plan) throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);
+      if (active || !plan)
+        throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);
       active = { plan, m, delay };
       elapsed = 0;
       previous = null;
@@ -402,11 +442,19 @@ export function createMacroExecutor(options) {
       previous = state;
       const { plan, m } = active;
       if (plan.hold) return holdWord(m, state.players[side], state.players[1 - side]);
-      return elapsed < plan.wait ? plan.waitWord ?? 0 : plan.words[Math.min(elapsed - plan.wait, plan.words.length - 1)];
+      return elapsed < plan.wait
+        ? (plan.waitWord ?? 0)
+        : plan.words[Math.min(elapsed - plan.wait, plan.words.length - 1)];
     },
     status() {
       return active
-        ? { active: true, macroId: active.m, delayBucket: active.delay, elapsedFrames: elapsed, committed: false }
+        ? {
+            active: true,
+            macroId: active.m,
+            delayBucket: active.delay,
+            elapsedFrames: elapsed,
+            committed: false,
+          }
         : last;
     },
     lastOutcome() {

@@ -1,3 +1,4 @@
+# 链路 4 · 对手角色训练课程。校验快照池摘要后按场景和标签建索引；episode 按种子返回对手及开局参数，Round 3A 有独立的抽样分支。
 """Seeded reset and matchup selection for the V3.3 normal-rival pilot."""
 
 import hashlib
@@ -26,7 +27,9 @@ class NormalRivalCurriculum:
         for index, row in enumerate(self.rows):
             if row.get("targetChar") != self.char or row.get("opponent") not in range(20):
                 raise ValueError("Normal snapshot character mismatch")
-            self.positions[row["category"]].setdefault(row["tag"], []).append((index, row["opponent"]))
+            self.positions[row["category"]].setdefault(row["tag"], []).append(
+                (index, row["opponent"])
+            )
             self.chars.add(row["opponent"])
             if self.round3a:
                 decks = row.get("modernSnapshotDecks", [])
@@ -50,13 +53,29 @@ class NormalRivalCurriculum:
             elif char in self.peers:
                 self.peers[char].append(path)
         if self.char not in RIVALS or self.youmu is None or not all(self.peers.values()):
-            raise ValueError("Normal curriculum needs four peer anchors and the frozen U420 opponent")
+            raise ValueError(
+                "Normal curriculum needs four peer anchors and the frozen U420 opponent"
+            )
         if self.round3a and not self.u200:
             raise ValueError("Round 3A requires the frozen U200 opponent")
-        self.shares = ({"cross": .35, "u420": .175, "u200": .175, "selfplay": .15*(1-args.normal_lua_share),
-                        "lua": .15*args.normal_lua_share, "snapshot": .15} if self.round3a else
-                       {"cross": .40, "u420": .25, "selfplay": .25*(1-args.normal_lua_share),
-                        "lua": .25*args.normal_lua_share, "snapshot": .10})
+        self.shares = (
+            {
+                "cross": 0.35,
+                "u420": 0.175,
+                "u200": 0.175,
+                "selfplay": 0.15 * (1 - args.normal_lua_share),
+                "lua": 0.15 * args.normal_lua_share,
+                "snapshot": 0.15,
+            }
+            if self.round3a
+            else {
+                "cross": 0.40,
+                "u420": 0.25,
+                "selfplay": 0.25 * (1 - args.normal_lua_share),
+                "lua": 0.25 * args.normal_lua_share,
+                "snapshot": 0.10,
+            }
+        )
 
     def episode(self, args, pool, seed):
         rng = random.Random((args.seed << 32) ^ seed ^ 0x33B)
@@ -64,28 +83,39 @@ class NormalRivalCurriculum:
             return self.round3a_episode(args, pool, rng)
         draw = rng.random()
         options = {"fullMatch": True, "maxFrames": args.full_match_frames}
-        if draw < .40:
+        if draw < 0.40:
             category, char = "cross", rng.choice(tuple(self.peers))
-        elif draw < .65:
+        elif draw < 0.65:
             category, char = "u420", 5
-        elif draw < .90:
+        elif draw < 0.90:
             if rng.random() < args.normal_lua_share:
                 difficulty = rng.choice(("normal", "hard"))
                 opponent = {"type": "lua", "oppCharId": 5, "scriptId": f"local-youmu-{difficulty}"}
                 return opponent, {**options, "curriculumCategory": "lua"}
             category, char = "selfplay", self.char
         else:
+            # 基础课程先按权重选场景，再均匀选该场景的标签，最后在标签内抽快照；条目多的标签不会因此更常被选。
             scenario = rng.choices(SNAPSHOT_CATEGORIES, weights=(3, 2, 2, 3))[0]
             tag_group = rng.choice(tuple(self.positions[scenario].values()))
             index, char = rng.choice(tag_group)
             category = "snapshot"
-            options = {"snapshotPool": str(self.path), "normalPoolSha256": self.digest, "normalIndex": index,
-                       "normalChar": self.char, "snapshotHorizon": args.snapshot_horizon, "oppChars": (char,)}
+            options = {
+                "snapshotPool": str(self.path),
+                "normalPoolSha256": self.digest,
+                "normalIndex": index,
+                "normalChar": self.char,
+                "snapshotHorizon": args.snapshot_horizon,
+                "oppChars": (char,),
+            }
         options["curriculumCategory"] = category
         if char == 5:
-            if category == "snapshot" and rng.random() < .5:
+            if category == "snapshot" and rng.random() < 0.5:
                 difficulty = rng.choice(("normal", "hard"))
-                return {"type": "lua", "oppCharId": 5, "scriptId": f"local-youmu-{difficulty}"}, options
+                return {
+                    "type": "lua",
+                    "oppCharId": 5,
+                    "scriptId": f"local-youmu-{difficulty}",
+                }, options
             path = self.youmu
         elif char == self.char:
             path = rng.choice(tuple(pool.snapshots) or (pool.bc_path,))
@@ -93,40 +123,82 @@ class NormalRivalCurriculum:
             path = rng.choice(self.peers[char])
         else:
             return {"type": "lua", "oppCharId": char, "scriptSeed": rng.getrandbits(32)}, options
-        opponent = {"type": "neural", "pool": "selfplay" if char == self.char else "anchor", "oppCharId": char,
-                    "modelPath": str(path), "name": path.stem, "temp": args.opp_temp}
+        opponent = {
+            "type": "neural",
+            "pool": "selfplay" if char == self.char else "anchor",
+            "oppCharId": char,
+            "modelPath": str(path),
+            "name": path.stem,
+            "temp": args.opp_temp,
+        }
         return opponent, options
 
     def round3a_episode(self, args, pool, rng):
         category = rng.choices(tuple(self.shares), weights=tuple(self.shares.values()))[0]
-        options = {"fullMatch": True, "maxFrames": args.full_match_frames, "modernDecks": True, "round3a": True,
-                   "curriculumCategory": category}
+        options = {
+            "fullMatch": True,
+            "maxFrames": args.full_match_frames,
+            "modernDecks": True,
+            "round3a": True,
+            "curriculumCategory": category,
+        }
         if category == "lua":
-            return {"type": "lua", "oppCharId": 5, "scriptId": "local-youmu-" + rng.choice(("normal", "hard"))}, options
+            return {
+                "type": "lua",
+                "oppCharId": 5,
+                "scriptId": "local-youmu-" + rng.choice(("normal", "hard")),
+            }, options
         if category == "snapshot":
-            groups = [(k, w) for k, w in (("punish", 48), ("hitconfirm", 29), ("post_escape", 20), ("initiative", 3))
-                      if self.positions[k]]
+            groups = [
+                (k, w)
+                for k, w in (
+                    ("punish", 48),
+                    ("hitconfirm", 29),
+                    ("post_escape", 20),
+                    ("initiative", 3),
+                )
+                if self.positions[k]
+            ]
             scenario = rng.choices([k for k, _ in groups], weights=[w for _, w in groups])[0]
             tags = tuple(self.positions[scenario])
             tag = rng.choices(tags, weights=[8 if "623" in t else 1 for t in tags])[0]
             index, char = rng.choice(self.positions[scenario][tag])
             row = self.rows[index]
-            options = {"curriculumCategory": category, "round3a": True, "scenarioTag": tag,
-                       "snapshotPool": str(self.path), "normalPoolSha256": self.digest,
-                       "normalIndex": index, "normalChar": self.char, "snapshotHorizon": args.snapshot_horizon,
-                       "oppChars": (char,), "modernDecks": True, "modernSnapshotDecks": row["modernSnapshotDecks"]}
+            options = {
+                "curriculumCategory": category,
+                "round3a": True,
+                "scenarioTag": tag,
+                "snapshotPool": str(self.path),
+                "normalPoolSha256": self.digest,
+                "normalIndex": index,
+                "normalChar": self.char,
+                "snapshotHorizon": args.snapshot_horizon,
+                "oppChars": (char,),
+                "modernDecks": True,
+                "modernSnapshotDecks": row["modernSnapshotDecks"],
+            }
         elif category == "cross":
-            char = rng.choices(tuple(self.peers), weights=[2 if c in (7, 13) else 1 for c in self.peers])[0]
+            char = rng.choices(
+                tuple(self.peers), weights=[2 if c in (7, 13) else 1 for c in self.peers]
+            )[0]
         else:
             char = self.char if category == "selfplay" else 5
         if char == 5:
             source = self.rows[index].get("sourceYoumu") if category == "snapshot" else category
-            path = {"u420": self.youmu, "u200": self.u200}.get(source) or rng.choice((self.youmu, self.u200))
+            path = {"u420": self.youmu, "u200": self.u200}.get(source) or rng.choice(
+                (self.youmu, self.u200)
+            )
         elif char == self.char:
             path = rng.choice(tuple(pool.snapshots) or (pool.bc_path,))
         elif char in self.peers:
             path = rng.choice(self.peers[char])
         else:
             return {"type": "lua", "oppCharId": char, "scriptSeed": rng.getrandbits(32)}, options
-        return {"type": "neural", "pool": "selfplay" if char == self.char else "anchor", "oppCharId": char,
-                "modelPath": str(path), "name": path.stem, "temp": args.opp_temp}, options
+        return {
+            "type": "neural",
+            "pool": "selfplay" if char == self.char else "anchor",
+            "oppCharId": char,
+            "modelPath": str(path),
+            "name": path.stem,
+            "temp": args.opp_temp,
+        }, options

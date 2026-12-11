@@ -1,3 +1,5 @@
+// 链路 3 旧版逐帧策略的 2C 跳跃控制器，与 train_2c_jump.py 的入招特征对应。
+// 进入 2C 后抽取退出时机和跳跃方向，供运行时调整输入。
 const JUMP_DIRECTION = { 208: 3, 209: 5, 210: 6 };
 
 function selectExit(model, own, env, rng) {
@@ -8,14 +10,14 @@ function selectExit(model, own, env, rng) {
     for (let i = 0; i < context.length; i++) {
       distance += ((entry[i] - context[i]) / model.scale[i]) ** 2;
     }
-    return -0.5 * distance / model.bandwidth ** 2;
+    return (-0.5 * distance) / model.bandwidth ** 2;
   });
   const largest = Math.max(...scores);
-  const weights = scores.map(score => Math.exp(score - largest));
+  const weights = scores.map((score) => Math.exp(score - largest));
   const total = weights.reduce((sum, weight) => sum + weight, 0);
   let draw = rng();
   for (let i = 0; i < weights.length; i++) {
-    draw -= 0.95 * weights[i] / total + 0.05 / weights.length;
+    draw -= (0.95 * weights[i]) / total + 0.05 / weights.length;
     if (draw <= 0 || i === weights.length - 1) return model.examples[i];
   }
 }

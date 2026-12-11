@@ -1,4 +1,7 @@
+# 链路 3 旧版 2C 跳跃控制器的拟合脚本：从妖梦进入 2C 时的状态估计跳跃方向和时机。
+# 拟合结果供逐帧策略的专用控制器使用。
 """Fit a local conditional distribution of jump direction and timing at Youmu 2C entry."""
+
 import json
 from pathlib import Path
 
@@ -19,7 +22,9 @@ def read_bouts():
     for ep in meta["episodes"]:
         lo = ep["start"]
         hi = lo + ep["length"]
-        for start in lo + 1 + np.flatnonzero((moves[lo+1:hi] == 412) & (moves[lo:hi-1] != 412)):
+        for start in (
+            lo + 1 + np.flatnonzero((moves[lo + 1 : hi] == 412) & (moves[lo : hi - 1] != 412))
+        ):
             end = start + 1
             while end < hi and moves[end] == 412:
                 end += 1
@@ -30,7 +35,7 @@ def read_bouts():
             dest = int(moves[end])
             jump = dest if dest in (208, 209, 210) else 0
             context = [own[start, 5], *env[start, :4]]
-            rows.append((context, jump, int(end-start), ep["replayId"], ep["group"]))
+            rows.append((context, jump, int(end - start), ep["replayId"], ep["group"]))
     return rows, censored
 
 
@@ -81,14 +86,28 @@ def main():
             median = ages[mask][order][np.searchsorted(cum, cum[-1] / 2)]
             delay_errors.append(abs(age - median))
     tag = "youmu_bc_v2_2c_jump"
-    policy = dict(arch="youmu-2c-jump", base=BASE+".json", version=tag, scale=scale.tolist(),
-                  bandwidth=bw, examples=[[list(map(float,r[0])),r[1],r[2]] for r in train])
-    report = dict(train=len(train), heldOut=len(val), interruptedOrTruncated=censored,
-                  valGroups=split["valGroups"], bandwidth=bw, correct=hits, majorityCorrect=majority_hits,
-                  timingMAEGivenHumanDirection=float(np.mean(delay_errors)),
-                  heldOutJumps=len(delay_errors), trainExitCounts={c:int(sum(labels==c)) for c in choices})
+    policy = dict(
+        arch="youmu-2c-jump",
+        base=BASE + ".json",
+        version=tag,
+        scale=scale.tolist(),
+        bandwidth=bw,
+        examples=[[list(map(float, r[0])), r[1], r[2]] for r in train],
+    )
+    report = dict(
+        train=len(train),
+        heldOut=len(val),
+        interruptedOrTruncated=censored,
+        valGroups=split["valGroups"],
+        bandwidth=bw,
+        correct=hits,
+        majorityCorrect=majority_hits,
+        timingMAEGivenHumanDirection=float(np.mean(delay_errors)),
+        heldOutJumps=len(delay_errors),
+        trainExitCounts={c: int(sum(labels == c)) for c in choices},
+    )
     (MODELS / f"{tag}.json").write_text(json.dumps(policy), encoding="utf8")
-    (MODELS / f"{tag}_metrics.json").write_text(json.dumps(report,indent=2), encoding="utf8")
+    (MODELS / f"{tag}_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     print(json.dumps(report))
 
 

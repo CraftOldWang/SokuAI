@@ -30,6 +30,7 @@ tests/*
 !tests/*.mjs
 !tests/*.py
 analysis/*
+!analysis/README.md
 !analysis/*.mjs
 !analysis/pressure/
 !analysis/combo/

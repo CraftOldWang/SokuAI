@@ -3,25 +3,44 @@ import test from 'node:test';
 import { advance, loadMatchData, startMatch } from '../battle/engine.mjs';
 import { Eb as context, sa as setAction, ua as drawCard } from '../battle/game-rules.mjs';
 import { encodeMacroStep } from './export-macro-dataset.mjs';
-import { GENERIC_MACRO_ENV_DIM, GENERIC_MACRO_V3_SCHEMA, GENERIC_MACRO_V3_SELF_DIM } from './features.mjs';
 import {
-  createLazyPlanSession, createMacroExecutor, DELAY_BUCKETS, extractMacroMasks,
-  labelGenericDecision, labelGenericEvent, MACRO_COUNT,
+  GENERIC_MACRO_ENV_DIM,
+  GENERIC_MACRO_V3_SCHEMA,
+  GENERIC_MACRO_V3_SELF_DIM,
+} from './features.mjs';
+import {
+  createLazyPlanSession,
+  createMacroExecutor,
+  DELAY_BUCKETS,
+  extractMacroMasks,
+  labelGenericDecision,
+  labelGenericEvent,
+  MACRO_COUNT,
 } from './generic-macros.mjs';
 
 const rivals = [0, 2, 6, 7, 13];
 const matchData = loadMatchData(rivals);
-const optionsFor = (data, charId, side = 0) => ({ data, charId, side, macroSchema: GENERIC_MACRO_V3_SCHEMA });
+const optionsFor = (data, charId, side = 0) => ({
+  data,
+  charId,
+  side,
+  macroSchema: GENERIC_MACRO_V3_SCHEMA,
+});
 const step = (state, { data, side }, word, other = 0) =>
   advance(state, side ? other : word, side ? word : other, data, {});
 
 function label(state, { data, side }, words) {
   const input = Array(state.inputIndex).fill(0);
-  return labelGenericDecision(state, {
-    frameCount: input.length + words.length,
-    player1: { inputWords: input.concat(side ? words.map(() => 0) : words) },
-    player2: { inputWords: input.concat(side ? words : words.map(() => 0)) },
-  }, side, data);
+  return labelGenericDecision(
+    state,
+    {
+      frameCount: input.length + words.length,
+      player1: { inputWords: input.concat(side ? words.map(() => 0) : words) },
+      player2: { inputWords: input.concat(side ? words : words.map(() => 0)) },
+    },
+    side,
+    data,
+  );
 }
 
 function assertCommand(result, macro, bucket, dt) {
@@ -48,13 +67,20 @@ function execute(state, options, macro, bucket) {
 test('a human second D press verifies all four grounded Border Escape directions on either side', async () => {
   const data = await matchData;
   for (const [index, charId] of rivals.entries()) {
-    const side = index % 2, options = optionsFor(data, charId, side);
+    const side = index % 2,
+      options = optionsFor(data, charId, side);
     let state = startMatch(data, charId, 7, 14, charId);
     setAction(context(state, data, {}), state.players[side], 151);
-    const back = side ? 8 : 4, forward = side ? 4 : 8;
+    const back = side ? 8 : 4,
+      forward = side ? 4 : 8;
     state = step(step(state, options, 128 | back), options, back);
     const masks = extractMacroMasks(state, side, options);
-    for (const [i, [word, action]] of [[130, 220], [130 | back, 222], [128 | forward, 223], [128 | back, 224]].entries()) {
+    for (const [i, [word, action]] of [
+      [130, 220],
+      [130 | back, 222],
+      [128 | forward, 223],
+      [128 | back, 224],
+    ].entries()) {
       const macro = 21 + i;
       assert.ok(masks.delayMask[macro] & 1);
       assert.equal(masks.isCancelContext, true);
@@ -66,7 +92,11 @@ test('a human second D press verifies all four grounded Border Escape directions
       let branch = result.state;
       for (let tick = 0; tick < 12; tick++) {
         const next = step(branch, options, 0);
-        assert.ok(![21, 22, 23, 24].includes(labelGenericEvent(branch.players[side], next.players[side], options)?.macro));
+        assert.ok(
+          ![21, 22, 23, 24].includes(
+            labelGenericEvent(branch.players[side], next.players[side], options)?.macro,
+          ),
+        );
         branch = next;
       }
     }
@@ -74,25 +104,33 @@ test('a human second D press verifies all four grounded Border Escape directions
 });
 
 test('air Border Escapes use their own receipts and wrong block cannot Border Escape', async () => {
-  const data = await matchData, options = optionsFor(data, 2);
+  const data = await matchData,
+    options = optionsFor(data, 2);
   let state = startMatch(data, 2, 7, 14, 2);
   state.players[0].positionY = 195;
   setAction(context(state, data, {}), state.players[0], 158);
   state = step(step(state, options, 132), options, 4);
   const { delayMask } = extractMacroMasks(state, 0, options);
   assert.deepEqual([...delayMask.slice(21, 23)], [0, 0]);
-  for (const [macro, word, action] of [[23, 136, 226], [24, 132, 225]]) {
+  for (const [macro, word, action] of [
+    [23, 136, 226],
+    [24, 132, 225],
+  ]) {
     assert.ok(delayMask[macro] & 1);
     assertCommand(label(state, options, [word]), macro, 0, 1);
     assert.equal(execute(state, options, macro, 0).state.players[0].actionId, action);
   }
   const wrongBlock = startMatch(data, 2, 7, 14, 2);
   setAction(context(wrongBlock, data, {}), wrongBlock.players[0], 165);
-  assert.deepEqual([...extractMacroMasks(wrongBlock, 0, options).delayMask.slice(21, 25)], [0, 0, 0, 0]);
+  assert.deepEqual(
+    [...extractMacroMasks(wrongBlock, 0, options).delayMask.slice(21, 25)],
+    [0, 0, 0, 0],
+  );
 });
 
 test('High Jump holds guard through hitstop and exits live blockstun on the first legal frame', async () => {
-  const data = await matchData, options = optionsFor(data, 0);
+  const data = await matchData,
+    options = optionsFor(data, 0);
   let block = startMatch(data, 0, 7, 14, 0);
   block.players[0].positionX = 300;
   block.players[1].positionX = 350;
@@ -106,8 +144,11 @@ test('High Jump holds guard through hitstop and exits live blockstun on the firs
   assert.deepEqual([...masks.delayMask.slice(8, 11)], [16, 16, 16]);
   assert.equal(masks.isCancelContext, true);
   for (const [i, word] of [129, 137, 133].entries()) {
-    const macro = 8 + i, action = 208 + i, bucket = 4;
-    let reference = block, dt = 1;
+    const macro = 8 + i,
+      action = 208 + i,
+      bucket = 4;
+    let reference = block,
+      dt = 1;
     while (step(reference, options, word).players[0].actionId !== action && dt < 35) {
       reference = step(reference, options, 4);
       dt++;
@@ -123,7 +164,8 @@ test('High Jump holds guard through hitstop and exits live blockstun on the firs
 
   // The replay can use either the held D chord or the equivalent 28 motion.
   let recovery = block;
-  while (step(recovery, options, 129).players[0].actionId !== 208) recovery = step(recovery, options, 4);
+  while (step(recovery, options, 129).players[0].actionId !== 208)
+    recovery = step(recovery, options, 4);
   const setup = Array(recovery.inputIndex - block.inputIndex).fill(4);
   setup[setup.length - 1] = 128;
   const held = setup.reduce((state, word) => step(state, options, word), block);
@@ -168,7 +210,8 @@ test('skill declarations, direct skill use, system cards and spell cards give di
 });
 
 test('a held card input declares the skill on the same tick the attack recovers', async () => {
-  const data = await matchData, options = optionsFor(data, 0);
+  const data = await matchData,
+    options = optionsFor(data, 0);
   let state = withCard(data, 0, 104);
   state.players[0].positionX = 300;
   state.players[1].positionX = 365;
@@ -193,11 +236,15 @@ test('a held card input declares the skill on the same tick the attack recovers'
 });
 
 test('a spell that pays its cost during startup has one cast label', async () => {
-  const data = await matchData, options = optionsFor(data, 2);
+  const data = await matchData,
+    options = optionsFor(data, 2);
   const start = withCard(data, 2, 200);
   let state = step(start, options, 512);
-  assert.deepEqual(labelGenericEvent(start.players[0], state.players[0], options),
-    { macro: 51, id: 600, kind: 'card' });
+  assert.deepEqual(labelGenericEvent(start.players[0], state.players[0], options), {
+    macro: 51,
+    id: 600,
+    kind: 'card',
+  });
   assert.deepEqual(state.players[0].hand.used, []);
   for (let i = 0; i < 20 && !state.players[0].hand.used.length; i++) {
     const next = step(state, options, 0);

@@ -1,3 +1,4 @@
+// 链路 1｜无界面对战入口。reset 建立对局，step 接收双方各一个 16 位输入字，observe 可读取最近的观测。
 import { advance, copy, loadMatchData, startMatch } from './engine.mjs';
 import { ub as characterKey } from './game-rules.mjs';
 import { loadYoumuDriver } from './youmu-ai.mjs';
@@ -19,12 +20,25 @@ function project({ frame, inputIndex, matchState, players }, inputs = null) {
     inputIndex,
     matchState,
     inputs,
-    players: players.map(({ characterId, positionX, positionY, direction, actionId, hp, hitstop }) =>
-      ({ characterId, positionX, positionY, direction, actionId, hp, hitstop })),
+    players: players.map(
+      ({ characterId, positionX, positionY, direction, actionId, hp, hitstop }) => ({
+        characterId,
+        positionX,
+        positionY,
+        direction,
+        actionId,
+        hp,
+        hitstop,
+      }),
+    ),
   };
 }
 
-export async function createHeadlessEnv({ historyFrames = 120, character1 = 0, character2 = 5 } = {}) {
+export async function createHeadlessEnv({
+  historyFrames = 120,
+  character1 = 0,
+  character2 = 5,
+} = {}) {
   nonNegativeInteger(historyFrames, 'historyFrames');
   if (!Number.isInteger(character1) || !characterKey(character1)) {
     throw new RangeError(`Unknown P1 character id: ${character1}`);
@@ -91,6 +105,7 @@ export async function createHeadlessEnv({ historyFrames = 120, character1 = 0, c
     }
     const ai = await loadYoumuDriver(data, { seed, difficulty, side, scripts });
     requireState();
+    // Lua 驱动也有内部状态。重置或读档后需重建驱动；同一状态重复取输入时复用上次结果。
     const boundTimeline = timeline;
     let lastState;
     let lastInput;

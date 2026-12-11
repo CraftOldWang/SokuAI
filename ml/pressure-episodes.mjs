@@ -1,3 +1,4 @@
+// 链路 4 · worker 的开局采样器。将 reset 配置解析成对手和可选快照；种子与用途名共同派生随机流。
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { godOpponent } from '../battle/god-ai.mjs';
@@ -7,52 +8,89 @@ import { specialistProfiles } from './specialist-drill.mjs';
 
 // Adjacent rollout seeds should sample unrelated first draws from xorshift.
 export function episodeRng(seed, stream) {
-  return makeRng(createHash('sha256').update(stream + '/' + seed).digest().readUInt32LE());
+  return makeRng(
+    createHash('sha256')
+      .update(stream + '/' + seed)
+      .digest()
+      .readUInt32LE(),
+  );
 }
 
-export function createEpisodeSampler(mirrorOnly, generic=false, loadPool=loadTrainingPool) {
-  const defaults = mirrorOnly ? [5] : Array.from({length:20}, (_,i) => i);
+export function createEpisodeSampler(mirrorOnly, generic = false, loadPool = loadTrainingPool) {
+  const defaults = mirrorOnly ? [5] : Array.from({ length: 20 }, (_, i) => i);
   const pools = new Map();
-  return async config => {
-    if ([config.specialistPool,config.comboPool,config.snapshotPool,config.grpoPool].filter(Boolean).length>1) throw Error('Choose one reset pool per episode');
+  return async (config) => {
+    if (
+      [config.specialistPool, config.comboPool, config.snapshotPool, config.grpoPool].filter(
+        Boolean,
+      ).length > 1
+    )
+      throw Error('Choose one reset pool per episode');
     if (config.normalPoolSha256 !== undefined || config.normalIndex !== undefined) {
-      if (!generic || !config.snapshotPool || !/^[a-f0-9]{64}$/.test(config.normalPoolSha256) ||
-          !Number.isInteger(config.normalIndex) || config.normalIndex < 0)
+      if (
+        !generic ||
+        !config.snapshotPool ||
+        !/^[a-f0-9]{64}$/.test(config.normalPoolSha256) ||
+        !Number.isInteger(config.normalIndex) ||
+        config.normalIndex < 0
+      )
         throw Error('Expected a verified generic normal snapshot reset');
-      const path = resolve(config.snapshotPool), options = {normal:true,verifiedSha256:config.normalPoolSha256};
-      const cacheKey = JSON.stringify(['normal',path,options.verifiedSha256]);
-      if (!pools.has(cacheKey)) pools.set(cacheKey,await loadPool(path,options));
+      const path = resolve(config.snapshotPool),
+        options = { normal: true, verifiedSha256: config.normalPoolSha256 };
+      const cacheKey = JSON.stringify(['normal', path, options.verifiedSha256]);
+      if (!pools.has(cacheKey)) pools.set(cacheKey, await loadPool(path, options));
       const snapshot = pools.get(cacheKey).at(config.normalIndex);
-      if (snapshot.key.targetChar !== config.normalChar || snapshot.key.opponent !== config.opponent?.oppCharId ||
-          (config.oppChars && !config.oppChars.includes(snapshot.key.opponent))) throw Error('Normal snapshot matchup mismatch');
-      return {opponent:{...config.opponent},snapshot};
+      if (
+        snapshot.key.targetChar !== config.normalChar ||
+        snapshot.key.opponent !== config.opponent?.oppCharId ||
+        (config.oppChars && !config.oppChars.includes(snapshot.key.opponent))
+      )
+        throw Error('Normal snapshot matchup mismatch');
+      return { opponent: { ...config.opponent }, snapshot };
     }
+    // GRPO 用指定索引取同一锚点，按角色和快照标签选陪练，使组内轨迹共享起点。
     if (config.grpoPool) {
-      const path = resolve(config.grpoPool), key = JSON.stringify(['grpo', path, config.grpoPoolSha256]);
+      const path = resolve(config.grpoPool),
+        key = JSON.stringify(['grpo', path, config.grpoPoolSha256]);
       const verifiedSha256 = config.grpoPoolSha256;
-      if (!pools.has(key)) pools.set(key,await loadPool(path,{grpo:true, verifiedSha256}));
-      const pool = pools.get(key), snapshot = pool.at?.(config.grpoIndex);
-      if (!snapshot || snapshot.key.targetChar !== config.grpoChar) throw Error('GRPO anchor character mismatch');
-      const {category, opponent:oppCharId} = snapshot.key;
-      let opponent = {type:'always-tech', oppCharId};
+      if (!pools.has(key)) pools.set(key, await loadPool(path, { grpo: true, verifiedSha256 }));
+      const pool = pools.get(key),
+        snapshot = pool.at?.(config.grpoIndex);
+      if (!snapshot || snapshot.key.targetChar !== config.grpoChar)
+        throw Error('GRPO anchor character mismatch');
+      const { category, opponent: oppCharId } = snapshot.key;
+      let opponent = { type: 'always-tech', oppCharId };
       if (snapshot.key.tag === 'post_guard_28' || snapshot.key.tag === 'post_guard_2dd')
-        opponent = {type:'masher', oppCharId};
-      if (snapshot.key.tag === 'blocked_623c')
-        opponent = {type:'patient_punisher', oppCharId};
-      if (category === 'remilia_22b') opponent = {type:'remilia_22b', oppCharId};
-      if (snapshot.key.tag === 'okizeme') opponent = {type:'defense-sparring', oppCharId,
-        wakeupMix:true, whiffPunish:config.whiffPunish};
+        opponent = { type: 'masher', oppCharId };
+      if (snapshot.key.tag === 'blocked_623c') opponent = { type: 'patient_punisher', oppCharId };
+      if (category === 'remilia_22b') opponent = { type: 'remilia_22b', oppCharId };
+      if (snapshot.key.tag === 'okizeme')
+        opponent = {
+          type: 'defense-sparring',
+          oppCharId,
+          wakeupMix: true,
+          whiffPunish: config.whiffPunish,
+        };
       if (snapshot.key.targetChar !== 5) {
         if (!pool.opponentModel) throw Error('Rival GRPO pool must supply its Youmu policy');
-        opponent = {type:'neural', oppCharId, modelPath:pool.opponentModel, name:'Youmu V4_3'};
+        opponent = { type: 'neural', oppCharId, modelPath: pool.opponentModel, name: 'Youmu V4_3' };
       }
-      return {opponent,snapshot};
+      return { opponent, snapshot };
     }
     const drill = config.comboPool || config.specialistPool;
-    const opp = drill ? {type:config.comboPool?'always-tech':'specialist', oppCharId:config.opponent?.oppCharId} : {...config.opponent};
+    const opp = drill
+      ? {
+          type: config.comboPool ? 'always-tech' : 'specialist',
+          oppCharId: config.opponent?.oppCharId,
+        }
+      : { ...config.opponent };
     if (!drill && config.scriptId !== undefined) opp.scriptId = config.scriptId;
     let allowed = config.oppChars ?? defaults;
-    if (!Array.isArray(allowed) || !allowed.length || allowed.some(id => !defaults.includes(id))) {
+    if (
+      !Array.isArray(allowed) ||
+      !allowed.length ||
+      allowed.some((id) => !defaults.includes(id))
+    ) {
       throw Error('Invalid worker oppChars');
     }
     const poolPath = config.specialistPool || config.comboPool || config.snapshotPool;
@@ -61,33 +99,56 @@ export function createEpisodeSampler(mirrorOnly, generic=false, loadPool=loadTra
       const path = resolve(poolPath);
       const genericCombo = generic && !!config.comboPool;
       const verifiedSha256 = config.comboPool ? config.comboPoolSha256 : undefined;
-      const cacheKey = JSON.stringify([config.specialistPool?'specialist':config.comboPool?'combo':'pressure',
-        path, verifiedSha256]);
-      if (!pools.has(cacheKey)) pools.set(cacheKey, await loadPool(path,
-        {specialist:!!config.specialistPool,combo:!!config.comboPool,generic:genericCombo,verifiedSha256}));
+      const cacheKey = JSON.stringify([
+        config.specialistPool ? 'specialist' : config.comboPool ? 'combo' : 'pressure',
+        path,
+        verifiedSha256,
+      ]);
+      if (!pools.has(cacheKey))
+        pools.set(
+          cacheKey,
+          await loadPool(path, {
+            specialist: !!config.specialistPool,
+            combo: !!config.comboPool,
+            generic: genericCombo,
+            verifiedSha256,
+          }),
+        );
       pool = pools.get(cacheKey);
-      allowed = allowed.filter(id => pool.groups.has(id));
+      allowed = allowed.filter((id) => pool.groups.has(id));
     }
-    const rng = episodeRng(config.seed,'snapshot');
+    const rng = episodeRng(config.seed, 'snapshot');
     let char = config.oppCharId ?? opp.oppCharId;
     if (char === undefined) {
       if (opp.scriptId) char = godOpponent(opp.scriptId).charId;
       else if (opp.type === 'neural') char = 5;
       else if (config.oppChars || pool || opp.type === 'defense-sparring') {
-        char = allowed[Math.floor(rng()*allowed.length)];
+        char = allowed[Math.floor(rng() * allowed.length)];
       } else char = 5;
     }
-    if (!allowed.includes(char) || !generic && opp.type === 'neural' && opp.pool !== 'human-bc' && char !== 5) throw Error('Opponent outside configured pool');
-    const snapshot=pool?.sample(char,rng);
+    if (
+      !allowed.includes(char) ||
+      (!generic && opp.type === 'neural' && opp.pool !== 'human-bc' && char !== 5)
+    )
+      throw Error('Opponent outside configured pool');
+    const snapshot = pool?.sample(char, rng);
     if (pool?.at && !(config.snapshotPool && snapshot.key.tag === 'okizeme')) {
       throw Error('Use --grpo-pool for tagged grouped snapshots');
     }
-    if (config.specialistPool) opp.type=specialistProfiles[snapshot.key.category];
-    if (snapshot?.key.tag === 'okizeme') return {opponent:{type:'defense-sparring', oppCharId:char,
-      wakeupMix:true, whiffPunish:config.whiffPunish}, snapshot};
+    if (config.specialistPool) opp.type = specialistProfiles[snapshot.key.category];
+    if (snapshot?.key.tag === 'okizeme')
+      return {
+        opponent: {
+          type: 'defense-sparring',
+          oppCharId: char,
+          wakeupMix: true,
+          whiffPunish: config.whiffPunish,
+        },
+        snapshot,
+      };
     if (opp.type === 'defense-sparring' && (config.wakeupMix || config.whiffPunish)) {
-      Object.assign(opp, {wakeupMix:config.wakeupMix, whiffPunish:config.whiffPunish});
+      Object.assign(opp, { wakeupMix: config.wakeupMix, whiffPunish: config.whiffPunish });
     }
-    return {opponent:{...opp, oppCharId:char}, snapshot};
+    return { opponent: { ...opp, oppCharId: char }, snapshot };
   };
 }
