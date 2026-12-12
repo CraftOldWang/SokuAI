@@ -17,6 +17,9 @@ import {
   $Z as collisionHurtBoxes,
 } from '../battle/game-rules.mjs';
 import { MACRO_EXTRA_DIM } from './macro-vocabulary.mjs';
+import { fromEgoWord, toEgoWord } from '../battle/queries/input.ts';
+
+export { fromEgoWord, toEgoWord };
 
 export const SELF_DIM = 29;
 export const ENV_DIM = 37;
@@ -42,20 +45,6 @@ export const DIR9_NAMES = ['N', 'F', 'B', 'U', 'D', 'UF', 'UB', 'DF', 'DB'];
 
 const STAGE_MIN_X = 40;
 const STAGE_MAX_X = 1240;
-
-// In ego coordinates: bit 2 (4) = BACK, bit 3 (8) = FWD.
-export function toEgoWord(rawWord, direction) {
-  const dir = direction === -1 ? -1 : 1;
-  if (dir === 1) return rawWord & 0x3ff;
-  const base = rawWord & ~(LEFT | RIGHT) & 0x3ff;
-  const hasLeft = (rawWord & LEFT) !== 0;
-  const hasRight = (rawWord & RIGHT) !== 0;
-  return base | (hasLeft ? RIGHT : 0) | (hasRight ? LEFT : 0);
-}
-
-export function fromEgoWord(egoWord, direction) {
-  return toEgoWord(egoWord, direction);
-}
 
 const DIR_TABLE = [
   // v = -1 (D), 0 (N), +1 (U); h = -1 (B), 0 (N), +1 (F)

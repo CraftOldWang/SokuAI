@@ -1,4 +1,4 @@
-import type { BattleData, BattleState, BattleStats, InputWord, PlayerState } from '../types/soku.d.ts';
+import type { BattleData, BattleState, BattleStats, InputWord, PlayerState } from '../../types/soku.d.ts';
 import type { BattleContext, InputFreeze, CharacterProgram } from './game-rules.mjs';
 
 export interface AdvanceOptions {

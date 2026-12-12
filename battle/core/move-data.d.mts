@@ -1,6 +1,6 @@
 import type {
   AnimationFrame, BattleData, Box, CardTable, CharacterId, Direction, MatchData, MoveFrame,
-} from '../types/soku.d.ts';
+} from '../../types/soku.d.ts';
 
 type Bytes = Uint8Array | ArrayBuffer;
 type PatternKind = 'move' | 'anim';
@@ -65,7 +65,7 @@ type SharedPattern<K extends PatternKind> = PatternBase<K> & {
   packedBytes: Uint8Array<SharedArrayBuffer>;
   sequences?: never;
 };
-type Pattern<K extends PatternKind = PatternKind> = K extends PatternKind
+export type Pattern<K extends PatternKind = PatternKind> = K extends PatternKind
   ? LegacyPattern<K> | SharedPattern<K>
   : never;
 

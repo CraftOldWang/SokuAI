@@ -2,8 +2,9 @@ import type {
   ActionSequence, ActionSequenceGroup, BattleData, BattleObject, BattleState, BattleStats,
   Box, CharacterId, CharacterMoveData, DataOrigin, InputWord, KeyInput, MatchState,
   MoveFrame, ObjectManager, PlayerState, Pose, ReplayMetadata, Side, UnresolvedAction,
-} from '../types/soku.d.ts';
+} from '../../types/soku.d.ts';
 import type { AdvanceOptions } from './advance-frame.mjs';
+export type { BattleData, BattleState, CharacterId } from '../../types/soku.d.ts';
 
 type Actor = PlayerState | BattleObject;
 type MemoryOwner = Pick<Actor, 'mem'>;
@@ -208,7 +209,10 @@ export function ya(deck: readonly number[]): boolean;
 export function za(deck: number[], rng: BattleState['rng'], enabled: boolean):
   { queue: number[]; drawsConsumed: number; clearedAsIllegal: boolean };
 export function Ba(stageId: number): number;
-export function Ca(context: BattleContext, player: PlayerState): number;
+export function Ca(
+  context: Pick<BattleContext, 'state'> & Partial<Pick<BattleContext, 'strict' | 'diagnostics'>>,
+  player: PlayerState,
+): number;
 export function Fa(runtime: unknown): Promise<void>;
 export function Ka(): KeyInput;
 export function La(options: InitialMatchOptions, data: BattleData, contextOptions?: AdvanceOptions): BattleState;
@@ -322,7 +326,7 @@ export function Up(value: number): number;
 export function _K(manager: ObjectManager): BattleObject[];
 export function zm(player: PlayerState): Side;
 /** 取得用于碰撞判定的资源帧及动作序列。 */
-export function Ip(context: BattleContext, actor: Actor): CollisionFrame | null;
+export function Ip(context: Pick<BattleContext, 'state' | 'data'>, actor: Actor): CollisionFrame | null;
 export function $Z(frame: MoveFrame): Box[];
 export function iS(animation: CollisionFrame | null): number;
 export function Hm(value: number): number;

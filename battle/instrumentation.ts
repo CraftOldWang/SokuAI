@@ -1,0 +1,80 @@
+// Only the instrumented module graph sees these observation points. The ordinary
+// engine can be imported before or after this entry point, including in workers.
+import { registerHooks } from 'node:module';
+
+const taps: readonly [string, string][] = [
+  ['function Y(n, i, t) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],
+  ['function ur(n, i, t, a) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],
+  ['function Oxi(n, i) {\n  let t = ft(n, i);', 'globalThis.pressureTap?.dispatch(n,i,t);'],
+  ['function D(n, i, t) {', 'if (i.actionId === 899) globalThis.pressureTap?.sequence(n,i,t);'],
+  [
+    'function hBi(n, i, t, a, c) {',
+    'const result = pressureBlock(n,i,t,a,c); if(result) globalThis.pressureTap?.block(n,t,a); return result; }\nfunction pressureBlock(n,i,t,a,c){',
+  ],
+  ['    Y(n, P, c.actionId),', 'globalThis.pressureTap?.spawn(n,P,p),'],
+];
+
+const core = new URL('./core/', import.meta.url).href;
+const suffix = '?battle-observers';
+const engine = new URL('./engine.ts' + suffix, import.meta.url).href;
+
+async function loadInstrumentedEngine() {
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      const resolved = next(specifier, context);
+      // Include the rules -> advance -> rules cycle in the same graph.
+      const parent = context.parentURL;
+      if (
+        (parent === engine || (parent?.startsWith(core) && parent.endsWith(suffix))) &&
+        resolved.url.startsWith(core) &&
+        !resolved.url.endsWith(suffix)
+      ) {
+        return { ...resolved, url: resolved.url + suffix };
+      }
+      return resolved;
+    },
+    load(url, context, next) {
+      const response = next(url, context);
+      if (url !== core + 'game-rules.mjs' + suffix) return response;
+      const bytes = response.source;
+      if (bytes == null) throw Error('Missing battle engine source');
+      let source = (typeof bytes === 'string' ? bytes : new TextDecoder().decode(bytes)).replaceAll(
+        '\r\n',
+        '\n',
+      );
+      for (const [needle, addition] of taps) {
+        const at = source.indexOf(needle);
+        if (at < 0 || source.indexOf(needle, at + 1) >= 0)
+          throw Error('Unsupported engine observation point: ' + needle);
+        source = source.replace(needle, () => needle + '\n' + addition);
+      }
+      return { ...response, source };
+    },
+  });
+  try {
+    const wrapper: typeof import('./engine.ts') = await import(engine);
+    const rules: typeof import('./core/game-rules.mjs') = await import(
+      core + 'game-rules.mjs' + suffix
+    );
+    const frames: typeof import('./core/advance-frame.mjs') = await import(
+      core + 'advance-frame.mjs' + suffix
+    );
+    return {
+      advance: wrapper.advance,
+      loadMatchData: wrapper.loadMatchData,
+      startMatch: wrapper.startMatch,
+      fighting: rules.Ha,
+      initialize: rules.Ma,
+      stepper: frames.replayStepper,
+    };
+  } finally {
+    hook.deregister();
+  }
+}
+
+let instrumented: ReturnType<typeof loadInstrumentedEngine> | undefined;
+
+/** Activate observation points for replay analysis. */
+export function getInstrumentedEngine() {
+  return (instrumented ??= loadInstrumentedEngine());
+}

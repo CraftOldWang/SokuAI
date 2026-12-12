@@ -1,17 +1,12 @@
 // 链路 1｜无界面对战入口。reset 建立对局，step 接收双方各一个 16 位输入字，observe 可读取最近的观测。
-import { advance, copy, loadMatchData, startMatch } from './engine.mjs';
-import { ub as characterKey } from './game-rules.mjs';
-import { loadYoumuDriver } from './youmu-ai.mjs';
+import { loadMatchData, startMatch } from './engine.ts';
+import { LocalSimulatorRuntime } from './runtime.ts';
+import { deserializeBattleState } from './state.ts';
 
 function nonNegativeInteger(value, name) {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new RangeError(`${name} must be a non-negative integer`);
   }
-}
-
-function inputWord(value, name) {
-  nonNegativeInteger(value, name);
-  if (value > 0xffff) throw new RangeError(`${name} must fit in 16 bits`);
 }
 
 function project({ frame, inputIndex, matchState, players }, inputs = null) {
@@ -40,17 +35,11 @@ export async function createHeadlessEnv({
   character2 = 5,
 } = {}) {
   nonNegativeInteger(historyFrames, 'historyFrames');
-  if (!Number.isInteger(character1) || !characterKey(character1)) {
-    throw new RangeError(`Unknown P1 character id: ${character1}`);
-  }
-  if (!Number.isInteger(character2) || !characterKey(character2)) {
-    throw new RangeError(`Unknown P2 character id: ${character2}`);
-  }
   const data = await loadMatchData(character1, character2);
   const checkpoints = new WeakMap();
   let state;
   let history;
-  let timeline = 0;
+  let runtime;
 
   function requireState() {
     if (!state) throw new Error('Call reset() before using the environment');
@@ -66,17 +55,15 @@ export async function createHeadlessEnv({
     nonNegativeInteger(seed, 'seed');
     nonNegativeInteger(stageId, 'stageId');
     state = startMatch(data, character1, seed, stageId, character2);
-    history = [project(state)];
-    timeline++;
+    runtime = new LocalSimulatorRuntime(state, data);
+    history = [project(runtime.getView())];
     return observe();
   }
 
   function step(p1Input = 0, p2Input = 0) {
     requireState();
-    inputWord(p1Input, 'p1Input');
-    inputWord(p2Input, 'p2Input');
-    state = advance(state, p1Input, p2Input, data, {});
-    history.push(project(state, [p1Input, p2Input]));
+    const { view } = runtime.step(p1Input, p2Input);
+    history.push(project(view, [p1Input, p2Input]));
     if (history.length - 1 > historyFrames) history.shift();
     return observe();
   }
@@ -85,16 +72,16 @@ export async function createHeadlessEnv({
   function saveState() {
     requireState();
     const handle = Object.freeze({});
-    checkpoints.set(handle, { state: copy(state), history: structuredClone(history) });
+    checkpoints.set(handle, { snapshot: runtime.saveSnapshot(), history: history.slice() });
     return handle;
   }
 
   function loadState(handle) {
     const saved = checkpoints.get(handle);
     if (!saved) throw new TypeError('Expected a saveState() handle from this environment');
-    state = copy(saved.state);
-    history = structuredClone(saved.history);
-    timeline++;
+    state = deserializeBattleState(saved.snapshot);
+    runtime = new LocalSimulatorRuntime(state, data);
+    history = saved.history.slice();
     return observe();
   }
 
@@ -103,19 +90,20 @@ export async function createHeadlessEnv({
     if (targetChar !== 5) {
       throw new RangeError('Choose a side playing Youmu (5)');
     }
-    const ai = await loadYoumuDriver(data, { seed, difficulty, side, scripts });
     requireState();
+    const boundRuntime = runtime;
+    const { loadYoumuDriver } = await import('./youmu-ai.mjs');
+    const ai = await loadYoumuDriver(data, { seed, difficulty, side, scripts });
     // Lua 驱动也有内部状态。重置或读档后需重建驱动；同一状态重复取输入时复用上次结果。
-    const boundTimeline = timeline;
-    let lastState;
+    let lastFrame;
     let lastInput;
     return () => {
-      if (boundTimeline !== timeline) {
+      if (boundRuntime !== runtime) {
         throw new Error('Create a new Lua opponent after reset() or loadState()');
       }
-      if (state !== lastState) {
+      if (state.frame !== lastFrame) {
         lastInput = ai.word(state);
-        lastState = state;
+        lastFrame = state.frame;
       }
       return lastInput;
     };

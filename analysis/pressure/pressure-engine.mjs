@@ -1,37 +1,8 @@
 // 链路六 · 向分析进程加载的游戏规则插入观测点，逐帧回放并记录动作、防御接触及对象来源。
-// Analysis-only observation points in the local port. The file on disk is never rewritten.
-// Fail closed if the pinned port changes. All observers run after/beside the original operation.
-import { registerHooks } from 'node:module';
 import { readFile } from 'node:fs/promises';
-const rules = new URL('../../battle/game-rules.mjs', import.meta.url).href;
-const taps = [
-  ['function Y(n, i, t) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],
-  ['function ur(n, i, t, a) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],
-  ['function Oxi(n, i) {\n  let t = ft(n, i);', 'globalThis.pressureTap?.dispatch(n,i,t);'],
-  ['function D(n, i, t) {', 'if (i.actionId === 899) globalThis.pressureTap?.sequence(n,i,t);'],
-  [
-    'function hBi(n, i, t, a, c) {',
-    'const result = pressureBlock(n,i,t,a,c); if(result) globalThis.pressureTap?.block(n,t,a); return result; }\nfunction pressureBlock(n,i,t,a,c){',
-  ],
-  ['    Y(n, P, c.actionId),', 'globalThis.pressureTap?.spawn(n,P,p),'],
-];
-const hook = registerHooks({
-  load(url, ctx, next) {
-    const response = next(url, ctx);
-    if (url !== rules) return response;
-    let source = response.source.toString().replaceAll('\r\n', '\n');
-    for (const [needle, addition] of taps) {
-      // 每个观测点在规则源码中必须恰好出现一次，防止引擎更新后插错位置。
-      if (source.split(needle).length !== 2)
-        throw Error('Unsupported engine observation point: ' + needle);
-      source = source.replace(needle, () => needle + '\n' + addition);
-    }
-    return { ...response, source };
-  },
-});
-export const { advance, loadMatchData, startMatch } = await import('../../battle/engine.mjs');
-export const { Ha: fighting, Ma: initialize } = await import(rules);
-hook.deregister();
+import { getInstrumentedEngine } from '../../battle/instrumentation.ts';
+export const { advance, loadMatchData, startMatch, fighting, initialize, stepper } =
+  await getInstrumentedEngine();
 const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
 export async function readReplay(path, item) {
   const bytes = await readFile(path);
@@ -299,7 +270,6 @@ export function observer(data) {
 }
 // Single-owner stepping. advanceFrame reads the old players' color at 272..275 for afterimages.
 // Preserve those bytes and the memory image sizes. Snapshots passed to independent branches use structuredClone.
-export const { replayStepper: stepper } = await import('../../battle/advance-frame.mjs');
 export function walk(replay, data, obs, onFrame) {
   globalThis.pressureTap = null;
   const state = initialize(replay, data, {});
