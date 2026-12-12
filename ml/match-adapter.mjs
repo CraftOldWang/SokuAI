@@ -3,7 +3,7 @@ import { LocalSimulatorRuntime } from '../battle/runtime.ts';
 import { initializeReplay, fingerprint } from '../battle/engine.ts';
 import { isFighting } from '../battle/queries/index.ts';
 import { spiritObserver } from './spirit-economy.mjs';
-import { auditStep, newAudit } from '../analysis/combat-audit.mjs';
+import { auditStep, newAudit } from './analyzers/combat-audit.ts';
 import { loadGodDriver } from '../battle/god-ai.mjs';
 import { loadYoumuDriver } from '../battle/youmu-ai.mjs';
 import { createAgent, makeRng } from './policy-runtime.mjs';

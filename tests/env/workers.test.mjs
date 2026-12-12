@@ -26,7 +26,7 @@ import { MAINSTREAM_YOUMU_DECKS, trainingDecks } from '../../ml/youmu-decks.mjs'
 import { replaySpecialistProfiles, specialistProfiles } from '../../ml/specialist-drill.mjs';
 import { getMainstreamOpponentDeck } from '../../ml/opponent-decks.mjs';
 import { spiritPenalty } from '../../ml/spirit-economy.mjs';
-import { pressureReward } from '../../ml/pressure-reward.mjs';
+import { workerShaping } from '../../ml/train/rewards/worker-shaping.ts';
 import {
   BehaviorObserver,
   behaviorTotals,
@@ -58,7 +58,7 @@ test('generic rival samples each mainstream deck for both seats', () => {
 
 test('guard and counter-taken rewards use the correct side and saturate per episode', () => {
   for (const side of [0, 1]) {
-    const shaping = pressureReward(side, { block: 0.25, counterTaken: 0.5 });
+    const shaping = workerShaping(side, { block: 0.25, counterTaken: 0.5 });
     for (let i = 0; i < 31; i++) {
       shaping.event({ kind: 'blockedContact', side: 1 - side });
       shaping.event({ kind: 'counterHit', side });
@@ -241,7 +241,7 @@ test('behavior wire totals add up to unchanged step reward and drain once', () =
 
   const totals = behaviorTotals(),
     observer = new BehaviorObserver(totals, 0, true);
-  const shaping = pressureReward(0, { guardCrush: 0.25 }, undefined, observer);
+  const shaping = workerShaping(0, { guardCrush: 0.25 }, undefined, observer);
   observer.begin();
   observer.discount = 0.5;
   shaping.event({ kind: 'guardCrush', side: 1 });

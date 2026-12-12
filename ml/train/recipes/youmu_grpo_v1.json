@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "grpo",
+  "blockIds": [
+    "self",
+    "environment",
+    "actions"
+  ],
+  "rewardTerms": [
+    "winLoss",
+    "damage",
+    "spiritGuard",
+    "combat"
+  ],
+  "recurrentSemantics": {
+    "resetOnRound": true,
+    "observeForcedSpan": false
+  },
+  "opponentMix": {
+    "lua": 0.5,
+    "selfplay": 0.5
+  },
+  "luaDifficulties": {
+    "normal": 0.5,
+    "hard": 0.3,
+    "super": 0.2
+  },
+  "sourceType": "synthetic_drill",
+  "hiddenDim": 64,
+  "learningRate": 0.0003,
+  "gamma": 0.997,
+  "seed": 7,
+  "batchSize": 32,
+  "groupSize": 4,
+  "clip": 0.2,
+  "gaeLambda": 0.95
+}

@@ -1,6 +1,8 @@
-// 链路 4 · legacy 压制奖励。pressureReward 按可配置系数把破防、擦弹、逃脱被抓等事件折算为单步增量。
+import type { BattleState, BattleData, EngineEvent, Side } from '../../../battle/types.ts';
+import type { BehaviorObserver } from '../../analyzers/behavior-counters.ts';
+// 链路 4 · legacy 压制奖励。workerShaping 按可配置系数把破防、擦弹、逃脱被抓等事件折算为单步增量。
 // rival_normal_v3_3 和 clean_v2 走 normal-match-reward.mjs 的命名账本。
-import { chargeNormal, pressureOutcomes, rewardIndex } from './behavior-telemetry.mjs';
+import { chargeNormal, pressureOutcomes, rewardIndex } from '../../analyzers/index.ts';
 import {
   cloneSpell,
   crush,
@@ -8,14 +10,18 @@ import {
   hitstun,
   spellAction,
   spellWindows,
-} from './youmu-combat-audit.mjs';
-import { hasCoverShot } from './myon.mjs';
-export { normalMatchReward, normalRewardTable, rewardProfiles } from './normal-match-reward.mjs';
+} from '../../analyzers/combat-audit.ts';
+import { hasCoverShot } from '../../../macro/mechanics/myon.ts';
 
 // Engine block costs belong to the victim. Hit and counterHit belong to
 // the attacker; hit.actionId is the victim's action before hitstun.
-export function pressureReward(side, coefficients = {}, data, observer) {
-  const limits = {
+export function workerShaping(
+  side: Side,
+  coefficients: Record<string, number> = {},
+  data?: BattleData,
+  observer?: BehaviorObserver,
+) {
+  const limits: Record<string, number> = {
     guardCrush: 3,
     spiritDamage: 1000,
     counterHit: 5,
@@ -65,8 +71,10 @@ export function pressureReward(side, coefficients = {}, data, observer) {
       const cardId = cast.id - 400;
       const selected = old.hand?.cards[0];
       const cost =
-        selected?.id === cardId ? selected.cost : data?.cardTable(p.characterId)?.get(cardId)?.cost;
-      cast.costScale = cost >= 1 && cost <= 5 ? cost / 5 : 1;
+        selected?.id === cardId
+          ? selected.cost
+          : data?.cardTable?.(p.characterId)?.get(cardId)?.cost;
+      cast.costScale = cost != null && cost >= 1 && cost <= 5 ? cost / 5 : 1;
     },
     (cast) => {
       const raw =
@@ -76,7 +84,7 @@ export function pressureReward(side, coefficients = {}, data, observer) {
         !cast.confirmed;
       if (raw) add('rawAttackSpell', 1, cast.trueHit ? -0.25 : -1);
       if (!cast.effective)
-        add('wastedSpell', 1, -cast.costScale * (cast.blocked && !raw ? 0.65 : 1));
+        add('wastedSpell', 1, -(cast.costScale ?? 1) * (cast.blocked && !raw ? 0.65 : 1));
     },
     data,
   );
@@ -87,7 +95,13 @@ export function pressureReward(side, coefficients = {}, data, observer) {
     coefficients.gapped236
       ? pressureLinks(side, add, coefficients)
       : null;
-  function add(key, amount, scale = 1, share = key, coefficient = coefficients[key]) {
+  function add(
+    key: string,
+    amount: number,
+    scale = 1,
+    share = key,
+    coefficient = coefficients[key],
+  ) {
     const n = Math.min(Math.max(amount, 0), Math.max(0, limits[key] - totals[key]));
     // Report all observed events, even after their reward budget is exhausted.
     totals[key] += amount;
@@ -97,7 +111,7 @@ export function pressureReward(side, coefficients = {}, data, observer) {
   }
   return {
     totals,
-    event(e) {
+    event(e: EngineEvent) {
       outcomes.event(e);
       spells.event(e);
       links?.event(e);
@@ -122,11 +136,14 @@ export function pressureReward(side, coefficients = {}, data, observer) {
         }
       } else if (e.kind === 'counterHit') add('counterHit', 1);
       else if (e.kind === 'hit') {
-        if ((e.actionId >= 208 && e.actionId <= 212) || (e.actionId >= 220 && e.actionId <= 226))
+        if (
+          e.actionId != null &&
+          ((e.actionId >= 208 && e.actionId <= 212) || (e.actionId >= 220 && e.actionId <= 226))
+        )
           add('escapeCatch', 1);
       }
     },
-    frame(before, after, roundEnd, terminal = roundEnd) {
+    frame(before: BattleState, after: BattleState, roundEnd: boolean, terminal = roundEnd) {
       outcomes.frame(before, after, terminal);
       spells.frame(before, after, terminal);
       links?.frame(before, after, terminal);
@@ -145,15 +162,30 @@ export function pressureReward(side, coefficients = {}, data, observer) {
   };
 }
 
-function pressureLinks(side, add, coefficients) {
-  const events = [];
-  let charge, link, priorBlock;
-  const special = (id) => id === 510 || id === 511;
+function pressureLinks(
+  side: Side,
+  add: (key: string, amount: number, scale?: number) => void,
+  coefficients: Record<string, number>,
+) {
+  const events: EngineEvent[] = [];
+  let charge:
+      | {
+          id: number;
+          covered: boolean;
+          charged: boolean;
+          success: boolean;
+          blocked?: boolean;
+          attemptScored?: boolean;
+        }
+      | undefined,
+    link: { id: number; gap: boolean; frame: number; handles: Set<number> } | undefined,
+    priorBlock: { frame: number; gap: boolean } | undefined;
+  const special = (id: number) => id === 510 || id === 511;
   return {
-    event(e) {
+    event(e: EngineEvent) {
       events.push(e);
     },
-    frame(before, after, terminal) {
+    frame(before: BattleState, after: BattleState, terminal: boolean) {
       const p = after.players[side],
         q = after.players[1 - side];
       const old = before.players[side],
@@ -184,12 +216,12 @@ function pressureLinks(side, add, coefficients) {
         charge.covered ||= covered();
         charge.success ||= events.some(
           (e) =>
-            e.actionId === charge.id &&
+            e.actionId === charge!.id &&
             ((e.kind === 'comboHit' && e.side === side && hitstun(q.actionId)) ||
               (e.kind === 'blockedContact' && e.side !== side && crush(q.actionId))),
         );
         charge.blocked ||= events.some(
-          (e) => e.actionId === charge.id && e.kind === 'blockedContact' && e.side !== side,
+          (e) => e.actionId === charge!.id && e.kind === 'blockedContact' && e.side !== side,
         );
         if (id !== charge.id || terminal) {
           if (
@@ -217,6 +249,7 @@ function pressureLinks(side, add, coefficients) {
         if (
           e.kind === 'blockedContact' &&
           e.side !== side &&
+          e.actionId != null &&
           e.actionId >= 300 &&
           e.actionId < 400
         ) {

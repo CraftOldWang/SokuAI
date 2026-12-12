@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import cast
+
+import torch
+from torch import Tensor, nn
+
+from contracts import (
+    RecurrentSemantics,
+    compute_contract_fingerprint,
+    load_observation_contract,
+    load_worker_protocol_contract,
+)
+from contracts.schema import JsonValue
+
+
+@dataclass(frozen=True)
+class Layout:
+    block_ids: tuple[str, ...]
+    # dense width, token width, entity count (zero for a flat block)
+    entries: tuple[tuple[int, int, int], ...]
+    fingerprint: str
+
+    @property
+    def dense_dim(self) -> int:
+        return sum(d * (n or 1) for d, _, n in self.entries)
+
+    @property
+    def token_dim(self) -> int:
+        return sum(t * (n or 1) for _, t, n in self.entries)
+
+    @property
+    def capacity(self) -> int:
+        return sum(n for _, _, n in self.entries)
+
+
+def create_layout(block_ids: tuple[str, ...]) -> Layout:
+    contract = load_observation_contract()
+    if (
+        not block_ids
+        or len(set(block_ids)) != len(block_ids)
+        or not set(block_ids) <= contract.blocks.keys()
+    ):
+        raise ValueError("Unknown or duplicate observation block")
+    entries = []
+    for key in block_ids:
+        spec = contract.blocks[key]
+        if spec["kind"] == "entities":
+            entries.append(
+                (spec["dense"]["width"], len(spec["tokens"]["tokens"]), spec["capacity"])
+            )
+        else:
+            entries.append(
+                (spec["width"] if spec["kind"] == "dense" else 0, len(spec.get("tokens", [])), 0)
+            )
+    doc = {
+        "schemaVersion": contract.schemaVersion,
+        "layout": contract.layout,
+        "blocks": [{"id": key, "spec": contract.blocks[key]} for key in block_ids],
+    }
+    return Layout(block_ids, tuple(entries), compute_contract_fingerprint(cast(JsonValue, doc)))
+
+
+class StateEncoder(nn.Module):
+    def __init__(
+        self,
+        block_ids: tuple[str, ...],
+        hidden_dim: int = 64,
+        semantics: RecurrentSemantics | None = None,
+        vocab_size: int = 1024,
+        embedding_dim: int = 8,
+    ):
+        super().__init__()
+        self.layout = create_layout(block_ids)
+        self.hidden_dim = hidden_dim
+        self.semantics = (
+            load_worker_protocol_contract().recurrentSemantics
+            if semantics is None
+            else semantics.copy()
+        )
+        self.embedding = nn.Embedding(vocab_size, embedding_dim)
+        width = self.layout.dense_dim + self.layout.capacity + self.layout.token_dim * embedding_dim
+        self.enc = nn.Sequential(nn.Linear(width, hidden_dim), nn.LayerNorm(hidden_dim), nn.SiLU())
+        self.gru = nn.GRUCell(hidden_dim, hidden_dim)
+        self.out_ln = nn.LayerNorm(hidden_dim)
+
+    def initial(self, count: int) -> Tensor:
+        return self.embedding.weight.new_zeros((count, self.hidden_dim))
+
+    def forward(
+        self,
+        dense: Tensor,
+        tokens: Tensor,
+        hidden: Tensor | None = None,
+        *,
+        round_start: Tensor | None = None,
+        forced: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """One observation per row. Dense features include trailing entity validity bytes."""
+        if hidden is None:
+            hidden = self.initial(len(dense))
+        if self.semantics["resetOnRound"] and round_start is not None:
+            hidden = hidden.masked_fill(round_start[:, None], 0)
+        ids = tokens.masked_fill((tokens < 0) | (tokens >= self.embedding.num_embeddings), 0)
+        inputs = torch.cat((dense, self.embedding(ids).flatten(1)), dim=-1)
+        state: Tensor = self.gru(self.enc(inputs), hidden)
+        if not self.semantics["observeForcedSpan"] and forced is not None:
+            state = torch.where(forced[:, None], hidden, state)
+        return self.out_ln(state), state

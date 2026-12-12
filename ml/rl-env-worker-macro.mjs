@@ -6,7 +6,7 @@ import { PerformanceObserver } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
 import { parentPort, workerData } from 'node:worker_threads';
 import { attachMatchData } from '../battle/engine.mjs';
-import { attachTrainingPool } from '../analysis/pressure/training-snapshot-pool.mjs';
+import { attachTrainingPool } from '../scenarios/snapshots/index.ts';
 import { loadMacroMatchData, useWorkerMacroMatchData } from './macro-match-data.mjs';
 import { cloneYoumuTrainingFrame, replayStepper } from '../battle/advance-frame.mjs';
 import { Bb as matchFinished, Ha as fighting, W as timeStop } from '../battle/game-rules.mjs';
@@ -14,7 +14,8 @@ import { alwaysTechWord, createComboDrill } from './combo-drill.mjs';
 import { godOpponent, isolateLua, loadGodDriver, trainingOpponents } from '../battle/god-ai.mjs';
 import { createDefenseSparringAgent, normalDefenseProfiles } from './defense-sparring.mjs';
 import { remilia22bOpponent, specialistDrill } from './specialist-drill.mjs';
-import { pressureReward, normalMatchReward, rewardProfiles } from './pressure-reward.mjs';
+import { workerShaping } from './train/rewards/worker-shaping.ts';
+import { normalMatchReward, rewardProfiles } from './normal-match-reward.mjs';
 import {
   BehaviorObserver,
   behaviorTotals,
@@ -672,7 +673,7 @@ class Environment {
       snapshot ||
       opponent.type === 'defense-sparring'
     ) {
-      this.shaping = pressureReward(
+      this.shaping = workerShaping(
         this.side,
         { ...pressureDefaults, ...config.pressureReward },
         data,

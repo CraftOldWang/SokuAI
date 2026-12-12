@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "bc",
+  "blockIds": [
+    "self",
+    "environment",
+    "actions"
+  ],
+  "rewardTerms": [],
+  "recurrentSemantics": {
+    "resetOnRound": true,
+    "observeForcedSpan": false
+  },
+  "opponentMix": {
+    "lua": 0.5,
+    "selfplay": 0.5
+  },
+  "luaDifficulties": {
+    "normal": 0.5,
+    "hard": 0.3,
+    "super": 0.2
+  },
+  "sourceType": "human_replay",
+  "hiddenDim": 64,
+  "learningRate": 0.0003,
+  "gamma": 0.997,
+  "seed": 7,
+  "batchSize": 32,
+  "groupSize": 4,
+  "clip": 0.2,
+  "gaeLambda": 0.95
+}

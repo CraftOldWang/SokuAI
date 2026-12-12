@@ -20,7 +20,8 @@ import { isolateLua, trainingOpponents } from '../../battle/god-ai.mjs';
 import { top10 } from '../../analysis/pressure/training-snapshot-pool.mjs';
 import { makeRng } from '../../ml/policy-runtime.mjs';
 import { createDefenseSparringAgent } from '../../ml/defense-sparring.mjs';
-import { pressureReward, normalMatchReward, normalRewardTable } from '../../ml/pressure-reward.mjs';
+import { workerShaping } from '../../ml/train/rewards/worker-shaping.ts';
+import { normalMatchReward, normalRewardTable } from '../../ml/normal-match-reward.mjs';
 import { specialistDrill } from '../../ml/specialist-drill.mjs';
 import {
   Eb as context,
@@ -771,7 +772,7 @@ import {
   });
 
   test('pressure rewards count the correct side and cap episode credit', () => {
-    const r = pressureReward(1, {
+    const r = workerShaping(1, {
       guardCrush: 1,
       spiritDamage: 0.001,
       escapeCatch: 2,
@@ -862,7 +863,7 @@ import {
 
   test('blocked 5B volleys grind through iron turtle spirit and trigger a guard crush', () => {
     const bot = agent(2, 'iron_turtle'),
-      reward = pressureReward(0, { guardCrush: 2 });
+      reward = workerShaping(0, { guardCrush: 2 });
     let state = start(2);
     state.players[0].positionX = 1150;
     state.players[1].positionX = 1235;
@@ -1159,7 +1160,7 @@ import {
         [145, 54, 'comboHit', 0],
         [50, 54, 'comboHit', 0],
       ]) {
-        const shape = pressureReward(0, { rawAttackSpell: 0.4 });
+        const shape = workerShaping(0, { rawAttackSpell: 0.4 });
         shape.event({ kind, side: kind === 'comboHit' ? 0 : 1, amount: 20, actionId: id });
         shape.frame(state(0, prior), state(id, after), true);
         assert.equal(shape.take(), (id === 603 || id === 604) && factor ? -0.4 * factor : 0);
@@ -1190,7 +1191,7 @@ import {
       [2, 1, -0.65],
       [3, 1, -2],
     ]) {
-      const shape = pressureReward(0, { wastedSpell: 1, rawAttackSpell: coef }, moves);
+      const shape = workerShaping(0, { wastedSpell: 1, rawAttackSpell: coef }, moves);
       shape.event({ kind: 'blockedContact', side: 1, actionId: 603 });
       shape.frame(state(0, pose, 300), state(603, 0, 150), true);
       assert.equal(shape.take(), expected);
@@ -1203,7 +1204,7 @@ import {
         const state = (actionId, sequenceId, foe) => ({
           players: [{ characterId: 5, actionId, sequenceId }, { actionId: foe }],
         });
-        const shape = pressureReward(0, { rawChargeAttempt: 0.07, uncoveredCharge: 0.1 });
+        const shape = workerShaping(0, { rawChargeAttempt: 0.07, uncoveredCharge: 0.1 });
         const start = state(0, 0, 0),
           active = state(id, seq, 0),
           end = state(0, 0, 50);
@@ -1220,7 +1221,7 @@ import {
   ]) {
     test(`charged ${id} uses the override only on its own instant crush`, () => {
       for (const bonus of [undefined, 0, 0.25]) {
-        const shape = pressureReward(0, { guardCrush: 2, chargedGuardCrush: bonus });
+        const shape = workerShaping(0, { guardCrush: 2, chargedGuardCrush: bonus });
         const counts = behaviorTotals(),
           observer = new BehaviorObserver(counts, 0, true);
         observer.begin();
@@ -1271,7 +1272,7 @@ import {
   test('limit waste uses the positive attack spend and the defender at frame start', () => {
     const counts = behaviorTotals(),
       observer = new BehaviorObserver(counts, 0, true);
-    const shape = pressureReward(0, { limit100SpiritWaste: 0.3 }, undefined, observer);
+    const shape = workerShaping(0, { limit100SpiritWaste: 0.3 }, undefined, observer);
     observer.begin();
     observer.discount = 1;
     for (const [move, limit, stun, amount, expected] of [
@@ -1318,7 +1319,7 @@ import {
     ]) {
       const counts = behaviorTotals(),
         observer = new BehaviorObserver(counts, 0, true);
-      const shape = pressureReward(0, { remiliaReboundPunish: 0.5, remiliaReboundMiss: 0.25 });
+      const shape = workerShaping(0, { remiliaReboundPunish: 0.5, remiliaReboundMiss: 0.25 });
       observer.begin();
       const move = mode === 'landing' || mode === 'startup' ? 560 : 564;
       const state = (self, opp) => ({
@@ -1361,7 +1362,7 @@ import {
     let state = initial;
     state.players[0].positionX = 140;
     state.players[1].positionX = 140 + distance;
-    const shaping = pressureReward(side, coefficients, data),
+    const shaping = workerShaping(side, coefficients, data),
       events = [];
     let reward = 0;
     return {
@@ -1480,7 +1481,7 @@ import {
     }
 
   test('pressure shaping caps distinct grazes and cost-scaled whiffs across rounds', () => {
-    const shaping = pressureReward(0, { graze: 1, wastedSpell: 1 });
+    const shaping = workerShaping(0, { graze: 1, wastedSpell: 1 });
     for (let handle = 0; handle < 26; handle++) {
       const graze = { side: 0, kind: 'projectileGrazed', object: { manager: 1, handle } };
       shaping.event(graze);
@@ -1514,7 +1515,7 @@ import {
           [['blockedContact', 'chip'], 9999, 150, 0.65],
           [['comboHit'], 9999, knockdown, 0],
         ]) {
-          const shaping = pressureReward(0, { wastedSpell: 5 });
+          const shaping = workerShaping(0, { wastedSpell: 5 });
           shaping.frame(state(304), state(actionId), false);
           for (const kind of events)
             shaping.event({
@@ -1758,7 +1759,7 @@ import {
     near(observer.rewards[rewardIndex.guardCrush], 0.2);
     near(observer.rewards[rewardIndex.counterTaken], -0.1);
     observer.finish(1, false, paid);
-    const legacy = pressureReward(0, { graze: 0.8 });
+    const legacy = workerShaping(0, { graze: 0.8 });
     legacy.event({ side: 0, kind: 'projectileGrazed', object: { manager: 1, handle: 7 } });
     near(legacy.take(), 0.8);
     assert.equal(normalRewardTable.rawSpellWhiff[0], -0.25);
@@ -1826,7 +1827,7 @@ test('a verified Remilia rebound rewards the punish and detects idle after force
     [Array(135).fill(0), -0.25],
   ]) {
     let state = initial;
-    const shape = pressureReward(0, { remiliaReboundPunish: 0.5, remiliaReboundMiss: 0.25 });
+    const shape = workerShaping(0, { remiliaReboundPunish: 0.5, remiliaReboundMiss: 0.25 });
     for (const word of words) {
       const next = advance(state, word, remilia22bOpponent(state, 1), data, { stats: shape });
       shape.frame(state, next, false);
@@ -2044,7 +2045,7 @@ test('attack spell windows separate prior confirmation from hitstun, armor, bloc
 
 test('spell projectiles can land after recovery and blocked chip remains ineffective', () => {
   for (const hit of [false, true]) {
-    const shape = pressureReward(0, { wastedSpell: 1 });
+    const shape = workerShaping(0, { wastedSpell: 1 });
     const from = frame(1, player(0), player(0));
     const object = { manager: 0, handle: 42 };
     const cast = frame(2, player(604), player(0), [object]);
@@ -2071,7 +2072,7 @@ test('shaping leads to exact additive shares and exempts successful uncovered ch
   ]) {
     const totals = behaviorTotals(),
       observer = new BehaviorObserver(totals, 0, true);
-    const shape = pressureReward(
+    const shape = workerShaping(
       0,
       { uncoveredCharge: 0.13, gapless236b: 0.071, gapped236: 0.19 },
       undefined,

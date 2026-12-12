@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readBenchmarkExclusions } from '../analysis/pressure/training-snapshot-pool.mjs';
+import { readBenchmarkExclusions } from '../scenarios/snapshots/provenance.ts';
 import { parseReplayBinary } from './replay-io.mjs';
 import { MAINSTREAM_YOUMU_DECKS } from './opponent-decks.mjs';
 

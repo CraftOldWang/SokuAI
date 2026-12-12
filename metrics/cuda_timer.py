@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from collections.abc import Iterator
 from collections import deque
 from collections.abc import Callable
 from functools import partial
@@ -42,6 +44,15 @@ class CudaEventTimer:
     @property
     def enabled(self) -> bool:
         return self._backend is not None
+
+    @contextmanager
+    def record(self) -> Iterator[None]:
+        """Enqueue a sampled span. Read completed timings at a later boundary."""
+        self.start()
+        try:
+            yield
+        finally:
+            self.end()
 
     def start(self) -> bool:
         """Enqueue the start event when this span is sampled."""
