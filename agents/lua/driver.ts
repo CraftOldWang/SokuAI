@@ -12,7 +12,7 @@ import type {
   YoumuDifficulty,
 } from '../../battle/types.ts';
 import type { AgentContext, FrameAgent, FrameView } from '../frame-agent.ts';
-import { j } from '../../battle/lua-runtime.mjs';
+import { j } from './runtime/lua-runtime.mjs';
 
 /** 脚本实例的按键入口和诊断信息，错误与执行耗时按实例记录。 */
 export interface LuaDriver {

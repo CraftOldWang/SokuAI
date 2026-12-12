@@ -1,141 +1,53 @@
 {
   "schemaVersion": 1,
   "byteOrder": "little-endian",
-  "framing": "All fields are packed with no alignment padding. The header precedes payloadBytes bytes of payload. Requests and responses use the same requestId.",
   "header": [
-    {
-      "name": "schemaVersion",
-      "encoding": "uint16",
-      "description": "Must equal the protocol schemaVersion."
-    },
-    {
-      "name": "packetType",
-      "encoding": "uint16",
-      "description": "Numeric packet ID from packets."
-    },
-    {
-      "name": "workerId",
-      "encoding": "uint32",
-      "description": "Worker route within the collector."
-    },
-    {
-      "name": "requestId",
-      "encoding": "uint32",
-      "description": "Collector-assigned request sequence number."
-    },
-    {
-      "name": "payloadBytes",
-      "encoding": "uint32",
-      "description": "Payload size in bytes, excluding the header."
-    }
+    { "name": "schemaVersion", "encoding": "uint16" },
+    { "name": "packetType", "encoding": "uint16" },
+    { "name": "workerId", "encoding": "uint32" },
+    { "name": "requestId", "encoding": "uint32" },
+    { "name": "payloadBytes", "encoding": "uint32" }
   ],
   "packets": {
     "hello": {
       "id": 1,
       "direction": "bidirectional",
       "fields": [
-        {
-          "name": "actionsFingerprint",
-          "encoding": "sha256",
-          "description": "Action contract fingerprint."
-        },
-        {
-          "name": "observationFingerprint",
-          "encoding": "sha256",
-          "description": "Observation contract fingerprint."
-        },
-        {
-          "name": "workerProtocolFingerprint",
-          "encoding": "sha256",
-          "description": "Worker protocol contract fingerprint."
-        },
-        {
-          "name": "blockIds",
-          "encoding": "string-list",
-          "description": "Selected observation block IDs in layout order."
-        },
-        {
-          "name": "resetOnRound",
-          "encoding": "bool",
-          "description": "Use the agreed resetOnRound behavior."
-        },
-        {
-          "name": "observeForcedSpan",
-          "encoding": "bool",
-          "description": "Use the agreed observeForcedSpan behavior."
-        }
+        { "name": "actionsFingerprint", "encoding": "sha256" },
+        { "name": "observationFingerprint", "encoding": "sha256" },
+        { "name": "workerProtocolFingerprint", "encoding": "sha256" },
+        { "name": "blockIds", "encoding": "string-list" },
+        { "name": "resetOnRound", "encoding": "bool" },
+        { "name": "observeForcedSpan", "encoding": "bool" }
       ]
     },
     "step": {
       "id": 2,
       "direction": "collector-to-worker",
       "fields": [
-        { "name": "count", "encoding": "uint32", "description": "Number of action records." },
-        {
-          "name": "actions",
-          "encoding": "actions",
-          "description": "Count packed action records, each with a uint32 envId, uint16 macroId, and uint16 delayBucket index."
-        }
+        { "name": "count", "encoding": "uint32" },
+        { "name": "actions", "encoding": "actions" }
       ]
     },
     "stepResult": {
       "id": 3,
       "direction": "worker-to-collector",
       "fields": [
-        { "name": "count", "encoding": "uint32", "description": "Number of transition records." },
-        {
-          "name": "transitions",
-          "encoding": "transitions",
-          "description": "Count records in request order. Each contains uint32 envId, the next observation in negotiated layout, and the semiMdpTransition fields in order."
-        }
+        { "name": "count", "encoding": "uint32" },
+        { "name": "transitions", "encoding": "transitions" }
       ]
     }
   },
-  "encodings": {
-    "bool": "One uint8, with 0 for false and 1 for true.",
-    "sha256": "32 raw digest bytes in digest order.",
-    "string-list": "A uint16 count followed by that many strings. Each string is a uint16 byte length followed by that many UTF-8 bytes.",
-    "optional-observation": "One bool presence flag followed by one observation in negotiated layout when true."
-  },
-  "negotiation": "The collector sends hello and the worker responds with its own hello. Compare all fingerprints, selected blocks, and recurrent semantics before stepping.",
   "recurrentSemantics": {
     "resetOnRound": true,
     "observeForcedSpan": false
   },
-  "recurrentBehavior": {
-    "resetOnRound": "Reset recurrent state before processing the first observation of each new round when true.",
-    "observeForcedSpan": "Update recurrent state on intermediate forced frames when true, as well as on decision observations."
-  },
   "semiMdpTransition": [
-    {
-      "name": "reward",
-      "encoding": "float32",
-      "description": "Sum of per-frame rewards, discounted from the beginning of the transition."
-    },
-    {
-      "name": "durationFrames",
-      "encoding": "uint32",
-      "description": "Positive number of simulation frames advanced."
-    },
-    {
-      "name": "discount",
-      "encoding": "float32",
-      "description": "Per-frame discount raised to durationFrames, or zero upon termination."
-    },
-    {
-      "name": "terminated",
-      "encoding": "bool",
-      "description": "The environment reached a terminal state."
-    },
-    {
-      "name": "truncated",
-      "encoding": "bool",
-      "description": "The environment reached an external cutoff before termination."
-    },
-    {
-      "name": "finalObservation",
-      "encoding": "optional-observation",
-      "description": "Required on termination or truncation. Contains the final state before an automatic reset. Use it to bootstrap on truncation."
-    }
+    { "name": "reward", "encoding": "float32" },
+    { "name": "durationFrames", "encoding": "uint32" },
+    { "name": "discount", "encoding": "float32" },
+    { "name": "terminated", "encoding": "bool" },
+    { "name": "truncated", "encoding": "bool" },
+    { "name": "finalObservation", "encoding": "optional-observation" }
   ]
 }

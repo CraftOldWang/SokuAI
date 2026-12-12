@@ -36,7 +36,6 @@
 !/tests/**/*.mjs
 !/tools/replay-video/convert.mjs
 /battle/core/
-/battle/youmu/
 /agents/lua/scripts/
 /agents/lua/runtime/
 /tools/collab/

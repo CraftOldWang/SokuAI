@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>训练与评测 · Soku AI</title>
+  <link rel="stylesheet" href="static/styles.css">
+</head>
+<body>
+<main>
+  <header>
+    <div><small>SOKU AI　/　实验室</small><h1>训练与评测</h1></div>
+    <div class="toolbar">
+      <span id="status" role="status">正在读取实验</span>
+      <button id="pause" hidden>暂停刷新</button>
+      <button id="refresh" hidden>立即刷新</button>
+    </div>
+  </header>
+  <!-- 以首选实验为主，勾选其他实验叠加曲线和诊断列。 -->
+  <details open class="panel">
+    <summary>选择实验与对比项</summary>
+    <div class="table-wrap picker">
+      <table>
+        <thead><tr><th>主实验</th><th>对比</th><th>更新步数</th><th scope="col">总耗时</th><th scope="col">平均每轮耗时</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table>
+    </div>
+  </details>
+  <!--downloads-->
+  <nav aria-label="看板视图">
+    <button data-view="overview" aria-pressed="true">训练总览与曲线</button>
+    <button data-view="performance" aria-pressed="false">系统与 GPU 性能监控</button>
+    <button data-view="diagnostics" aria-pressed="false">AI 教练行为体检与四项基准</button>
+  </nav>
+  <section id="overview">
+    <div id="kpis" class="kpis"><!--cards--></div>
+    <div id="comparison" class="charts"></div>
+    <div id="recipes"></div>
+    <div id="charts" class="charts"></div>
+  </section>
+  <section id="performance" hidden>
+    <div id="samples"></div>
+    <div id="pipeline" hidden>
+      <h2>Pipeline Telemetry</h2>
+      <div id="pipeline-charts" class="charts"></div>
+    </div>
+  </section>
+  <section id="diagnostics" hidden>
+    <div id="reports"></div>
+    <div id="behavior" hidden>
+      <h2>Policy &amp; Behavior Telemetry</h2>
+      <div id="behavior-charts" class="charts"></div>
+    </div>
+  </section>
+</main>
+<!--payload-->
+<script src="static/app.js"></script>
+</body>
+</html>

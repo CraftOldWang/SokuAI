@@ -6,10 +6,9 @@
 // 链路 1｜loadYoumuDriver 将本地妖梦脚本交给 Lua 运行时，按阵营、种子和难度创建对战驱动。
 import { readdir, readFile } from 'node:fs/promises';
 import { createDriver, LuaFrameAgent, type ScriptBundle } from './driver.ts';
-import { battleRoot } from '../../battle/engine.ts';
 import type { BattleData, Side, YoumuOptions, YoumuDifficulty } from '../../battle/types.ts';
 
-async function loadScripts(scripts = new URL('youmu/', battleRoot)): Promise<ScriptBundle> {
+async function loadScripts(scripts = new URL('./scripts/youmu/', import.meta.url)): Promise<ScriptBundle> {
   const manifest = JSON.parse(await readFile(new URL('manifest.json', scripts), 'utf8'));
   // 入口配置来自 manifest，脚本正文按原文件名放入 files，供运行时解析依赖。
   const names = (await readdir(scripts, { withFileTypes: true }))

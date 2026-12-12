@@ -347,3 +347,75 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(
                 {run["tag"] for run, _ in discover_runs(models)}, {"gru_macro", "gru", "custom"}
             )
+
+
+def test_unified_dashboard_api_and_export(tmp_path):
+    from http.client import HTTPConnection
+    from http.server import HTTPServer
+    from urllib.parse import quote
+
+    from dashboard.server import make_handler
+
+    run = tmp_path / "实验 A"
+    run.mkdir()
+    reports = {
+        "recipe.snapshot": {"optimizer": "adamw", "label": "</script><b>"},
+        "eval": {"wins": 2, "matches": 3},
+        "coach": {"profiles": {"main": {"findings": [
+            {"key": "idle", "status": "RED", "observation": {"value": 0.5}}
+        ]}}},
+        "benchmarks": {"combo": 1, "neutral": 2, "pressure": 3, "tech": 4},
+    }
+    for name, report in reports.items():
+        (run / f"{name}.json").write_text(json.dumps(report))
+    (run / "updates.jsonl").write_text(json.dumps({
+        "schemaVersion": 1, "step": 3, "algorithm": "ppo",
+        "metrics": {"loss": 0.25, "reward": 4, "winRate": 0.5},
+    }) + '\n{"step":4')
+    events = [
+        ("observe", "train.cuda_ms", 3), ("observe", "worker.step_ms", 5),
+        ("observe", "throughput", 111), ("observe", "train.cuda_ms", 2),
+        ("increment", "rollout.frames", 4), ("increment", "rollout.frames", 6),
+    ]
+    (run / "metrics.jsonl").write_text("".join(
+        json.dumps(dict(kind=k, name=n, value=v)) + "\n" for k, n, v in events
+    ) + '{"kind":')
+    second = tmp_path / "partial"
+    second.mkdir()
+    (second / "coach-diagnosis.json").write_text('{"score":0}')
+    with HTTPServer(("127.0.0.1", 0), make_handler(tmp_path)) as server:
+        def get(path, expected=200):
+            client = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                client.request("GET", path)
+                server.handle_request()
+                response = client.getresponse()
+                assert response.status == expected
+                return response.read().decode()
+            finally:
+                client.close()
+
+        assert "static/app.js" in get("/")
+        assert "function diagnostics" in get("/static/app.js")
+        assert "color-scheme" in get("/static/styles.css")
+        assert {item["tag"] for item in json.loads(get("/api/runs"))} == {run.name, second.name}
+        detail = json.loads(get("/api/runs/" + quote(run.name)))
+        partial = json.loads(get("/api/runs/partial"))
+        assert partial["coach"] == {"score": 0} and partial["updates"] == []
+        get("/api/runs/missing", 404)
+        get("/api/runs/..%2Fsecret", 400)
+        get("/static/../data.py", 404)
+
+    page = render_dashboard(run.name, tmp_path, additional_metrics=[second])
+    assert "static/app.js" not in page and "static/styles.css" not in page
+    assert "</script><b>" not in page
+    embedded = json.loads(re.search(r'id="chart-data"[^>]*>(.*?)</script>', page, re.S)[1])
+    for data in (detail, embedded):
+        assert data["recipe"] == reports["recipe.snapshot"]
+        assert data["updates"] == [{"update": 3, "loss": 0.25, "reward": 4, "winRate": 0.5}]
+        assert data["metrics"]["samples"] == {
+            "train.cuda_ms": [3, 2], "worker.step_ms": [5], "throughput": [111]
+        }
+        assert data["metrics"]["counters"] == {"rollout.frames": 10}
+        for key in ("eval", "coach", "benchmarks"):
+            assert data[key] == reports[key]

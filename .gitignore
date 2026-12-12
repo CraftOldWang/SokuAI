@@ -30,6 +30,10 @@ types/**
 !/scenarios/
 !/env/
 !/dashboard/
+/dashboard/static/*
+!/dashboard/static/*.html
+!/dashboard/static/*.css
+!/dashboard/static/*.js
 !/ml/
 !/tests/
 !/battle/

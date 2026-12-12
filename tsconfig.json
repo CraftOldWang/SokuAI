@@ -40,7 +40,6 @@
     "replays",
     "tmp",
     "battle/core/game-rules.mjs",
-    "battle/youmu",
     "agents/lua/runtime",
     "agents/lua/scripts",
     "tools/collab",

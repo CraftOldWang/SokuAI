@@ -111,7 +111,6 @@ class WireField(TypedDict):
     """将字段名对应到线上编码，供双方按协议顺序解释字节。"""
     name: str
     encoding: WireEncoding
-    description: str
 
 
 class PacketSpec(TypedDict):
@@ -126,13 +125,9 @@ class WorkerProtocolContract:
     """汇总小端包头、握手规则、循环状态约定和每次决策的转移格式。"""
     schemaVersion: Literal[1]
     byteOrder: Literal["little-endian"]
-    framing: str
     header: tuple[WireField, ...]
     packets: Mapping[str, PacketSpec]
-    encodings: Mapping[WireEncoding, str]
-    negotiation: str
     recurrentSemantics: RecurrentSemantics
-    recurrentBehavior: Mapping[Literal["resetOnRound", "observeForcedSpan"], str]
     semiMdpTransition: tuple[WireField, ...]
 
 
@@ -180,15 +175,9 @@ def load_worker_protocol_contract() -> WorkerProtocolContract:
     return WorkerProtocolContract(
         schemaVersion=1,
         byteOrder=cast(Literal["little-endian"], document["byteOrder"]),
-        framing=cast(str, document["framing"]),
         header=tuple(cast(list[WireField], document["header"])),
         packets=cast(dict[str, PacketSpec], document["packets"]),
-        encodings=cast(dict[WireEncoding, str], document["encodings"]),
-        negotiation=cast(str, document["negotiation"]),
         recurrentSemantics=cast(RecurrentSemantics, document["recurrentSemantics"]),
-        recurrentBehavior=cast(
-            dict[Literal["resetOnRound", "observeForcedSpan"], str], document["recurrentBehavior"]
-        ),
         semiMdpTransition=tuple(cast(list[WireField], document["semiMdpTransition"])),
     )
 

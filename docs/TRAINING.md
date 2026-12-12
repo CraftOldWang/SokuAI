@@ -13,8 +13,8 @@ npm ci
 
 | 本地路径 | 用途 |
 | --- | --- |
-| battle/core/ 和 battle/lua-*.mjs | 与适配器配套的逐帧模拟、命中判定、角色规则、数据读取和 Lua |
-| battle/youmu/ | 自带 manifest 的妖梦 Lua 策略 |
+| battle/core/ 和 agents/lua/runtime/（lua-runtime.mjs 和 lua-bundle.mjs） | 与适配器配套的逐帧模拟、命中判定、角色规则、数据读取和 Lua |
+| agents/lua/scripts/youmu/ | 自带 manifest 的妖梦 Lua 策略 |
 | vendor/cleista-web/2026-11-16/archive/assets/game/ | 对应版本的角色、特效、天气和卡牌数据 |
 | vendor/god-ai/th123ai/script/ | 神 AI 对手脚本 |
 | data/web-collect-rep/soku-top10-high/ | 本地 manifest.json 及对应的 replays/ 录像；示例路径可替换 |
@@ -46,11 +46,11 @@ export_weights(policy, root / "bc/actor.json")
 ```sh
 python -m dashboard.render --metrics output/tutorial/bc/updates.jsonl --out output/tutorial/bc.html
 python -m dashboard.server --models-dir output/tutorial
-node ml/eval/benchmarks/eval-bot.ts --model output/tutorial/bc/actor.json --matches 1 --out output/tutorial/eval.json
+node ml/eval/benchmarks/eval-bot.ts --model output/tutorial/bc/actor.json --matches 1 --out output/tutorial/bc/eval.json
 node tools/export-replay.ts --model output/tutorial/bc/actor.json --seed 1 --verify --no-copy-to-game --out output/tutorial/demo.rep
 ```
 
-实时看板会持续运行，可单独在另一个终端打开。视频转换的依赖见[工具说明](../tools/replay-video/README.md)。
+实时看板会持续运行，可单独在另一个终端打开。每个实验目录下的 `metrics.jsonl`、`eval.json`、`coach.json`（或 `coach-diagnosis.json`）和 `benchmarks.json` 会自动载入。离线导出时用 `--additional-metrics` 追加其他实验目录。视频转换的依赖见[工具说明](../tools/replay-video/README.md)。
 
 ## PPO 与 GRPO
 

@@ -95,7 +95,6 @@ export type WireEncoding =
 export type WireField = {
   readonly name: string;
   readonly encoding: WireEncoding;
-  readonly description: string;
 };
 
 /** 消息编号决定包类型，字段按声明次序传输。 */
@@ -109,13 +108,9 @@ export type PacketSpec = {
 export type WorkerProtocolContract = {
   readonly schemaVersion: 1;
   readonly byteOrder: 'little-endian';
-  readonly framing: string;
   readonly header: readonly WireField[];
   readonly packets: Readonly<Record<string, PacketSpec>>;
-  readonly encodings: Readonly<Partial<Record<WireEncoding, string>>>;
-  readonly negotiation: string;
   readonly recurrentSemantics: RecurrentSemantics;
-  readonly recurrentBehavior: Readonly<Record<keyof RecurrentSemantics, string>>;
   readonly semiMdpTransition: readonly WireField[];
 };
 

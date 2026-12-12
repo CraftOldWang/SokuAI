@@ -25,6 +25,7 @@ export type GodOpponent =
       difficulty: Exclude<YoumuDifficulty, 'easy'>;
     };
 
+// 神 AI 使用独立的供应商脚本，本地妖梦由 youmu-ai 加载。
 const root = new URL('../../vendor/god-ai/th123ai/script/', import.meta.url);
 const names = await readdir(root);
 const variants: Record<number, string> = { 2: 'dc', 6: 'enhanced', 10: 'old', 18: 'enhanced' };
