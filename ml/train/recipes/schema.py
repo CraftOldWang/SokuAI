@@ -32,13 +32,18 @@ class Recipe:
     groupSize: int
     clip: float
     gaeLambda: float
+    optimizer: Literal["adamw", "sgd"] = "adamw"
 
 
 def parse_recipe(data: object) -> Recipe:
+    if isinstance(data, dict):
+        data = {"optimizer": "adamw", **data}
     if not isinstance(data, dict) or data.keys() != {f.name for f in fields(Recipe)}:
         raise ValueError("Missing or unknown recipe fields")
     if type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1:
         raise ValueError("Unsupported schemaVersion")
+    if data["optimizer"] not in ("adamw", "sgd"):
+        raise ValueError("Unknown optimizer")
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
     for key in ("blockIds", "rewardTerms"):

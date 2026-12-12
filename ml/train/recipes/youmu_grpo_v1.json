@@ -27,6 +27,7 @@
   },
   "sourceType": "synthetic_drill",
   "hiddenDim": 64,
+  "optimizer": "adamw",
   "learningRate": 0.0003,
   "gamma": 0.997,
   "seed": 7,

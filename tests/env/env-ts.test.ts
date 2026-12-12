@@ -254,8 +254,8 @@ test('worker refuses a different recurrent configuration before accepting action
   assert.throws(() => new WorkerRuntime(0, new Map([[0, env]]), createLayout(['self'])), /layout/);
 });
 
-test('legacy eval and replay adapters reproduce the same input pairs and frame hashes', async () => {
-  const { simulate, playerMetadata } = await import('../../ml/match-adapter.mjs');
+test('evaluation and owned replay playback reproduce the same input pairs and frame hashes', async () => {
+  const { simulate, playerMetadata } = await import('../../ml/eval/match.ts');
   const replay = {
     player1: playerMetadata([], 0),
     player2: playerMetadata([], 1),

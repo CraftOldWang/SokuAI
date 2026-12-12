@@ -9,18 +9,22 @@
 | 从哪里看 | 负责什么 |
 | --- | --- |
 | [训练指南](docs/TRAINING.md) | 环境、外部依赖、录像导出、BC、PPO、回放和正式训练配方 |
-| [战斗接口](battle/environment.mjs) | 推进一帧、读取观察、保存和恢复局面 |
-| [宏动作](ml/macros.mjs) | 决策窗口、合法动作、延迟取消和输入执行 |
-| [训练代码](ml/) | 真人录像标注、GRU 策略、并行环境和训练器 |
-| [训练局面与评测](analysis/README.md) | 从录像提取练习局面、划分训练与评测数据、分析模型表现 |
+| [战斗接口](env/headless.ts) | 推进一帧、读取观察、保存和恢复局面 |
+| [宏动作](macro/index.ts) | 决策窗口、合法动作、延迟取消和输入执行 |
+| [数据集](ml/datasets/) | 录像标注、局面快照和 Cleista 连段示范 |
+| [训练器](ml/train/) | 按配方运行 BC、PPO 或 GRPO，默认使用 AdamW |
+| [评测](ml/eval/) | 四项基准、真人分段、教练报告和战斗审计 |
+| [看板](dashboard/) | 读取训练报告，生成 HTML 或提供本地实时页面 |
+| [回放导出](tools/export-replay.ts) | 记录双方输入并逐帧验证 .rep |
+| [回归测试](tests/README.md) | 依赖边界、训练、推理、对局和回放 |
 | [回放转视频](tools/replay-video/README.md) | 把训练结果转成手机可看的 MP4 |
 
 ### 本地还有哪些目录
 
-- `battle/` 除公开的战斗接口外，还需配套的运行时模块，例如 `game-rules.mjs`。无画面对局在这里推进。
+- `battle/` 除公开的战斗接口外，还需配套的运行时模块，位于 `battle/core/`。无画面对局在这里推进。
 - `vendor/` 保存外部依赖和本地适配代码。`cleista-web/` 提供招式、卡牌数据和网页播放器，`god-ai/` 提供脚本对手。无画面训练也会读取其中的战斗数据。
 - `data/` 保存原始录像，`benchmarks/` 保存冻结评测输入，`models/` 保存七个核心模型，`showcases/` 保存展示录像。
-- `output/` 保存新生成的训练数据和报告。`analysis/` 里的脚本把结果写入 `output/analysis/`，其中的局面快照等文件还会被训练读取。
+- `output/` 保存新生成的训练数据和报告。`ml/eval/` 里的脚本把结果写入 `output/analysis/`，其中的局面快照等文件还会被训练读取。
 
 公开仓库只包含部分源码。运行时、资源和录像的准备步骤见[训练指南](docs/TRAINING.md)。
 

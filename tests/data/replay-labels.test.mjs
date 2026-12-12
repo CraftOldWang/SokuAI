@@ -9,10 +9,10 @@ import {
   encodeMacroStep,
   summarizeAllMatchups,
   realizedEvent,
-} from '../../ml/export-macro-dataset.mjs';
-import { selectMacroReplays } from '../../ml/replay-sets.mjs';
-import { advance, loadMatchData, startMatch, copy } from '../../battle/engine.mjs';
-import { Eb as context, sa as setAction, ua as drawCard } from '../../battle/game-rules.mjs';
+} from '../../ml/datasets/export-macro-dataset.ts';
+import { selectMacroReplays } from '../../ml/datasets/replay-sets.ts';
+import { advance, loadMatchData, startMatch, copy } from '../../battle/engine.ts';
+import { context, setAction, drawCard } from '../../battle/queries/replay.ts';
 import {
   GENERIC_MACRO_ENV_DIM,
   GENERIC_MACRO_V3_SCHEMA,
@@ -22,7 +22,7 @@ import {
   A,
   B,
   RIGHT,
-} from '../../ml/features.mjs';
+} from '../../features/frame.ts';
 import {
   createLazyPlanSession,
   createMacroExecutor,
@@ -31,16 +31,16 @@ import {
   labelGenericDecision,
   labelGenericEvent,
   MACRO_COUNT,
-} from '../../ml/generic-macros.mjs';
+} from '../../features/generic.ts';
 import {
   createMacroExecutor as createYoumuExecutor,
   extractMacroMasks as extractYoumuMasks,
   DELAY_BUCKETS as YOUMU_DELAY_BUCKETS,
   didCycleHand,
   hasMacroDecision,
-} from '../../ml/macros.mjs';
-import { inverse, tapeFor } from '../../ml/macro-replay-labeler.mjs';
-import { startYoumuDeckMatch } from '../../ml/youmu-decks.mjs';
+} from '../../features/youmu.ts';
+import { inverse, tapeFor } from '../../macro/replay/labeler.ts';
+import { startYoumuDeckMatch } from '../../scenarios/decks/index.ts';
 
 {
   test('a delayed guard escape sets the BC cancel flag even on an invalid WAIT row', () => {
@@ -163,7 +163,7 @@ import { startYoumuDeckMatch } from '../../ml/youmu-decks.mjs';
 
   function label(state, { data, side }, words) {
     const input = Array(state.inputIndex).fill(0);
-    return labelGenericDecision(
+    const result = labelGenericDecision(
       state,
       {
         frameCount: input.length + words.length,
@@ -173,10 +173,16 @@ import { startYoumuDeckMatch } from '../../ml/youmu-decks.mjs';
       side,
       data,
     );
+    if (result) {
+      assert.equal(result.roundIndex, state.currentRound);
+      assert.equal(result.frameIndex, state.frame);
+    }
+    return result;
   }
 
   function assertCommand(result, macro, bucket, dt) {
-    assert.deepEqual(result, { macro, bucket, dt, reason: null, command: true });
+    const { roundIndex, frameIndex, ...command } = result;
+    assert.deepEqual(command, { macro, bucket, dt, reason: null, command: true });
   }
 
   function execute(state, options, macro, bucket) {
@@ -641,6 +647,8 @@ import { startYoumuDeckMatch } from '../../ml/youmu-decks.mjs';
     });
 
     assert.deepEqual(inverse(tape, 0, data, extractMacroMasks(stopped, 0, options), true), {
+      roundIndex: stopped.currentRound,
+      frameIndex: stopped.frame,
       macro: CHANGE_CARD,
       bucket: 0,
       dt: press + 1,
@@ -650,6 +658,8 @@ import { startYoumuDeckMatch } from '../../ml/youmu-decks.mjs';
     const cycled = tape.get(press + 1).state;
     tape.consume(press + 1);
     assert.deepEqual(inverse(tape, 0, data, extractMacroMasks(cycled, 0, options), true), {
+      roundIndex: cycled.currentRound,
+      frameIndex: cycled.frame,
       macro: USE_CARD,
       bucket: 0,
       dt: 1,

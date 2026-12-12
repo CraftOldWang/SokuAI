@@ -1,5 +1,5 @@
 // 核对教练报告中的出招、惩罚、逃脱和双方统计，并对照录像逐帧复查。
-await import('../../analysis/pressure/pressure-engine.mjs');
+await import('../../ml/eval/benchmarks/pressure-engine.ts');
 
 {
   const { default: test } = await import('node:test');
@@ -20,17 +20,17 @@ await import('../../analysis/pressure/pressure-engine.mjs');
     stateBucket,
     topClips,
     whiffKey,
-  } = await import('../../analysis/coach/combat-metrics.mjs');
+  } = await import('../../ml/eval/coach/combat-metrics.ts');
   const { blocked623Outcome, escapeObserver, neutralObserver, normalEscapeAction, passiveInput } =
-    await import('../../analysis/coach/normal-play.mjs');
-  const { loadMatchData } = await import('../../analysis/pressure/pressure-engine.mjs');
-  const { baseline, band, divergence } = await import('../../analysis/coach/statistics.mjs');
+    await import('../../ml/eval/coach/normal-play.ts');
+  const { loadMatchData } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
+  const { baseline, band, divergence } = await import('../../ml/eval/coach/statistics.ts');
   const { diagnose, normalPromotionGate, prescription, severity } =
-    await import('../../analysis/coach/ai-coach-audit.mjs');
+    await import('../../ml/eval/coach/ai-coach-audit.ts');
   const { excluded, json, buildFence, safeRead, stratified, tutorial } =
-    await import('../../analysis/coach/replay-selection.mjs');
-  const { quiet } = await import('../../analysis/coach/worker-pool.mjs');
-  const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
+    await import('../../ml/eval/coach/replay-selection.ts');
+  const { quiet } = await import('../../ml/eval/coach/worker-pool.ts');
+  const { parseReplayBinary } = await import('../../ml/datasets/replay-io.ts');
   quiet();
   test('blocked default 623C uses one cast and only an immediately accepted 602/605 exempts it', () => {
     const cast = { blocked: true, passive: true, next: 0 };
@@ -385,8 +385,8 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   });
   test('Typhoon spell damage preserves the defender action and scores one damage-only cast', async () => {
     const { readFile } = await import('node:fs/promises');
-    const { measureForensics } = await import('../../analysis/forensics-core.mjs');
-    const { dataFor } = await import('../../analysis/match-data.mjs');
+    const { measureForensics } = await import('../../ml/eval/audits/forensics-core.ts');
+    const { dataFor } = await import('../../ml/datasets/snapshots/match-data.ts');
     const replay = parseReplayBinary(
       await readFile(
         new URL('../../showcases/53_ppo_macro_v5_1_vs_iku_god_ai_bo3_deck20.rep', import.meta.url),
@@ -424,7 +424,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   });
 
   test('card table and PAT identify exact casts, both guard heights, and clone duration', async () => {
-    const { spellProperties } = await import('../../analysis/coach/domain.mjs');
+    const { spellProperties } = await import('../../ml/eval/coach/domain.ts');
     const p = await spellProperties(),
       move = (id) => p.actions.find((r) => r.id === id);
     assert.equal(move(603).name, '人鬼「未来永劫斬」');
@@ -443,8 +443,8 @@ await import('../../analysis/pressure/pressure-engine.mjs');
 {
   const { default: assert } = await import('node:assert/strict');
   const { default: test } = await import('node:test');
-  const { extraGate, group } = await import('../../analysis/coach/report-helpers.mjs');
-  const { escapeObserver } = await import('../../analysis/coach/normal-play.mjs');
+  const { extraGate, group } = await import('../../ml/eval/coach/report-helpers.ts');
+  const { escapeObserver } = await import('../../ml/eval/coach/normal-play.ts');
   test('repeat count includes successive qualifying loops in the same pressure episode', () => {
     const counts = {},
       tracker = escapeObserver(counts);

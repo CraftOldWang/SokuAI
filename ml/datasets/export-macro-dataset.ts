@@ -29,7 +29,7 @@ import {
   flightMacro,
 } from '../../macro/replay/labeler.ts';
 import { selectMacroReplays } from './replay-sets.ts';
-import * as generic from '../generic-macros.mjs';
+import * as generic from '../../features/generic.ts';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { createReadStream, createWriteStream, closeSync, openSync, writeSync } from 'node:fs';
@@ -58,7 +58,7 @@ import {
   extractHandCardTokens,
   macroEnvFeatures,
   extractSelfFeaturesV2,
-} from '../features.mjs';
+} from '../../features/frame.ts';
 // Prime the worker's combined provider before loading macro defaults.
 if (process.argv[2] === '--worker' && ['all', 'v3', 'v4', 'v5'].includes(process.argv[5]))
   await loadMacroMatchData(true);
@@ -75,7 +75,7 @@ const {
   extractMacroExtraFeatures,
   extractMacroMasks,
   hasMacroDecision,
-} = await import('../macros.mjs');
+} = await import('../../features/youmu.ts');
 
 const SELF_DIM = SELF_DIM_V2 + MACRO_EXTRA_DIM;
 const CHUNK = 1024;

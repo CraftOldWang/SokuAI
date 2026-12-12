@@ -25,7 +25,6 @@
     "dashboard",
     "battle",
     "ml",
-    "analysis",
     "tests",
     "tools"
   ],
@@ -40,17 +39,11 @@
     "showcases",
     "replays",
     "tmp",
-    "battle/game-rules.mjs",
     "battle/core/game-rules.mjs",
     "battle/youmu",
     "agents/lua/runtime",
     "agents/lua/scripts",
     "tools/collab",
-    "analysis/cleista-readable",
-    "analysis/wakaru-module-inspection",
-    "analysis/wakaru-player-pilot",
-    "analysis/headless",
-    "analysis/rep-ml",
     "高手录像和比赛录像全部打包不用慢慢下",
     "【完整包】非想天则整合包2026-10-18"
   ]

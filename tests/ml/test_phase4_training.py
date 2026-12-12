@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import json
 import subprocess
-from collections.abc import Sequence
+from training_fixtures import OBS, Stub, shard
 from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
@@ -33,7 +33,6 @@ from ml.rollout import (
     Transition,
     WorkerClient,
 )
-from ml.rollout.transport import Action
 from ml.sampling import EpisodeSpec
 from ml.train import bc, grpo, ppo
 from ml.train.curricula import BalancedCurriculum
@@ -148,39 +147,6 @@ def test_recurrent_parity(tmp_path: Path, reset: bool, forced: bool) -> None:
     torch.testing.assert_close(same, state)
 
 
-OBS = Observation((0.2,) * 66, (1, 2))
-
-
-class Stub:
-    def __init__(self, branch: int):
-        self.branch = branch
-        self.tick = 0
-
-    def submit(self, actions: Sequence[Action]) -> None:
-        self.ids = [a[0] for a in actions]
-        self.tick += 1
-
-    def receive(self) -> list[Transition]:
-        end = self.tick % 2 == 0
-        return [
-            Transition(
-                i,
-                OBS,
-                float(self.branch + 1),
-                2,
-                0.997**2,
-                False,
-                end,
-                Observation((0.1,) * 66, (2, 3)) if end else None,
-            )
-            for i in self.ids
-        ]
-
-
-def shard(spec: EpisodeSpec, branch: int = 0) -> Shard:
-    return Shard(Stub(branch), {spec.seed: OBS})
-
-
 def test_semimdp_and_group_normalization() -> None:
     net = Policy(StateEncoder(starter("ppo").blockIds, 8))
     batch = RolloutCollector(net, [Shard(Stub(0), {0: OBS, 1: OBS})], 0.997, micro_batch=1).collect(
@@ -203,7 +169,12 @@ def test_semimdp_and_group_normalization() -> None:
 
 
 def test_cpu_training_smoke(tmp_path: Path) -> None:
+    # PyTorch loads optimizer support lazily on the first optimizer construction.
+    cold = perf_counter()
+    torch.optim.AdamW([nn.Parameter(torch.zeros(1))], foreach=False)
+    print(f"AdamW initialization: {perf_counter() - cold:.3f}s")
     start = perf_counter()
+    torch.manual_seed(7)
     demo = BCDataset(
         torch.ones(4, 66),
         torch.zeros(4, 2, dtype=torch.long),

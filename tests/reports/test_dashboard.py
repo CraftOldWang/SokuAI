@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dashboard_server import discover_runs, live_page
-from render_dashboard import render_dashboard
+from dashboard.server import discover_runs, live_page
+from dashboard.render import render_dashboard
 
 
 class DashboardTest(unittest.TestCase):

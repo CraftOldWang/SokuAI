@@ -13,5 +13,7 @@ export type {
   HandCard,
   PlayerHand,
   PlayerState,
+  ParsedReplay,
+  ReplayMetadata,
   Side,
 } from '../types/soku.d.ts';

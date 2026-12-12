@@ -2,6 +2,15 @@
 // engine can be imported before or after this entry point, including in workers.
 import { registerHooks } from 'node:module';
 
+declare global {
+  var pressureTap:
+    | Partial<
+        Record<'action' | 'dispatch' | 'sequence' | 'block' | 'spawn', (...args: never[]) => void>
+      >
+    | null
+    | undefined;
+}
+
 const taps: readonly [string, string][] = [
   ['function Y(n, i, t) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],
   ['function ur(n, i, t, a) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],

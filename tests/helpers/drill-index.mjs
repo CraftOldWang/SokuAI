@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { createReplayIndex, sha256 } from '../../analysis/pressure/grpo-snapshot-pool.mjs';
-import { loadTrainingPool } from '../../analysis/pressure/training-snapshot-pool.mjs';
+import { createReplayIndex, sha256 } from '../../scenarios/snapshots/provenance.ts';
+import { loadTrainingPool } from '../../ml/datasets/snapshots/training-snapshot-pool.ts';
 
 export const replayRoot = new URL('../../data/web-collect-rep/soku-top10-high/', import.meta.url);
 const snapshotPath = new URL(

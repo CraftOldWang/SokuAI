@@ -156,5 +156,11 @@ export function startMatch(
 }
 
 export { advance, copy };
+export { d as decryptAsset } from './core/move-data.mjs';
+export { replayStepper, cloneYoumuTrainingFrame } from './core/advance-frame.mjs';
 
-export { Ma as initializeReplay, Bb as matchFinished, Pa as fingerprint } from './core/game-rules.mjs';
+export {
+  Ma as initializeReplay,
+  Bb as matchFinished,
+  Pa as fingerprint,
+} from './core/game-rules.mjs';

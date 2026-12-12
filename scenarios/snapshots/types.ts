@@ -14,6 +14,10 @@ export interface SnapshotKey {
   sha256?: string;
   seed?: number;
   tag?: string;
+  baseFrame?: number;
+  spellConfirmSlot?: number;
+  spellConfirmCardId?: number;
+  starter?: number;
   sourceType: SourceType;
 }
 export type SnapshotRow = SnapshotKey & { packed: string };
@@ -23,10 +27,11 @@ export interface Replay {
   id: string;
   set: string | number;
   oppId: number;
+  ratings?: number[];
   file: string;
   bytes: number;
   characters: number[];
-  verified?: { ok: boolean };
+  verified?: { ok: boolean; frameCount?: number };
   sha256?: string;
 }
 export type Anchor = { replay: string; set: string | number; opponent: number };

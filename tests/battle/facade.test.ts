@@ -15,7 +15,7 @@ import {
   YOUMU_SPELL,
 } from '../../battle/constants/index.ts';
 import { advance, loadMatchData, startMatch } from '../../battle/engine.ts';
-import { createHeadlessEnv } from '../../battle/environment.mjs';
+import { createHeadlessEnv } from '../../env/headless.ts';
 import { extractBattleEvents } from '../../battle/events.ts';
 import { ForecastSession } from '../../battle/forecast/index.ts';
 import { getInstrumentedEngine } from '../../battle/instrumentation.ts';

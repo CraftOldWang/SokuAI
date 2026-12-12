@@ -14,37 +14,8 @@ import { MACRO_OUTCOME } from '../../macro/vocabulary.ts';
 import { hasCoverShot, persistentMyon } from '../../macro/mechanics/myon.ts';
 import { cloneWindows, spellWindows } from './combat-audit.ts';
 
-// Keep the wire field order in sync with behavior_telemetry.py.
-export const rewardKeys = [
-  'damageDealt',
-  'damageTaken',
-  'winBonus',
-  'selfGuardCrush',
-  'lowSpiritFlight',
-  'limit100',
-  'comboDrop',
-  'techCatch',
-  'punish',
-  'guardCrush',
-  'spiritDamage',
-  'counterHit',
-  'escapeCatch',
-  'graze',
-  'wastedSpell',
-  'block',
-  'counterTaken',
-  'uncoveredCharge',
-  'gapless236b',
-  'gapped236',
-  'chargedGuardCrush',
-  'ordinaryGuardCrush',
-  'limit100SpiritWaste',
-  'remiliaReboundPunish',
-  'remiliaReboundMiss',
-  'rawAttackSpell',
-  'rawChargeAttempt',
-];
-export const rewardIndex = Object.fromEntries(rewardKeys.map((key, i) => [key, i]));
+import { rewardKeys, rewardIndex } from '../../contracts/rewards.ts';
+export { rewardKeys, rewardIndex };
 export const counterKeys = [
   'totalMacros',
   'completed',

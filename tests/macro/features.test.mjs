@@ -1,20 +1,20 @@
 // 验证双方视角、手牌、弹幕和受身状态能正确编码为模型观测。
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advance, loadMatchData, startMatch } from '../../battle/engine.mjs';
+import { advance, loadMatchData, startMatch } from '../../battle/engine.ts';
 import {
-  Ga as intro,
-  D as writePlayerI16,
-  $ as grazeOffset,
-  _K as managedObjects,
-  Ip as objectAnimation,
-  Eb as context,
-  sa as setAction,
-  ba as weatherOffset,
-  ua as drawCard,
-  y as readPlayerI16,
-  eB as remainingCollisions,
-} from '../../battle/game-rules.mjs';
+  intro,
+  writePlayerI16,
+  grazeOffset,
+  managedObjects,
+  animation as objectAnimation,
+  context,
+  setAction,
+  weatherOffset,
+  drawCard,
+  readShort as readPlayerI16,
+  remainingCollisions,
+} from '../../battle/queries/replay.ts';
 import {
   A,
   C,
@@ -39,8 +39,8 @@ import {
   BC,
   MACRO_V5_ENV_DIM,
   MACRO_V5_SELF_DIM,
-} from '../../ml/features.mjs';
-import { extractMacroExtraFeatures } from '../../ml/macros.mjs';
+} from '../../features/frame.ts';
+import { extractMacroExtraFeatures } from '../../features/youmu.ts';
 
 {
   const data = await loadMatchData(5, 5);

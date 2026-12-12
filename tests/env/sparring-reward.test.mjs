@@ -3,40 +3,35 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { forensicExtension } from '../../analysis/forensic-extension.mjs';
-import { sha256, verifyGrpoRows } from '../../analysis/pressure/grpo-snapshot-pool.mjs';
-import { extractOkizeme } from '../../analysis/pressure/extract-okizeme-snapshots.mjs';
-import { createEpisodeSampler } from '../../ml/pressure-episodes.mjs';
-import { loadTrainingPool } from '../../analysis/pressure/training-snapshot-pool.mjs';
-import { drillWitness } from '../../analysis/tech-catch/drill-witness.mjs';
-import { remilia22bOpponent } from '../../ml/specialist-drill.mjs';
-import { y as short } from '../../battle/game-rules.mjs';
-import { createComboDrill } from '../../ml/combo-drill.mjs';
-import { parseReplayBinary } from '../../ml/replay-io.mjs';
+import { forensicExtension } from '../../ml/eval/audits/forensic-extension.ts';
+import { sha256, verifyGrpoRows } from '../../scenarios/snapshots/provenance.ts';
+import { extractOkizeme } from '../../ml/datasets/snapshots/extract-okizeme-snapshots.ts';
+import { createEpisodeSampler } from '../../env/reset/sampler.ts';
+import { loadTrainingPool } from '../../ml/datasets/snapshots/training-snapshot-pool.ts';
+import { drillWitness } from '../../ml/datasets/snapshots/drill-witness.ts';
+import { remilia22bOpponent } from '../../scenarios/drills/specialist-drill.ts';
+import { readShort as short } from '../../battle/queries/replay.ts';
+import { createComboDrill } from '../../scenarios/drills/combo-drill.ts';
+import { parseReplayBinary } from '../../ml/datasets/replay-io.ts';
 import { drillIndex, retainedDrills } from '../helpers/drill-index.mjs';
 import test from 'node:test';
-import { advance, loadMatchData, startMatch } from '../../battle/engine.mjs';
-import { isolateLua, trainingOpponents } from '../../battle/god-ai.mjs';
-import { top10 } from '../../analysis/pressure/training-snapshot-pool.mjs';
-import { makeRng } from '../../ml/policy-runtime.mjs';
-import { createDefenseSparringAgent } from '../../ml/defense-sparring.mjs';
+import { advance, loadMatchData, startMatch } from '../../battle/engine.ts';
+import { isolateLua, trainingOpponents } from '../../agents/lua/god-ai.ts';
+import { top10 } from '../../ml/datasets/snapshots/training-snapshot-pool.ts';
+import { makeRng } from '../../agents/neural/policy.ts';
+import { createDefenseSparringAgent } from '../../agents/scripted/defense-sparring.ts';
 import { workerShaping } from '../../ml/train/rewards/worker-shaping.ts';
-import { normalMatchReward, normalRewardTable } from '../../ml/normal-match-reward.mjs';
-import { specialistDrill } from '../../ml/specialist-drill.mjs';
-import {
-  Eb as context,
-  sa as setAction,
-  ua as drawCard,
-  Ha as fighting,
-} from '../../battle/game-rules.mjs';
-import { startYoumuDeckMatch } from '../../ml/youmu-decks.mjs';
-import { hasCoverShot } from '../../ml/myon.mjs';
+import { normalMatchReward, normalRewardTable } from '../../ml/train/rewards/normal-match.ts';
+import { specialistDrill } from '../../scenarios/drills/specialist-drill.ts';
+import { context, setAction, drawCard, fighting } from '../../battle/queries/replay.ts';
+import { startYoumuDeckMatch } from '../../scenarios/decks/index.ts';
+import { hasCoverShot } from '../../macro/mechanics/myon.ts';
 import {
   BehaviorObserver,
   behaviorTotals,
   counterKeys,
   rewardIndex,
-} from '../../ml/behavior-telemetry.mjs';
+} from '../../ml/analyzers/index.ts';
 
 {
   const characters = [...top10, 13];
@@ -1766,9 +1761,10 @@ import {
   });
 
   test('owned engine scores exactly one Iku return punish after both Youmu 623C block contacts', async () => {
-    const { startMatch, loadMatchData } = await import('../../battle/engine.mjs');
-    const { replayStepper } = await import('../../battle/advance-frame.mjs');
-    const { createDefenseSparringAgent } = await import('../../ml/defense-sparring.mjs');
+    const { startMatch, loadMatchData } = await import('../../battle/engine.ts');
+    const { replayStepper } = await import('../../battle/engine.ts');
+    const { createDefenseSparringAgent } =
+      await import('../../agents/scripted/defense-sparring.ts');
     const data = await loadMatchData([5, 13]),
       battle = startMatch(data, 5, 7, 14, 13);
     battle.players[0].positionX = 500;

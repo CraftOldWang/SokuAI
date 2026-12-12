@@ -72,3 +72,27 @@ test('decision and forced span coordinates refer to the first engine frame', () 
 });
 test('macro imports only lower layers', () =>
   checkImports('macro', ['battle', 'contracts', 'metrics']));
+
+test('synthetic forecasts isolate both players and lazy masks match every eager delay', async () => {
+  const { cloneYoumuTrainingFrame } = await import('../../battle/engine.ts');
+  const { createLazyPlanSession, extractMacroMasks } =
+    await import('../../macro/planner/generic.ts');
+  const { cloneForecastFrame } = await import('../../battle/forecast/index.ts');
+  const state = startMatch(data, 5, 7, 14, 5);
+  const original = structuredClone(state);
+  for (const side of [0, 1] as const) {
+    const options = { data, side, charId: 5 };
+    const masks = extractMacroMasks(state, side, options);
+    const lazy = createLazyPlanSession(state, side, options);
+    for (let i = 0; i < MACRO_COUNT; i++) {
+      assert.equal(Boolean(lazy.planSingleMacro(i)), Boolean(masks.macroMask[i]));
+      if (masks.macroMask[i]) assert.equal(lazy.completeMacro(i).bits, masks.delayMask[i]);
+    }
+    for (const clone of [cloneYoumuTrainingFrame, cloneForecastFrame]) {
+      const isolated = clone(state);
+      isolated.players[side].mem[0] ^= 1;
+      isolated.players[side].inputData.keyInput.a++;
+      assert.deepEqual(state, original);
+    }
+  }
+});

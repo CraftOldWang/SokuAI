@@ -1,28 +1,28 @@
+import { evaluationDecks } from '../../ml/eval/decks.ts';
 // 验证战斗引擎逐帧推进、共享招式数据、角色牌组和 AI 对战结果。
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advance, loadMatchData, attachMatchData, loadMatchAssets } from '../../battle/engine.mjs';
-import { Eb as context, ua as drawCard } from '../../battle/game-rules.mjs';
-import { characterIds, godDeck } from '../../battle/god-ai-decks.mjs';
-import { opponents, loadGodDriver } from '../../battle/god-ai.mjs';
-import { createMacroExecutor, extractMacroMasks } from '../../ml/macros.mjs';
+import { advance, loadMatchData, attachMatchData, loadMatchAssets } from '../../battle/engine.ts';
+import { context, drawCard } from '../../battle/queries/replay.ts';
+import { characterIds, godDeck } from '../../agents/lua/god-ai-decks.ts';
+import { opponents, loadGodDriver } from '../../agents/lua/god-ai.ts';
+import { createMacroExecutor, extractMacroMasks } from '../../features/youmu.ts';
 import {
   startYoumuDeckMatch,
-  evaluationDecks,
   mainstreamDeck,
   trainingDecks,
   verifySnapshotDecks,
-} from '../../ml/youmu-decks.mjs';
+} from '../../scenarios/decks/index.ts';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { auditMainstreamDecks } from '../../ml/audit-mainstream-decks.mjs';
+import { auditMainstreamDecks } from '../../ml/eval/audits/audit-mainstream-decks.ts';
 import { deckSamples } from '../helpers/deck-samples.mjs';
 import {
   MAINSTREAM_YOUMU_DECKS,
   getMainstreamOpponentDeck,
   getModernOpponentDeck,
   hasMainstreamOpponentDeck,
-} from '../../ml/opponent-decks.mjs';
+} from '../../scenarios/decks/catalog.ts';
 
 {
   const data = await loadMatchData(characterIds);
@@ -124,7 +124,7 @@ import {
         const expected = [getModernOpponentDeck(5, index), getModernOpponentDeck(char, index)];
         for (const type of ['lua', 'neural', 'defense-sparring']) {
           assert.deepEqual(
-            trainingDecks(data, 215, { char, type }, config, () => index / 3),
+            trainingDecks(data, 'mainstream', { char, type }, config, () => index / 3),
             expected,
           );
         }
@@ -149,7 +149,7 @@ import {
     players[0].deck.push(65535);
     assert.throws(() => verifySnapshotDecks(data, { players }, decks), /disagree/);
     assert.throws(
-      () => trainingDecks(data, 215, { char: 5 }, { ...config, p2DeckId: 0 }, () => 0),
+      () => trainingDecks(data, 'mainstream', { char: 5 }, { ...config, p2DeckId: 0 }, () => 0),
       /overrides/,
     );
   });
@@ -163,7 +163,10 @@ import {
       createHash('sha256').update(JSON.stringify(decks)).digest('hex'),
       'f9ae37ac665c61af3ada381126f8167affc175275fe0188c61209a53d827adf6',
     );
-    const samples = await deckSamples(t, Object.fromEntries(chars.map((char, i) => [char, decks[i]])));
+    const samples = await deckSamples(
+      t,
+      Object.fromEntries(chars.map((char, i) => [char, decks[i]])),
+    );
     const { replays } = JSON.parse(await readFile(samples.manifest));
     const { snapshots } = JSON.parse(await readFile(samples.benchmarkReport));
     const base = replays.find((row) => row.id === 'deck-0-0-0');
@@ -211,7 +214,7 @@ import {
       Array(2).fill(MAINSTREAM_YOUMU_DECKS[0]),
     );
     assert.deepEqual(
-      trainingDecks(data, 190, { type: 'neural', char: 5 }, {}, () => 0.5),
+      trainingDecks(data, 'mainstream', { type: 'neural', char: 5 }, {}, () => 0.5),
       Array(2).fill(MAINSTREAM_YOUMU_DECKS[1]),
     );
     const v3 = { arch: 'gru_macro', envDim: 91, macroSchema: 'generic-macro-v3', charId: 13 };
@@ -222,7 +225,7 @@ import {
       iku,
     ]);
     assert.deepEqual(
-      trainingDecks(data, 91, { char: 13 }, {}, () => 0, 5, true),
+      trainingDecks(data, 'god', { char: 13 }, {}, () => 0, 5, true),
       [MAINSTREAM_YOUMU_DECKS[0], iku],
     );
   });

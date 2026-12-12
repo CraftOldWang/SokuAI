@@ -335,3 +335,17 @@ export async function selectReplays(args: ReplayArgs) {
 
   return { selected, skipped: { skippedDup, skippedNonMirror, skippedInvalid, skippedOwnChar } };
 }
+
+export async function readReplay(path: string, item: Record<string, any>) {
+  const bytes = await readFile(path);
+  const replay = parseReplayBinary(bytes);
+  if (
+    !item.verified.ok ||
+    bytes.length !== item.bytes ||
+    replay.frameCount !== item.verified.frameCount ||
+    replay.player1.character.id !== item.characters[0] ||
+    replay.player2.character.id !== item.characters[1]
+  )
+    throw Error('Replay/manifest mismatch: ' + item.id);
+  return replay;
+}

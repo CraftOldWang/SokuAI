@@ -1,4 +1,4 @@
 line-length = 100
 respect-gitignore = true
 force-exclude = true
-include = ["ml/**/*.py", "tests/**/*.py"]
+include = ["contracts/**/*.py", "metrics/**/*.py", "ml/**/*.py", "dashboard/**/*.py", "tests/**/*.py"]

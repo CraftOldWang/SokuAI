@@ -5,10 +5,9 @@ repos:
         name: Prettier format check
         entry: node node_modules/prettier/bin/prettier.cjs --check
         language: system
-        files: ^(?:(?:analysis|battle|ml|tests)/.*\.mjs|tools/replay-video/convert\.mjs)$
-        exclude: ^analysis/headless[^/]*\.mjs$
+        files: ^(?:(?:battle|contracts|metrics|features|macro|agents|scenarios|env|ml|tools|tests)/.*\.ts|tests/.*\.mjs|tools/replay-video/convert\.mjs)$
       - id: ruff-format-check
         name: Ruff format check
         entry: uv run --no-project --with ruff==0.17.6 ruff format --check
         language: system
-        files: ^(?:ml|tests)/.*\.py$
+        files: ^(?:contracts|metrics|ml|dashboard|tests)/.*\.py$

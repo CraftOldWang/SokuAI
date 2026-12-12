@@ -43,20 +43,20 @@ class TrainingRun:
         self.timer = timer or CudaEventTimer(enabled=self.device.type == "cuda")
         self.writer = ReportWriter(run_dir, algorithm)
         self.recipe = recipe
+        optimizer = {"adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}[recipe.optimizer]
+        self.optimizer: torch.optim.Optimizer = optimizer(
+            self.model.parameters(), lr=recipe.learningRate, foreach=False
+        )
         self.step = 0
 
     def update(self, objective: Callable[[], Tensor]) -> float:
         self.model.train()
-        self.model.zero_grad(set_to_none=True)
+        self.optimizer.zero_grad(set_to_none=True)
         with self.timer.record():
             loss = objective()
             torch.autograd.backward(loss)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
-            # Plain SGD keeps the optimizer stateless across checkpoint loads.
-            with torch.no_grad():
-                for param in self.model.parameters():
-                    if param.grad is not None:
-                        param.add_(param.grad, alpha=-self.recipe.learningRate)
+            self.optimizer.step()
         self.step += 1
         value = float(loss.detach())
         self.sink.observe("train.loss", value)

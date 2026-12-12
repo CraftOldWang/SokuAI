@@ -1,12 +1,19 @@
 import type { AgentContext, FrameAgent, FrameView } from '../frame-agent.ts';
 import { makeRng, sampleMasked } from '../random.ts';
-import { MacroController, type MacroOptions } from './macro-controller.ts';
+import {
+  MacroController,
+  type MacroOptions,
+  type Decision,
+  type MacroAction,
+} from './macro-controller.ts';
 import type { InferenceBackend, InferenceResult } from './backend.ts';
 
 export interface NeuralOptions extends MacroOptions {
   id?: string;
   temperature?: number;
   delayTemperature?: number;
+  rng?: () => number;
+  onDecision?: (decision: Decision, action: MacroAction) => void;
 }
 export class NeuralFrameAgent implements FrameAgent {
   readonly id: string;
@@ -27,7 +34,7 @@ export class NeuralFrameAgent implements FrameAgent {
     this.id = options.id ?? 'neural';
   }
   reset(context: AgentContext) {
-    this.#random = makeRng(context.seed);
+    this.#random = this.#options.rng ?? makeRng(context.seed);
     this.#result = undefined;
     this.#controller = new MacroController(context, this.#options, {
       reset: (semantics) => this.#backend.reset(semantics),
@@ -55,6 +62,7 @@ export class NeuralFrameAgent implements FrameAgent {
             this.#options.delayTemperature ?? temp,
             this.#random,
           );
+    this.#options.onDecision?.(decision, { macroId, delayBucket });
     return controller.word({ macroId, delayBucket });
   }
 }

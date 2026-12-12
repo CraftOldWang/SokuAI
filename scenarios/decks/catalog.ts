@@ -16,7 +16,7 @@ export const MAINSTREAM_YOUMU_DECKS = Object.freeze(
   ].map((deck) => Object.freeze(deck)),
 );
 
-// Ranked by audited replay-side frequency at Elo >= 2300. See audit-mainstream-decks.mjs.
+// Ranked by audited replay-side frequency at Elo >= 2300. See ml/eval/audits/audit-mainstream-decks.ts.
 const decks = new Map<number, readonly (readonly number[])[]>([
   [
     0,

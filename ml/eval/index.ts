@@ -1,0 +1,11 @@
+export * as combo from './benchmarks/combo.ts';
+export * as pressure from './benchmarks/pressure.ts';
+export * as tech from './benchmarks/tech.ts';
+export * as neutral from './benchmarks/neutral.ts';
+export { main as evaluate, attackConcentration } from './benchmarks/eval-bot.ts';
+export { simulate, playerMetadata } from './match.ts';
+export { audit as coachAudit } from './coach/ai-coach-audit.ts';
+export { analyzeReplay, analyzeBO3 } from './coach/combat-metrics.ts';
+export { measureForensics, ForensicObserver } from './audits/forensics-core.ts';
+export { forensicExtension, ForensicExtension } from './audits/forensic-extension.ts';
+export { CombatAudit, matchAudits } from './audits/combat-audit.ts';

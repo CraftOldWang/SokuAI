@@ -1,19 +1,19 @@
 // Frozen pre-optimization oracle. Keep the probe planner and executor independent of production.
-import { advance, copy, startMatch } from '../../battle/engine.mjs';
-import { replayStepper } from '../../battle/advance-frame.mjs';
+import { advance, copy, startMatch } from '../../battle/engine.ts';
+import { replayStepper } from '../../battle/engine.ts';
 import {
-  Ca as grounded,
-  Eb as context,
-  Ha as fighting,
-  sa as setAction,
-  W as stop,
-} from '../../battle/game-rules.mjs';
+  grounded,
+  context,
+  fighting,
+  setAction,
+  timeStop as stop,
+} from '../../battle/queries/replay.ts';
 import {
   MACRO_NAMES,
   DELAY_BUCKETS,
   MACRO_COUNT,
   DEFAULT_HOLD_CADENCE,
-} from '../../ml/macro-vocabulary.mjs';
+} from '../../macro/vocabulary.ts';
 
 const normalWords = [16, 20, 18, 26, 24, 17, 32, 34, 40, 64, 66, 72];
 const motion = [

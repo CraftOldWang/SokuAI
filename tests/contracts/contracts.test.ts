@@ -7,12 +7,7 @@ import {
   loadObservationContract,
   loadWorkerProtocolContract,
 } from '../../contracts/index.ts';
-import {
-  DELAY_BUCKETS,
-  MACRO_COUNT,
-  MACRO_NAMES,
-  MACRO_OUTCOME,
-} from '../../ml/macro-vocabulary.mjs';
+import { DELAY_BUCKETS, MACRO_COUNT, MACRO_NAMES, MACRO_OUTCOME } from '../../macro/vocabulary.ts';
 
 test('action IDs, outcomes and delay buckets match the legacy vocabulary', () => {
   const actions = loadActionContract();

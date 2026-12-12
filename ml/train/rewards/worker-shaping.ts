@@ -1,7 +1,7 @@
 import type { BattleState, BattleData, EngineEvent, Side } from '../../../battle/types.ts';
 import type { BehaviorObserver } from '../../analyzers/behavior-counters.ts';
 // 链路 4 · legacy 压制奖励。workerShaping 按可配置系数把破防、擦弹、逃脱被抓等事件折算为单步增量。
-// rival_normal_v3_3 和 clean_v2 走 normal-match-reward.mjs 的命名账本。
+// rival_normal_v3_3 和 clean_v2 走 normal-match.ts 的命名账本。
 import { chargeNormal, pressureOutcomes, rewardIndex } from '../../analyzers/index.ts';
 import {
   cloneSpell,

@@ -1,20 +1,21 @@
 // 检查压制、连段、立回和受身评测的计分口径、样本隔离和报表。
-await import('../../analysis/pressure/pressure-engine.mjs');
+await import('../../ml/eval/benchmarks/pressure-engine.ts');
 
 {
   const { default: assert } = await import('node:assert/strict');
   const { default: test } = await import('node:test');
   const { advance, loadMatchData, observer, startMatch } =
-    await import('../../analysis/pressure/pressure-engine.mjs');
-  const { pack } = await import('../../analysis/pressure/training-snapshot-pool.mjs');
-  const { verifyOverlap } = await import('../../analysis/combo/extract-combo-snapshots.mjs');
+    await import('../../ml/eval/benchmarks/pressure-engine.ts');
+  const { pack } = await import('../../ml/datasets/snapshots/training-snapshot-pool.ts');
+  const { verifyOverlap } = await import('../../ml/datasets/combo/extract-combo-snapshots.ts');
   const { resolve } = await import('node:path');
   const { dummyWord, horizon, markdown, summarize, trial } =
-    await import('../../analysis/combo/eval-combo-benchmark.mjs');
-  const { humanPath, humanTable } = await import('../../analysis/combo/eval-human-combo-bands.mjs');
-  const { confirmable, hitstun } = await import('../../analysis/combo/openings.mjs');
-  const { readJson, sha256 } = await import('../../analysis/combo/split.mjs');
-  const { Eb: context, sa: setAction } = await import('../../battle/game-rules.mjs');
+    await import('../../ml/eval/benchmarks/combo.ts');
+  const { humanPath, humanTable } =
+    await import('../../ml/eval/benchmarks/eval-human-combo-bands.ts');
+  const { confirmable, hitstun } = await import('../../ml/datasets/combo/openings.ts');
+  const { readJson, sha256 } = await import('../../ml/datasets/combo/split.ts');
+  const { context, setAction } = await import('../../battle/queries/replay.ts');
   test('compact combo records reject duplicate frames, wrong sides and held replay identities', () => {
     const row = { id: 'train', set: 'blue', characters: [5, 0], sha256: 'b'.repeat(64) };
     const split = {
@@ -61,40 +62,18 @@ await import('../../analysis/pressure/pressure-engine.mjs');
     });
     const path = resolve(dir, 'pool.json');
     await writeFile(path, bytes);
-    const config = {
-      seed: 7,
-      gamma: 1,
-      maxFrames: 1,
-      oppChars: [5],
-      comboPool: path,
-      comboPoolSha256: sha256(bytes),
-      comboHorizon: 1,
-    };
-    const message = Buffer.from(JSON.stringify({ envIndices: [0], configs: [config] }));
-    const header = Buffer.alloc(5);
-    header[0] = 1;
-    header.writeUInt32LE(message.length, 1);
-    const result = spawnSync(
-      process.execPath,
-      [
-        resolve(import.meta.dirname, '../../ml/rl-env-worker-macro.mjs'),
-        '1',
-        '91',
-        '--p1-char',
-        '7',
-        '--chars',
-        '5,7',
-      ],
-      { input: Buffer.concat([header, message, Buffer.from([2, 0, 0, 3])]), timeout: 60000 },
-    );
-    assert.equal(result.status, 0, result.stderr?.toString() || result.error?.message);
-    assert.equal(result.stdout.subarray(0, 4).toString(), 'MCV2');
-    const packetSize = result.stdout.indexOf('MCV2', 4);
-    assert.ok(packetSize > 16);
-    const [episode] = JSON.parse(result.stdout.subarray(packetSize * 2));
-    assert.equal(episode.frames, 1);
-    assert.equal(episode.oppCharId, 5);
-    assert.ok(episode.comboEpisode && episode.snapshot && episode.opponentType === 'always-tech');
+    const { loadTrainingPool } = await import('../../scenarios/snapshots/index.ts');
+    const { singleStep } = await import('../helpers/worker-step.ts');
+    const pool = await loadTrainingPool(path, {
+      generic: true,
+      combo: true,
+      verifiedSha256: sha256(bytes),
+    });
+    const result = await singleStep(data, { kind: 'snapshot', pool, index: 0, seed: 7 });
+    assert.equal(result.durationFrames, 1);
+    assert.ok(result.truncated && result.finalObservation);
+    assert.equal(pool.at(0).key.opponent, 5);
+    await assert.rejects(loadTrainingPool(path, { verifiedSha256: '0'.repeat(64) }));
   });
 
   test('dummy techs on the first eligible tick in either direction, rolls on wakeup and guards on reset', async () => {
@@ -146,7 +125,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   });
 
   test('a lethal follow-up below 100 credits success and keeps the opening damage', async () => {
-    const { loadModel } = await import('../../ml/policy-runtime.mjs');
+    const { loadModel } = await import('../../agents/neural/policy.ts');
     const data = await loadMatchData(5, 0),
       state = startMatch(data, 5, 7, 14, 0);
     const [p, q] = state.players;
@@ -244,13 +223,13 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   const { default: assert } = await import('node:assert/strict');
   const { default: test } = await import('node:test');
   const { resolve } = await import('node:path');
-  const { fighting, loadMatchData } = await import('../../analysis/pressure/pressure-engine.mjs');
-  const { top10 } = await import('../../analysis/pressure/training-snapshot-pool.mjs');
-  const { readJson } = await import('../../analysis/combo/split.mjs');
-  const { summarize, techObserver } = await import('../../analysis/tech-catch/windows.mjs');
-  const { humanPath } = await import('../../analysis/tech-catch/eval-human-tech-bands.mjs');
-  const { trial } = await import('../../analysis/tech-catch/eval-tech-benchmark.mjs');
-  const { responses, techCandidate } = await import('../../ml/specialist-drill.mjs');
+  const { fighting, loadMatchData } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
+  const { top10 } = await import('../../ml/datasets/snapshots/training-snapshot-pool.ts');
+  const { readJson } = await import('../../ml/datasets/combo/split.ts');
+  const { summarize, techObserver } = await import('../../ml/eval/benchmarks/tech-windows.ts');
+  const { humanPath } = await import('../../ml/eval/benchmarks/eval-human-tech-bands.ts');
+  const { trial } = await import('../../ml/eval/benchmarks/tech.ts');
+  const { responses, techCandidate } = await import('../../scenarios/drills/specialist-drill.ts');
   test('tech candidates require airborne, living defenders in recoverable hitstun below limit', () => {
     const player = { positionY: 10, actionId: 71, hp: 1000, realLimit: 99, untech: 8 };
     assert.ok(techCandidate(player));
@@ -266,15 +245,15 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   });
 
   test('a whiff only becomes punishable during recovery and within melee reach', async () => {
-    const { advance, startMatch } = await import('../../analysis/pressure/pressure-engine.mjs');
-    const { Eb, sa } = await import('../../battle/game-rules.mjs');
+    const { advance, startMatch } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
+    const { context, setAction } = await import('../../battle/queries/replay.ts');
     const { whiffRecovery, canPunish } =
-      await import('../../analysis/tech-catch/extract-specialist-snapshots.mjs');
+      await import('../../ml/datasets/snapshots/extract-specialist-snapshots.ts');
     const data = await loadMatchData([5, 0]);
     let state = startMatch(data, 5, 7, 14, 0);
     state.players[0].positionX = 400;
     state.players[1].positionX = 640;
-    sa(Eb(state, data, {}), state.players[1], 300);
+    setAction(context(state, data, {}), state.players[1], 300);
     assert.equal(whiffRecovery(state, 0, data), false);
     for (let frame = 0; frame < 9; frame++) state = advance(state, 0, 0, data, {});
     assert.ok(whiffRecovery(state, 0, data));
@@ -359,17 +338,17 @@ await import('../../analysis/pressure/pressure-engine.mjs');
       assert.ok(m.runs.every((r) => r.elapsed <= 90));
       for (const k of responses) assert.equal(m.byResponse[k].n, 40);
     }
-    const { pack } = await import('../../analysis/pressure/training-snapshot-pool.mjs');
-    const { startMatch } = await import('../../analysis/pressure/pressure-engine.mjs');
-    const { Eb, sa } = await import('../../battle/game-rules.mjs');
+    const { pack } = await import('../../ml/datasets/snapshots/training-snapshot-pool.ts');
+    const { startMatch } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
+    const { context, setAction } = await import('../../battle/queries/replay.ts');
     const state = startMatch(data, 5, 7, 14, 0);
     const defender = state.players[1];
-    sa(Eb(state, data, {}), defender, 71);
+    setAction(context(state, data, {}), defender, 71);
     defender.positionY = 110;
     defender.untech = 0;
     assert.ok(techCandidate(defender));
     const record = pack({ side: 0, round: state.currentRound, frame: state.frame }, state);
-    const { loadModel } = await import('../../ml/policy-runtime.mjs');
+    const { loadModel } = await import('../../agents/neural/policy.ts');
     const policy = await loadModel(
       resolve(import.meta.dirname, '../../models/youmu_ppo_macro_v5_3_final.json'),
     );
@@ -386,8 +365,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   const { default: assert } = await import('node:assert/strict');
   const { default: test } = await import('node:test');
   const { readFile } = await import('node:fs/promises');
-  const { counts, scoreRound, summarize } =
-    await import('../../analysis/neutral/eval-neutral-benchmark.mjs');
+  const { counts, scoreRound, summarize } = await import('../../ml/eval/benchmarks/neutral.ts');
   function risk(ids, hits) {
     const t = counts();
     scoreRound(t, {
@@ -494,8 +472,8 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   const { default: assert } = await import('node:assert/strict');
   const { join } = await import('node:path');
   const { default: test } = await import('node:test');
-  const { heldOutRows } = await import('../../analysis/pressure/benchmark-snapshots.mjs');
-  const { benchmarkSets } = await import('../../ml/replay-sets.mjs');
+  const { heldOutRows } = await import('../../ml/datasets/snapshots/benchmark-snapshots.ts');
+  const { benchmarkSets } = await import('../../ml/datasets/replay-sets.ts');
   const root = import.meta.dirname;
   const manifest = {
     replays: Array.from({ length: 32 }, (_, i) => ({
@@ -558,8 +536,8 @@ await import('../../analysis/pressure/pressure-engine.mjs');
     summary,
     loadHumanBands,
     humanTable,
-  } = await import('../../analysis/pressure/eval-human-elo-bands.mjs');
-  const { markdown } = await import('../../analysis/pressure/eval-pressure-benchmark.mjs');
+  } = await import('../../ml/eval/benchmarks/eval-human-elo-bands.ts');
+  const { markdown } = await import('../../ml/eval/benchmarks/pressure.ts');
   test('mirror eligibility follows individual ratings', () => {
     const sides = (ratings) =>
       eligibleSides({ characters: [5, 5], ratings }, { rmin: 1700, rmax: 1900 });

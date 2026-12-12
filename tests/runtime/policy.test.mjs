@@ -1,13 +1,14 @@
+import { evaluationDecks } from '../../ml/eval/decks.ts';
 // 验证模型推理、动作采样和延迟遮罩的一致性，以及评测对局的牌组选择和统计。
-import { inferenceModelPath } from '../../ml/model-paths.mjs';
+import { inferenceModelPath } from '../../ml/eval/model-paths.ts';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { replayStepper } from '../../battle/advance-frame.mjs';
-import { copy, loadMatchData, advance, startMatch } from '../../battle/engine.mjs';
-import { Ha as fighting, Ma as initialize } from '../../battle/game-rules.mjs';
-import { parseReplayBinary, selectCharacterReplays } from '../../ml/replay-io.mjs';
+import { replayStepper } from '../../battle/engine.ts';
+import { copy, loadMatchData, advance, startMatch } from '../../battle/engine.ts';
+import { fighting, initialize } from '../../battle/queries/replay.ts';
+import { parseReplayBinary, selectCharacterReplays } from '../../ml/datasets/replay-io.ts';
 import {
   ENV_DIM,
   SELF_DIM,
@@ -16,7 +17,7 @@ import {
   macroEnvFeatures,
   writeMacroV4CardFeatures,
   writeSelfFeaturesV2,
-} from '../../ml/features.mjs';
+} from '../../features/frame.ts';
 import {
   decodeModel,
   createAgent,
@@ -26,19 +27,18 @@ import {
   loadPolicy,
   loadSharedModelSource,
   makeRng,
-} from '../../ml/policy-runtime.mjs';
-import { godDeck } from '../../battle/god-ai-decks.mjs';
+} from '../../agents/neural/policy.ts';
+import { godDeck } from '../../agents/lua/god-ai-decks.ts';
 import {
   DEFAULT_DECKS,
   MAINSTREAM_YOUMU_DECKS,
-  evaluationDecks,
   trainingDecks,
-} from '../../ml/youmu-decks.mjs';
-import { attackConcentration } from '../../ml/eval-bot.mjs';
-import { MACRO_NAMES } from '../../ml/macros.mjs';
-import { getMainstreamOpponentDeck } from '../../ml/opponent-decks.mjs';
-import { auditStep, newAudit } from '../../analysis/combat-audit.mjs';
-import { createMacroExecutor, MACRO_NAMES as GENERIC_NAMES } from '../../ml/generic-macros.mjs';
+} from '../../scenarios/decks/index.ts';
+import { attackConcentration } from '../../ml/eval/benchmarks/eval-bot.ts';
+import { MACRO_NAMES } from '../../features/youmu.ts';
+import { getMainstreamOpponentDeck } from '../../scenarios/decks/catalog.ts';
+import { auditStep, newAudit } from '../../ml/eval/audits/combat-audit.ts';
+import { createMacroExecutor, MACRO_NAMES as GENERIC_NAMES } from '../../features/generic.ts';
 import { deckSamples } from '../helpers/deck-samples.mjs';
 
 import {
@@ -526,22 +526,27 @@ test('V3 eval and export select audited deck 0 and preserve the Lua opponent dec
 test('V3 neural training draws each side independently, including explicit slot overrides', () => {
   const draws = [0.4, 0.9][Symbol.iterator]();
   assert.deepEqual(
-    trainingDecks(data, 102, { type: 'neural' }, {}, () => draws.next().value),
+    trainingDecks(data, 'mainstream', { type: 'neural' }, {}, () => draws.next().value),
     MAINSTREAM_YOUMU_DECKS.slice(1),
   );
-  assert.deepEqual(trainingDecks(data, 102, { type: 'neural' }, { p1DeckId: 2, p2DeckId: 3 }), [
-    godDeck(data, 5, 2),
-    godDeck(data, 5, 3),
-  ]);
   assert.deepEqual(
-    trainingDecks(data, 102, { type: 'lua', char: 0 }, { p1Deck: DEFAULT_DECKS[0], p2DeckId: 2 }),
+    trainingDecks(data, 'mainstream', { type: 'neural' }, { p1DeckId: 2, p2DeckId: 3 }),
+    [godDeck(data, 5, 2), godDeck(data, 5, 3)],
+  );
+  assert.deepEqual(
+    trainingDecks(
+      data,
+      'mainstream',
+      { type: 'lua', char: 0 },
+      { p1Deck: DEFAULT_DECKS[0], p2DeckId: 2 },
+    ),
     [DEFAULT_DECKS[0], godDeck(data, 0, 2)],
   );
-  assert.deepEqual(trainingDecks(data, 91, { type: 'neural' }, {}), [
+  assert.deepEqual(trainingDecks(data, 'god', { type: 'neural' }, {}), [
     godDeck(data, 5),
     godDeck(data, 5),
   ]);
-  assert.deepEqual(trainingDecks(data, 71, { type: 'neural' }, {}), DEFAULT_DECKS);
+  assert.deepEqual(trainingDecks(data, 'default', { type: 'neural' }, {}), DEFAULT_DECKS);
 });
 
 test('attack concentration measures decision frequencies and excludes defensive and utility choices', () => {
@@ -580,8 +585,8 @@ test('attack concentration measures decision frequencies and excludes defensive 
 });
 
 test('spirit economy counts active frames, flight boundaries and own crushes on either side', async () => {
-  const { spiritObserver, spiritSummary } = await import('../../ml/spirit-economy.mjs');
-  const { Ha: fighting } = await import('../../battle/game-rules.mjs');
+  const { spiritObserver, spiritSummary } = await import('../../ml/analyzers/spirit-economy.ts');
+  const { fighting } = await import('../../battle/queries/replay.ts');
   const obs = spiritObserver([1]);
   const player = { actionId: 0, spirit: 200 };
   const state = { matchState: fighting, players: [{}, player] };
@@ -622,7 +627,7 @@ test('eval CLI includes spirit totals, per-match values and console summary', as
     const path = join(dir, 'result.json');
     const stdout = execFileSync(
       process.execPath,
-      ['ml/eval-bot.mjs', '--matches', '2', '--max-frames', '5', '--out', path],
+      ['ml/eval/benchmarks/eval-bot.ts', '--matches', '2', '--max-frames', '5', '--out', path],
       { encoding: 'utf8' },
     );
     const summary = JSON.parse(await readFile(path, 'utf8'));

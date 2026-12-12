@@ -1,13 +1,13 @@
 // 验证实战快照的还原、来源隔离和出招判定，并用模拟器复查连段路线。
-await import('../../analysis/pressure/pressure-engine.mjs');
+await import('../../ml/eval/benchmarks/pressure-engine.ts');
 
 {
   const { default: test } = await import('node:test');
   const { default: assert } = await import('node:assert/strict');
   const { advance, loadMatchData, startMatch, observer, stepper, live, guard, zone } =
-    await import('../../analysis/pressure/pressure-engine.mjs');
+    await import('../../ml/eval/benchmarks/pressure-engine.ts');
   const { gapBin, netGap, minePerspective } =
-    await import('../../analysis/pressure/pressure-mining.mjs');
+    await import('../../ml/eval/benchmarks/pressure-mining.ts');
   test('stage walls, inclusive boundaries, and guard recovery on the contact tick', () => {
     assert.deepEqual([200, 201, 1079, 1080].map(zone), ['corner', 'mid', 'mid', 'corner']);
     assert.deepEqual([-2, 0, 1, 3, 4, 8, 9, 20, 21, null].map(gapBin), [
@@ -72,7 +72,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
 
   test('22B accepted by both masks can lose its mailbox on 2C return tick', async () => {
     const data = await loadMatchData([5, 0]);
-    const { extractMacroMasks } = await import('../../ml/macros.mjs');
+    const { extractMacroMasks } = await import('../../features/youmu.ts');
     let state = startMatch(data, 5, 7, 14, 0);
     const h = state.objectManagers[0].slots.find(
       (o) => o?.actionId === 899 && o.sequenceId === 0 && o.layer === -1,
@@ -138,9 +138,9 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   const { default: assert } = await import('node:assert/strict');
   const { default: test } = await import('node:test');
   const { resolve } = await import('node:path');
-  const { loadMatchData } = await import('../../analysis/pressure/pressure-engine.mjs');
-  const { readPartition } = await import('../../analysis/pressure/training-snapshot-pool.mjs');
-  const { tkTrial } = await import('../../analysis/pressure/tk-exam.mjs');
+  const { loadMatchData } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
+  const { readPartition } = await import('../../ml/datasets/snapshots/training-snapshot-pool.ts');
+  const { tkTrial } = await import('../../ml/eval/benchmarks/tk-exam.ts');
 
   test('whole held sets stay excluded and reset provenance must match the recorded side and opponent', async (t) => {
     const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
@@ -173,8 +173,8 @@ await import('../../analysis/pressure/pressure-engine.mjs');
 
   test('a packed P2 snapshot preserves both input buffers, decks and independent restored state', async () => {
     const { pack, restoreSnapshot } =
-      await import('../../analysis/pressure/training-snapshot-pool.mjs');
-    const { startMatch, advance } = await import('../../analysis/pressure/pressure-engine.mjs');
+      await import('../../ml/datasets/snapshots/training-snapshot-pool.ts');
+    const { startMatch, advance } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
     const data = await loadMatchData([0, 5]);
     let original = startMatch(data, 0, 7, 14, 5);
     for (const [left, right] of [
@@ -202,7 +202,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   });
 
   test('TK starts admit a forward high jump and frame-six aerial 6A from either side', async () => {
-    const { startMatch } = await import('../../analysis/pressure/pressure-engine.mjs');
+    const { startMatch } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
     const data = await loadMatchData([5, 0]);
     for (const side of [0, 1]) {
       const snapshot = startMatch(data, side ? 0 : 5, 7, 14, side ? 5 : 0);
@@ -223,9 +223,9 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { pack, loadTrainingPool, loadSharedTrainingPool, attachTrainingPool } =
-    await import('../../analysis/pressure/training-snapshot-pool.mjs');
-  const { controlled } = await import('../../analysis/pressure/controlled-states.mjs');
-  const { createEpisodeSampler } = await import('../../ml/pressure-episodes.mjs');
+    await import('../../ml/datasets/snapshots/training-snapshot-pool.ts');
+  const { controlled } = await import('../../ml/datasets/snapshots/controlled-states.ts');
+  const { createEpisodeSampler } = await import('../../env/reset/sampler.ts');
 
   function fixture(opponent, frame, side) {
     const key = {
@@ -291,7 +291,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
 
   test('constructed rare scenarios require real blocked inputs and an accepted Myon command in either facing', async () => {
     const { loadMatchData, startMatch } =
-      await import('../../analysis/pressure/pressure-engine.mjs');
+      await import('../../ml/eval/benchmarks/pressure-engine.ts');
     const data = await loadMatchData([5, 2]);
     for (const side of [0, 1]) {
       const source = { id: 'fixture', sha256: 'a'.repeat(64), set: 1, side };
@@ -322,13 +322,13 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   const { join } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
   const { default: test } = await import('node:test');
-  const { unpack } = await import('../../analysis/combo/extract-combo-snapshots.mjs');
-  const { auditDemoPool } = await import('../../analysis/combo/build-cleista-demos.mjs');
-  const { sha256 } = await import('../../analysis/pressure/grpo-snapshot-pool.mjs');
+  const { unpack } = await import('../../ml/datasets/combo/extract-combo-snapshots.ts');
+  const { auditDemoPool } = await import('../../ml/datasets/combo/build-cleista-demos.ts');
+  const { sha256 } = await import('../../scenarios/snapshots/provenance.ts');
   const { parseCleistaRoute, playCleistaRoute, prepareCleistaSearch, searchCleistaCombos } =
-    await import('../../analysis/combo/cleista-searcher.mjs');
+    await import('../../ml/datasets/combo/cleista-searcher.ts');
   const { exportCleistaDemos, mapCleistaRoute, replayMacroTrajectory } =
-    await import('../../analysis/combo/cleista-macro-mapper.mjs');
+    await import('../../ml/datasets/combo/cleista-macro-mapper.ts');
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const loadAnchors = async () =>
     JSON.parse(
@@ -478,7 +478,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
     t.diagnostic(describe(mapped));
   });
 
-  test('generic Yuyuko and Youmu demo binaries load in Python train_bc_macro.Dataset', async (t) => {
+  test('generic Yuyuko and Youmu demo binaries load in Python ml.datasets.BCDataset', async (t) => {
     const temp = await mkdtemp(join(tmpdir(), 'cleista-demo-test-'));
     t.after(() => rm(temp, { recursive: true, force: true }));
     const directories = [];
@@ -559,15 +559,17 @@ await import('../../analysis/pressure/pressure-engine.mjs');
         `
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-sys.path.insert(0, "ml")
-from train_bc_macro import Dataset
+from ml.datasets import BCDataset, grouped_split
+import json
 for folder in sys.argv[1:]:
-    args = SimpleNamespace(data=Path(folder), val_groups=1, seed=7, seq_len=16,
-                           stride=8, class_weight_pow=0.5, wait_weight=1.0)
-    dataset = Dataset(args)
-    assert dataset.valid > 0 and dataset.train_steps > 0 and dataset.val_steps > 0
-    print(f"Dataset OK {dataset.metadata['macro_schema']} ({dataset.valid} valid, {dataset.frames} frames)")
+    root = Path(folder)
+    dataset = BCDataset.load(root)
+    meta = json.loads((root / 'meta.json').read_text())
+    assert dataset.weights.sum() == meta['valid'] > 0
+    assert len(dataset) == meta['totalMacroSteps']
+    split = grouped_split([row['group'] for row in meta['episodes']])
+    assert split['trainSets'] and split['valSets']
+    assert dataset.frame_index is not None and dataset.round_index is not None
 `,
         ...directories,
       ],
@@ -605,7 +607,7 @@ for folder in sys.argv[1:]:
   const { default: assert } = await import('node:assert/strict');
   const { default: test } = await import('node:test');
   const { chooseComboStarts, comboHoldout, eligibleSpells, verifyComboOverlap } =
-    await import('../../analysis/combo/extract-combo-snapshots.mjs');
+    await import('../../ml/datasets/combo/extract-combo-snapshots.ts');
   test('spell confirms check all first three slots against weather-adjusted cost', () => {
     const player = {
       characterId: 5,
@@ -666,8 +668,8 @@ for folder in sys.argv[1:]:
   });
 
   test('only live hit-confirms on the matching frame enter the combo pool', async () => {
-    const { validStart } = await import('../../analysis/combo/openings.mjs');
-    const { fighting } = await import('../../analysis/pressure/pressure-engine.mjs');
+    const { validStart } = await import('../../ml/datasets/combo/openings.ts');
+    const { fighting } = await import('../../ml/eval/benchmarks/pressure-engine.ts');
     const opening = { side: 1, frame: 50, round: 1, starter: 300, damage: 300, limit: 99 };
     const state = {
       frame: 50,

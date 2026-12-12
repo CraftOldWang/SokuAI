@@ -2,19 +2,19 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
-import { advance, copy, loadMatchData, startMatch } from '../../battle/engine.mjs';
-import { cloneYoumuTrainingFrame, replayStepper } from '../../battle/advance-frame.mjs';
+import { advance, copy, loadMatchData, startMatch } from '../../battle/engine.ts';
+import { cloneYoumuTrainingFrame, replayStepper } from '../../battle/engine.ts';
 import {
-  Eb as context,
-  Ha as fighting,
-  W as timeStop,
-  ba as weather,
-  sa as setAction,
-  ua as drawCard,
-  Ma as initialize,
-} from '../../battle/game-rules.mjs';
-import { loadYoumuDriver } from '../../battle/youmu-ai.mjs';
-import { startYoumuDeckMatch } from '../../ml/youmu-decks.mjs';
+  context,
+  fighting,
+  timeStop,
+  weatherOffset as weather,
+  setAction,
+  drawCard,
+  initialize,
+} from '../../battle/queries/replay.ts';
+import { loadYoumuDriver } from '../../agents/lua/youmu-ai.ts';
+import { startYoumuDeckMatch } from '../../scenarios/decks/index.ts';
 import {
   createMacroExecutor,
   extractMacroMasks,
@@ -27,11 +27,11 @@ import {
   DEFAULT_HOLD_CADENCE,
   hasMacroDecision,
   createCancelClock,
-} from '../../ml/macros.mjs';
-import { benchmarkSets } from '../../ml/replay-sets.mjs';
-import { tkTrial } from '../../analysis/pressure/tk-exam.mjs';
-import { coverShots, myonBusyFrames, persistentMyon } from '../../ml/myon.mjs';
-import { macroEnvFeatures, MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM } from '../../ml/features.mjs';
+} from '../../features/youmu.ts';
+import { benchmarkSets } from '../../ml/datasets/replay-sets.ts';
+import { tkTrial } from '../../ml/eval/benchmarks/tk-exam.ts';
+import { coverShots, myonBusyFrames, persistentMyon } from '../../macro/mechanics/myon.ts';
+import { macroEnvFeatures, MACRO_V3_SELF_DIM, MACRO_V3_ENV_DIM } from '../../features/frame.ts';
 import { readFile } from 'node:fs/promises';
 import {
   MACRO_NAMES as GENERIC_MACRO_NAMES,
@@ -46,8 +46,8 @@ import {
   plansFor as genericPlans,
   hasMacroDecision as hasGenericDecision,
   isKnownForcedTick,
-} from '../../ml/generic-macros.mjs';
-import { parseReplayBinary } from '../../ml/replay-io.mjs';
+} from '../../features/generic.ts';
+import { parseReplayBinary } from '../../ml/datasets/replay-io.ts';
 import {
   extractMacroMasks as genericOracle,
   plansFor as oraclePlans,
@@ -1122,7 +1122,7 @@ import {
       }
     });
   test('computed coverage matches the verified decision counts from five distinct replays per character', async () => {
-    const { audit } = await import('../../ml/audit-generic-macros.mjs');
+    const { audit } = await import('../../ml/eval/audits/audit-generic-macros.ts');
     const report = await audit();
     assert.deepEqual(
       report.groups.map((g) => g.charId),
@@ -1153,7 +1153,7 @@ import {
     const { mkdtemp, mkdir, rm, writeFile } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
-    const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
+    const { parseReplayBinary } = await import('../../ml/datasets/replay-io.ts');
     const dir = await mkdtemp(join(tmpdir(), 'generic-macro-test-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const run = (args, input) => {
@@ -1176,7 +1176,7 @@ import {
     await mkdir(join(dir, 'inputs'));
     await writeFile(join(dir, 'inputs', 'sample.rep'), prefix);
     run([
-      'ml/export-macro-dataset.mjs',
+      'ml/datasets/export-macro-dataset.ts',
       '--generic-macro',
       '--target-char',
       '2',
@@ -1192,33 +1192,25 @@ import {
     );
     assert.ok(meta.valid > 0);
     const path = 'models/sakuya_ppo_macro_v3_4_normal_final.json';
-    const config = { seed: 7, maxFrames: 1, gamma: 1, oppChars: [2] };
-    const payload = Buffer.from(JSON.stringify({ envIndices: [0], configs: [config] }));
-    const packet = Buffer.alloc(5);
-    packet[0] = 1;
-    packet.writeUInt32LE(payload.length, 1);
-    const out = run(
-      [
-        'ml/rl-env-worker-macro.mjs',
-        '1',
-        '91',
-        'false',
-        '--p1-char',
-        '6',
-        '--human-opp-models',
-        path,
-        '--human-opp-prob',
-        '1',
-      ],
-      Buffer.concat([packet, payload, Buffer.from([2, 0, 0, 3])]),
+    const { loadModel, createAgent, makeRng } = await import('../../agents/neural/policy.ts');
+    const { singleStep } = await import('../helpers/worker-step.ts');
+    const policy = await loadModel(path);
+    assert.equal(policy.charId, 2);
+    const data = await loadMatchData(6, 2);
+    const rival = createAgent(policy, { side: 1, data, rng: makeRng(7) });
+    const result = await singleStep(
+      data,
+      { kind: 'match', characters: [6, 2], seed: 7 },
+      {
+        id: 'rival',
+        reset() {},
+        step({ state }) {
+          return rival.word(state, 0);
+        },
+      },
     );
-    assert.equal(out.toString('ascii', 0, 4), 'MCV2');
-    const bytes = 4 + 12 + (77 + 91 + 3) * 4 + 114;
-    const [episode] = JSON.parse(out.subarray(2 * bytes));
-    assert.deepEqual(
-      [episode.p1Char, episode.oppCharId, episode.pool, episode.frames],
-      [6, 2, 'human-bc', 1],
-    );
+    assert.equal(result.durationFrames, 1);
+    assert.ok(result.truncated);
   });
 
   test('the six delays cancel a live Sakuya 5B on the selected active tick', async () => {
@@ -1247,10 +1239,10 @@ import {
   // both the neutral opponent assumed by plansFor and the recorded opponent.
   test('high-Elo replay masks, delay buckets and live words match the step oracle', async (t) => {
     const oracle = await import('../helpers/generic-macros-oracle.mjs');
-    const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
-    const { Ma: initialize, Ha: fighting } = await import('../../battle/game-rules.mjs');
-    const { replayStepper } = await import('../../battle/advance-frame.mjs');
-    const { genericAdvanceOptions } = await import('../../ml/generic-macro-timeline.mjs');
+    const { parseReplayBinary } = await import('../../ml/datasets/replay-io.ts');
+    const { initialize, fighting } = await import('../../battle/queries/replay.ts');
+    const { replayStepper } = await import('../../battle/engine.ts');
+    const { genericAdvanceOptions } = await import('../../macro/timeline/generic.ts');
     const corpus = new URL('../../data/web-collect-rep/soku-top10-high/', import.meta.url);
     const manifest = JSON.parse(await readFile(new URL('manifest.json', corpus)));
     const excluded = benchmarkSets(manifest.replays);

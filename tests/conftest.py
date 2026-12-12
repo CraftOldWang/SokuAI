@@ -1,5 +1,8 @@
-import sys
 from pathlib import Path
+import sys
 
-TESTS = Path(__file__).resolve().parent
-sys.path[:0] = [str(TESTS.parent / "ml"), str(TESTS / "helpers")]
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "helpers"))
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
