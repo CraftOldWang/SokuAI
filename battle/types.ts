@@ -1,6 +1,13 @@
 export type {
   ActionSequence,
   BattleData,
+  Box,
+  Pose,
+  InputWord,
+  YoumuDifficulty,
+  YoumuOptions,
+  BattleEvent as EngineEvent,
+  BattleStats,
   BattleObject,
   BattleState,
   HandCard,

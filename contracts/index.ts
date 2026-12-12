@@ -169,3 +169,19 @@ export type {
   MacroPlan,
   MacroState,
 } from '../types/soku.d.ts';
+
+export function contractFingerprints() {
+  return {
+    actionsFingerprint: computeContractFingerprint(loadActionContract()),
+    observationFingerprint: computeContractFingerprint(loadObservationContract()),
+    workerProtocolFingerprint: computeContractFingerprint(loadWorkerProtocolContract()),
+  };
+}
+export type ContractFingerprints = ReturnType<typeof contractFingerprints>;
+export function verifyFingerprints(peer: ContractFingerprints) {
+  const local = contractFingerprints();
+  for (const key of Object.keys(local) as (keyof ContractFingerprints)[]) {
+    if (typeof peer?.[key] !== 'string') throw Error('Missing contract fingerprint ' + key);
+    assertContractCompatible(local[key], peer[key]);
+  }
+}

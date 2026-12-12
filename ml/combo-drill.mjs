@@ -4,14 +4,7 @@ import { rewardIndex } from './behavior-telemetry.mjs';
 const inHitstun = (p) => p.actionId >= 50 && p.actionId < 150;
 const inCrush = (p) => p.actionId === 143 || p.actionId === 145;
 
-export function alwaysTechWord(state, side) {
-  const p = state.players[side],
-    q = state.players[1 - side];
-  const back = (p.positionX === q.positionX ? p.direction < 0 : p.positionX > q.positionX) ? 8 : 4;
-  // Back guards the starter. In hitstun (including downed actions 97/98)
-  // keep back held and supply a fresh recovery button on each tick.
-  return inHitstun(p) && !inCrush(p) ? back | (p.prevWord & 16 ? 32 : 16) : back;
-}
+export { alwaysTechWord } from '../battle/queries/tech.ts';
 
 export function createComboDrill(
   state,

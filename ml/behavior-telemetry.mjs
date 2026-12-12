@@ -1,3 +1,4 @@
+import { chargeNormal } from '../macro/mechanics/youmu.ts';
 // 链路 4 · worker 侧行为遥测。BehaviorObserver 将逐帧事件、宏执行结果和分项奖励汇入固定顺序的计数数组，供 Python 按更新汇总。
 import { MACRO_OUTCOME } from './macro-vocabulary.mjs';
 import { hasCoverShot, persistentMyon } from './myon.mjs';
@@ -107,7 +108,7 @@ const stun = (id) => (id >= 50 && id <= 99) || id === 143 || id === 145;
 const spell = (id) => id === 603 || id === 604;
 const special = (id) => id === 510 || id === 511;
 
-export const chargeNormal = (id) => id === 302 || id === 304;
+export { chargeNormal };
 
 // The crush event names only the victim. The engine emits the causing
 // blockedContact immediately after resolving that collision, including its object.

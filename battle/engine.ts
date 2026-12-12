@@ -157,4 +157,4 @@ export function startMatch(
 
 export { advance, copy };
 
-export {Ma as initializeReplay} from './core/game-rules.mjs';
+export { Ma as initializeReplay, Bb as matchFinished, Pa as fingerprint } from './core/game-rules.mjs';

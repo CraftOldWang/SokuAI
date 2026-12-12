@@ -1,4 +1,5 @@
 // 链路 4 · Python 与多个宏环境线程共享一条标准输入输出管道。每个请求和应答用小端 uint32 线程 ID、uint32 负载字节数封装。
+import { ActorBarrier } from '../env/workers/pool.ts';
 import { Worker } from 'node:worker_threads';
 import { loadMatchAssets } from '../battle/engine.mjs';
 import { loadSharedTrainingPool } from '../analysis/pressure/training-snapshot-pool.mjs';
@@ -55,12 +56,11 @@ for (const args of preload) await resource(...args);
 
 const workers = [],
   exits = [],
-  busy = new Uint8Array(count);
+  barrier = new ActorBarrier(count),
+  busy = barrier.busy;
 let closing = false,
   failed = false;
-let actorBuffer,
-  actorPending = 0,
-  actorCopyMs = 0;
+let actorCopyMs = 0;
 function acknowledgeWeights() {
   const reply = Buffer.alloc(17);
   reply.writeUInt32LE(closeId, 0);
@@ -72,21 +72,14 @@ function acknowledgeWeights() {
 
 // 只在所有线程空闲时写 actor。首次把模型和 SharedArrayBuffer 发给各线程，收齐确认后应答；后续直接覆盖同一块权重内存。
 function updateWeights(packet) {
-  if (busy.some(Boolean) || actorPending || packet[0] !== 5) {
+  if (busy.some(Boolean) || barrier.pending || packet[0] !== 5) {
     throw Error('Actor weights can only change between rollouts');
   }
   const { model, bytes } = readPolicyWeights(packet.subarray(1));
+  const { buffer, copyMs } = barrier.update(bytes, !!model);
+  actorCopyMs = copyMs;
   if (model) {
-    if (actorBuffer) throw Error('Actor weights already initialized');
-    actorBuffer = new SharedArrayBuffer(bytes.length);
-  }
-  if (actorBuffer?.byteLength !== bytes.length) throw Error('Actor weight size mismatch');
-  const started = performance.now();
-  new Uint8Array(actorBuffer).set(bytes);
-  actorCopyMs = performance.now() - started;
-  if (model) {
-    actorPending = count;
-    for (const worker of workers) worker.postMessage({ kind: 'actor', model, buffer: actorBuffer });
+    for (const worker of workers) worker.postMessage({ kind: 'actor', model, buffer });
   } else {
     acknowledgeWeights();
   }
@@ -124,13 +117,12 @@ for (let id = 0; id < count; id++) {
     try {
       const { kind, path, options } = message;
       if (kind === 'actor-ready') {
-        if (!actorPending) throw Error('Unexpected actor initialization acknowledgement');
-        if (--actorPending === 0) acknowledgeWeights();
+        if (barrier.acknowledge(id)) acknowledgeWeights();
         return;
       }
       if (kind === 'reply') {
         process.stdout.write(message.payload);
-        busy[id] = 0;
+        barrier.end(id);
         closeWhenIdle(id);
         return;
       }
@@ -155,10 +147,9 @@ try {
       updateWeights(frame.subarray(8));
       continue;
     }
-    if (id >= count || busy[id] || actorPending || length === 0)
-      throw Error(`Invalid request for macro worker ${id}`);
+    if (length === 0) throw Error(`Invalid request for macro worker ${id}`);
     const packet = Uint8Array.from(frame.subarray(8));
-    busy[id] = 1;
+    barrier.begin(id);
     workers[id].postMessage({ kind: 'request', packet }, [packet.buffer]);
   }
   closing = true;

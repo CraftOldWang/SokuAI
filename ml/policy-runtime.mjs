@@ -34,15 +34,9 @@ import {
   toEgoWord,
 } from './features.mjs';
 
-export function makeRng(seed) {
-  let s = seed >>> 0 || 1;
-  return () => {
-    s ^= s << 13;
-    s ^= s >>> 17;
-    s ^= s << 5;
-    return (s >>> 0) / 4294967296;
-  };
-}
+import { layerNorm, siluInPlace, erf, gruStep } from '../agents/neural/kernels.ts';
+import { makeRng, sampleMasked } from '../agents/random.ts';
+export { makeRng, sampleMasked };
 
 function linearFlat(x, flatW, bias, out = new Float32Array(bias.length)) {
   const rows = bias.length;
@@ -218,31 +212,6 @@ function normalization(model) {
   );
 }
 
-function layerNorm(x, weight, bias, out = new Float32Array(x.length)) {
-  const n = x.length;
-  let mean = 0;
-  for (let i = 0; i < n; i++) mean += x[i];
-  mean /= n;
-  let varSum = 0;
-  for (let i = 0; i < n; i++) {
-    const d = x[i] - mean;
-    varSum += d * d;
-  }
-  const invStd = 1 / Math.sqrt(varSum / n + 1e-5);
-  for (let i = 0; i < n; i++) {
-    out[i] = (x[i] - mean) * invStd * weight[i] + bias[i];
-  }
-  return out;
-}
-
-function siluInPlace(x) {
-  for (let i = 0; i < x.length; i++) {
-    const v = x[i];
-    x[i] = v / (1 + Math.exp(-v));
-  }
-  return x;
-}
-
 export function sampleDir(logits, temp, rng) {
   if (temp <= 0) {
     let best = 0;
@@ -403,7 +372,6 @@ export function loadGRUPolicy(modelJson) {
   const xGates = new Float32Array(w['gru.bias_ih_l0'].length);
   const hGates = new Float32Array(w['gru.bias_hh_l0'].length);
   const frameOutput = macro ? undefined : new Float32Array(hiddenDim);
-  const sigmoid = (value) => 1 / (1 + Math.exp(-value));
 
   function normalize(value, mean, std) {
     // V1 inference matches the legacy JSONL worker's feature rounding.
@@ -446,15 +414,7 @@ export function loadGRUPolicy(modelJson) {
     linear(encoded, w['gru.weight_ih_l0'], w['gru.bias_ih_l0'], xGates);
     linear(h, w['gru.weight_hh_l0'], w['gru.bias_hh_l0'], hGates);
     // 门顺序与 PyTorch 一致：重置门、更新门、候选状态。循环传递 hNext，输出头使用其归一化结果。
-    const hNext = new Float32Array(hiddenDim);
-    for (let i = 0; i < hiddenDim; i++) {
-      const z = i + hiddenDim;
-      const n = z + hiddenDim;
-      const reset = sigmoid(xGates[i] + hGates[i]);
-      const update = sigmoid(xGates[z] + hGates[z]);
-      const candidate = Math.tanh(xGates[n] + reset * hGates[n]);
-      hNext[i] = (1 - update) * candidate + update * h[i];
-    }
+    const hNext = gruStep(xGates, hGates, h);
     const output = layerNorm(hNext, w['out_ln.weight'], w['out_ln.bias'], frameOutput);
     if (macro)
       return {
@@ -516,14 +476,6 @@ export function loadGRUPolicy(modelJson) {
       return linear(z, w['delay_head.2.weight'], w['delay_head.2.bias']);
     },
   };
-}
-
-function erf(x) {
-  // Abramowitz and Stegun 7.1.26. Absolute error below 1.5e-7.
-  const t = 1 / (1 + 0.3275911 * Math.abs(x));
-  const polynomial =
-    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-  return Math.sign(x) * (1 - polynomial * Math.exp(-x * x));
 }
 
 async function readModelSource(path, shared = false) {
@@ -675,31 +627,6 @@ export function createAgent(
 }
 
 // 仅在合法项间采样：温度非正时选最高分，正温度时按温度缩放后的 softmax 抽样。
-export function sampleMasked(logits, allowed, temp, rng) {
-  let best = -1,
-    count = 0;
-  for (let i = 0; i < logits.length; i++) {
-    if (!allowed(i)) continue;
-    if (!Number.isFinite(logits[i])) throw new Error('Non-finite macro policy logits');
-    if (best === -1 || logits[i] > logits[best]) best = i;
-    count++;
-  }
-  if (best === -1) throw new Error('Empty macro policy mask');
-  if (temp <= 0 || count === 1) return best;
-  const peak = logits[best];
-  let sum = 0;
-  for (let i = 0; i < logits.length; i++)
-    if (allowed(i)) sum += Math.exp((logits[i] - peak) / temp);
-  let draw = rng() * sum;
-  for (let i = 0; i < logits.length; i++) {
-    if (!allowed(i)) continue;
-    best = i;
-    draw -= Math.exp((logits[i] - peak) / temp);
-    if (draw < 0) return i;
-  }
-  return best;
-}
-
 export function createMacroRanking(count, temp, rng) {
   const order = Array.from({ length: count }, (_, i) => i);
   const scores = new Float64Array(count);

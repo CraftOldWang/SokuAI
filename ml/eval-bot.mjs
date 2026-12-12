@@ -12,7 +12,7 @@ import { BUTTON_NAMES, DIR9_NAMES } from './features.mjs';
 import { createAgent, loadModel, makeRng, matchWinner } from './policy-runtime.mjs';
 
 import { spiritObserver, spiritSummary } from './spirit-economy.mjs';
-import { simulate, playerMetadata } from './export-replay.mjs';
+import { simulate, playerMetadata } from './match-adapter.mjs';
 
 export { loadPolicy, loadGRUPolicy, sampleDir, makeRng } from './policy-runtime.mjs';
 

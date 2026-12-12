@@ -10,47 +10,7 @@ export {
 import { inAirTech, techCandidate } from '../battle/queries/tech.ts';
 export { inAirTech, techCandidate };
 
-export function remilia22bOpponent(state, side) {
-  const p = state.players[side],
-    q = state.players[1 - side];
-  if (p.actionId === 560) return p.prevWord & 32;
-  if (p.actionId === 564) return 0;
-  return (p.positionX === q.positionX ? p.direction < 0 : p.positionX > q.positionX) ? 8 : 4;
-}
-export const responses = ['tech_mash_ja', 'tech_bullet', 'tech_guard'];
-
-export function techDefense({ rng, response, forward }) {
-  let choice,
-    button,
-    started,
-    lastTech = false,
-    techForward;
-  return (state, side) => {
-    const p = state.players[side],
-      q = state.players[1 - side];
-    const back = (p.positionX === q.positionX ? p.direction < 0 : p.positionX > q.positionX)
-      ? 8
-      : 4;
-    if (inAirTech(p) && !lastTech) {
-      choice = response ?? responses[Math.floor(rng() * responses.length)];
-      button = choice === 'tech_mash_ja' ? 16 : rng() < 0.5 ? 32 : 64;
-      started = state.frame;
-    }
-    lastTech = inAirTech(p);
-    if (techCandidate(p) && p.untech === 0) {
-      techForward ??= forward ?? rng() < 0.5;
-      const dir = (p.direction === 1) === techForward ? 8 : 4;
-      return dir | (p.prevWord & 16 ? 32 : 16);
-    }
-    techForward = undefined;
-    if (started !== undefined && state.frame - started < 45 && p.positionY > 0) {
-      if (choice === 'tech_guard') return back;
-      return p.prevWord & button ? 0 : button;
-    }
-    return back;
-  };
-}
-
+export { remilia22bOpponent, responses, techDefense } from '../battle/queries/tech.ts';
 // One bonus per actual tech, or per original whiff. Trading, blocking or
 // leaving the original recovery closes the clean punish opportunity.
 export function specialistDrill(

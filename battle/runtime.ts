@@ -1,12 +1,17 @@
 import { NoopMetricSink, type MetricSink } from '../metrics/index.ts';
-import type { BattleData, BattleState, InputWord } from '../types/soku.d.ts';
-import { replayStepper } from './core/advance-frame.mjs';
+import type {
+  BattleData,
+  BattleState,
+  InputWord,
+  BattleStats,
+  BattleEvent as EngineEvent,
+} from '../types/soku.d.ts';
+import { advanceFrame, replayStepper } from './core/advance-frame.mjs';
 import {
   captureBattleEventState,
   extractBattleEvents,
   type BattleEvent,
   type BattleEventState,
-  type RawBattleEvent,
 } from './events.ts';
 import {
   cloneBattleState,
@@ -19,12 +24,15 @@ import { createBattleView, type BattleView } from './view.ts';
 export interface StepResult {
   view: BattleView;
   events: readonly BattleEvent[];
+  engineEvents?: readonly EngineEvent[];
 }
 
 export interface GameRuntime {
   step(p1Input: InputWord, p2Input: InputWord): StepResult;
   clone(): GameRuntime;
   getView(): BattleView;
+  /** Optional fast path for consumers needing full frame data. */
+  getFrameState?(): BattleState;
   saveSnapshot(): BattleSnapshot;
   loadSnapshot(snapshot: BattleSnapshot): BattleView;
 }
@@ -42,9 +50,19 @@ export class LocalSimulatorRuntime implements GameRuntime {
   readonly #data: BattleData;
   readonly #metrics?: MetricSink;
   readonly #before: BattleEventState;
-  readonly #raw: RawBattleEvent[] = [];
+  readonly #raw: EngineEvent[] = [];
 
-  constructor(state: BattleState, data: BattleData, metrics?: MetricSink) {
+  readonly #stats?: BattleStats;
+  readonly #retainFrames: boolean;
+  constructor(
+    state: BattleState,
+    data: BattleData,
+    metrics?: MetricSink,
+    stats?: BattleStats,
+    retainFrames = false,
+  ) {
+    this.#stats = stats;
+    this.#retainFrames = retainFrames;
     this.#state = state;
     this.#data = data;
     this.#metrics = metrics instanceof NoopMetricSink ? undefined : metrics;
@@ -53,7 +71,16 @@ export class LocalSimulatorRuntime implements GameRuntime {
   }
 
   #bind(state: BattleState) {
-    return replayStepper(state, this.#data, { event: (event) => this.#raw.push(event) });
+    const stats: BattleStats = {
+      event: (event) => {
+        this.#raw.push(event);
+        this.#stats?.event(event);
+      },
+    };
+    if (this.#retainFrames)
+      return (a: InputWord, b: InputWord) =>
+        (this.#state = advanceFrame(this.#state, a, b, this.#data, { stats }));
+    return replayStepper(state, this.#data, stats);
   }
 
   step(p1Input: InputWord, p2Input: InputWord): StepResult {
@@ -66,15 +93,25 @@ export class LocalSimulatorRuntime implements GameRuntime {
     const events = extractBattleEvents(this.#before, this.#state, this.#raw);
     const view = this.getView();
     this.#metrics?.observe('battle.step_ms', performance.now() - start);
-    return { view, events };
+    return this.#raw.length ? { view, events, engineEvents: this.#raw.slice() } : { view, events };
   }
 
   clone(): LocalSimulatorRuntime {
-    return new LocalSimulatorRuntime(cloneBattleState(this.#state), this.#data, this.#metrics);
+    return new LocalSimulatorRuntime(
+      cloneBattleState(this.#state),
+      this.#data,
+      this.#metrics,
+      this.#stats,
+      this.#retainFrames,
+    );
   }
 
   getView(): BattleView {
     return createBattleView(this.#state);
+  }
+
+  getFrameState(): BattleState {
+    return this.#retainFrames ? this.#state : cloneBattleState(this.#state);
   }
 
   saveSnapshot(): BattleSnapshot {

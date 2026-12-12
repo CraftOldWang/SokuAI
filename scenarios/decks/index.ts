@@ -1,7 +1,7 @@
 import type { BattleState, BattleData } from '../../battle/types.ts';
 import { advance, initializeReplay } from '../../battle/engine.ts';
 import { type AdvanceOptions, replayStepper } from '../../battle/forecast/index.ts';
-import { godDeck } from '../../battle/god-ai-decks.mjs';
+import { godDeck } from '../../battle/god-profile.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import {
   MAINSTREAM_YOUMU_DECKS,

@@ -47,3 +47,5 @@ export function meaningfulCharge(p: PlayerState) {
 export function sequenceRing(data: BattleData, action: number) {
   return moveSequences(data, 5, action);
 }
+
+export const chargeNormal = (id: number) => id === 302 || id === 304;

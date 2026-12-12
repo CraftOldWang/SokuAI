@@ -25,8 +25,7 @@ types/**
 !/agents/
 /agents/lua/runtime/
 /agents/lua/scripts/
-/agents/lua/**/lua-runtime.mjs
-/agents/lua/**/lua-bundle.mjs
+/agents/lua/**/lua-*.mjs
 /agents/lua/**/*.lua
 !/scenarios/
 !/env/
