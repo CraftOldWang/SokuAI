@@ -58,6 +58,7 @@ import { startYoumuDeckMatch } from '../../scenarios/decks/index.ts';
       target: 520,
     });
     assert.equal(encodeMacroStep(wait, masks).flags, 2);
+    assert.equal(encodeMacroStep({ ...wait, reason: 'forced-wait' }, masks).flags, 10);
     assert.throws(
       () => encodeMacroStep(wait, { ...masks, isCancelContext: false }),
       /Invalid generated row/,

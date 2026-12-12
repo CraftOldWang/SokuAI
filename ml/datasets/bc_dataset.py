@@ -1,3 +1,5 @@
+"""读取示范时间线，分别保留决策监督、强制跨度和对局边界。"""
+
 from __future__ import annotations
 
 import json
@@ -18,6 +20,8 @@ from ml.networks.policy import DELAYS, MACROS
 
 @dataclass
 class BCDataset:
+    """原始列按录像顺序存放，窗口可用 [批量, 时间] 索引。"""
+
     dense: Tensor
     tokens: Tensor
     macro: Tensor
@@ -30,6 +34,26 @@ class BCDataset:
     block_ids: tuple[str, ...] | None = None
     episode_start: Tensor | None = None
     macro_mode: Literal["youmu", "generic"] = "youmu"
+
+    supervision_mask: Tensor | None = None
+    forced: Tensor | None = None
+
+    @property
+    def supervised(self) -> Tensor:
+        """只有带监督且权重为正的决策参与损失。"""
+        valid = self.weights > 0
+        if self.supervision_mask is not None:
+            valid &= self.supervision_mask
+        if self.forced is not None:
+            valid &= ~self.forced
+        return valid
+
+    @property
+    def forced_rows(self) -> Tensor:
+        """旧版示范未单列强制位时，沿用无监督行作为等待跨度。"""
+        if self.forced is not None:
+            return self.forced
+        return ~self.supervision_mask if self.supervision_mask is not None else self.weights == 0
 
     def __len__(self) -> int:
         return len(self.macro)
@@ -45,6 +69,9 @@ class BCDataset:
             or (self.weights < 0).any()
         ):
             raise ValueError("Invalid sample weights")
+        for flag in (self.episode_start, self.supervision_mask, self.forced):
+            if flag is not None and (flag.dtype != torch.bool or flag.shape != self.macro.shape):
+                raise ValueError("Expected boolean sequence flags")
         for col in (self.round_index, self.frame_index):
             if col is not None and (
                 col.dtype not in (torch.int64, torch.int32) or col.shape != self.macro.shape
@@ -71,6 +98,8 @@ class BCDataset:
             self.block_ids,
             optional(self.episode_start),
             self.macro_mode,
+            optional(self.supervision_mask),
+            optional(self.forced),
         )
 
     @classmethod
@@ -179,19 +208,26 @@ class BCDataset:
             requested.block_ids,
             starts,
             macro_mode,
+            valid,
+            (flags & 8).bool() if meta.get("forcedFlag") == 8 else ~valid,
         )
+        return dataset.partition(meta["episodes"], split, seed)
+
+    def partition(self, episodes: list[dict[str, int | str]], split: str, seed: int) -> BCDataset:
+        """以完整录像组为单位切分，确保同一录像的不同视角只属于一侧。"""
         if split == "all":
-            return dataset
-        groups = {str(ep["group"]) for ep in meta["episodes"]}
+            return self
+        groups = {str(ep["group"]) for ep in episodes}
         if len(groups) == 1 and split == "train":
-            return dataset
+            return self
         partition = grouped_split(groups, seed)
         selected = set(partition["trainSets"] if split == "train" else partition["valSets"])
-        keep = torch.zeros(n, dtype=torch.bool)
-        for ep in meta["episodes"]:
+        keep = torch.zeros(len(self), dtype=torch.bool)
+        for ep in episodes:
             if str(ep["group"]) in selected:
-                keep[ep["start"] : ep["start"] + ep["length"]] = True
-        return dataset.select(torch.where(keep)[0])
+                start = int(ep["start"])
+                keep[start : start + int(ep["length"])] = True
+        return self.select(torch.where(keep)[0])
 
 
 def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = None) -> BCDataset:
@@ -217,6 +253,10 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
                 flags[0] = True
                 starts.append(flags)
             merged[key] = torch.cat(starts)
+        elif key == "forced":
+            merged[key] = torch.cat([s.forced_rows for s in sources])
+        elif key == "supervision_mask":
+            merged[key] = torch.cat([s.supervised for s in sources])
         elif all(v is None for v in values):
             merged[key] = None
         elif key == "weights":
@@ -252,4 +292,6 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         sources[0].block_ids,
         merged["episode_start"],
         sources[0].macro_mode,
+        merged["supervision_mask"],
+        merged["forced"],
     )

@@ -34,9 +34,9 @@ def test_weight_sync_carries_live_hidden_and_refills_only_finished_lanes(micro):
     model.load_state_dict(fresh.state_dict())
     batch = collector.collect(1)
     torch.testing.assert_close(batch.hidden, carry)
-    expected = fresh.infer(batch.dense, batch.tokens, carry)
+    expected = fresh.infer(batch.dense[0], batch.tokens[0], carry)
     torch.testing.assert_close(batch.value[0], expected.value)
-    end = batch.final_obs[0]
+    end = batch.final_obs[0][0]
     bootstrap = fresh.infer(
         torch.tensor([end.dense + end.validity]), torch.tensor([end.tokens]), expected.hidden[:1]
     )
@@ -46,7 +46,7 @@ def test_weight_sync_carries_live_hidden_and_refills_only_finished_lanes(micro):
     torch.testing.assert_close(collector.hidden[2], expected.hidden[2])
     following = collector.collect(1)
     assert not following.hidden[:2].any()
-    torch.testing.assert_close(following.dense[0], torch.full((WIDTH,), 0.8))
+    torch.testing.assert_close(following.dense[0, 0], torch.full((WIDTH,), 0.8))
     torch.testing.assert_close(following.hidden[2], expected.hidden[2])
 
 
@@ -79,7 +79,7 @@ def test_truncation_bootstrap_obeys_final_round_start(reset):
         )
     )
     batch = RolloutCollector(model, [Shard(Boundary(0), {0: OBS})], 1).collect(1)
-    first = model.infer(batch.dense, batch.tokens)
-    continued = model.infer(batch.dense, batch.tokens, first.hidden)
+    first = model.infer(batch.dense[0], batch.tokens[0])
+    continued = model.infer(batch.dense[0], batch.tokens[0], first.hidden)
     assert not torch.allclose(first.value, continued.value)
     torch.testing.assert_close(batch.next_value[0], first.value if reset else continued.value)

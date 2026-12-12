@@ -326,7 +326,7 @@ export function encodeMacroStep(
   const valid = label.reason === null;
   const cancel = masks.isCancelContext;
   const delayBits = masks.delayMask[label.macro];
-  // flags 的位 0 表示标签有效，位 1 表示可取消上下文，位 2 表示所选宏有多个合法延迟桶。
+  // flags 的位 0 表示标签有效，位 1 表示可取消上下文，位 2 表示多延迟，位 3 表示强制等待。
   const multiple = (delayBits & (delayBits - 1)) !== 0;
   if (
     !label.dt ||
@@ -340,7 +340,11 @@ export function encodeMacroStep(
     valid,
     cancel,
     multiple,
-    flags: Number(valid) | (Number(cancel) << 1) | (Number(multiple) << 2),
+    flags:
+      Number(valid) |
+      (Number(cancel) << 1) |
+      (Number(multiple) << 2) |
+      (Number(label.reason === 'forced-wait') << 3),
     target: label.macro | (label.bucket << 8),
   };
 }
@@ -485,7 +489,7 @@ async function worker(
             masks.macroMask,
             masks.delayMask,
             target,
-            flags,
+            flags | (Number(forced) << 3),
             label.dt,
             dense,
             obs.tokens,
@@ -873,6 +877,7 @@ export async function main(argv: string[]) {
       delayBuckets: DELAY_BUCKETS,
       holdCadence: DEFAULT_HOLD_CADENCE,
       ...(args.schema !== 'v1' ? { cardOnlyCadence: CARD_ONLY_CADENCE } : {}),
+      forcedFlag: 8,
       targetEncoding: 'macro=low-byte, delay-index=high-byte',
       totalMacroSteps: total.steps,
       totalFightingFrames: total.frames,

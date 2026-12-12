@@ -70,7 +70,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
         horizon=r.horizonFrames,
         semantics=r.recurrentSemantics,
         worker_script=WORKER_SCRIPT,
-        worker_args=worker_args,
+        worker_args=[*worker_args, "--external-reset"],
         creationflags=creationflags,
     ) as pool:
         if r.algorithm == "ppo":

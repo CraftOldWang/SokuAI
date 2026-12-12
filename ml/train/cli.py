@@ -47,10 +47,13 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("BC requires datasetPath")
     run = TrainingRun(recipe.algorithm, recipe, args.out, resume=args.resume)
     if recipe.algorithm == "bc":
-        data = BCDataset.load(
-            Path(recipe.datasetPath), block_ids=recipe.blockIds, split="train", seed=recipe.seed
-        )
-        train_updates(run, data)
+        root = Path(recipe.datasetPath)
+        data = BCDataset.load(root, block_ids=recipe.blockIds)
+        episodes = json.loads((root / "meta.json").read_text(encoding="utf8"))["episodes"]
+        train = data.partition(episodes, "train", recipe.seed)
+        val = data.partition(episodes, "val", recipe.seed) if train is not data else None
+        del data
+        train_updates(run, train, val)
     else:
         train_online(run, flags)
     if not args.quiet:

@@ -1,5 +1,5 @@
 """【ml/rollout/ 批量采集层】
-将各分片的观测分小批送入策略，先发出所有动作，再按环境顺序收回结果。
+合并各分片就绪的观测送入策略，先发出所有动作，再按环境顺序收回结果。
 从工作进程取得奖励和帧数，为训练器准备旧策略概率、估值和隐藏状态。
 """
 
@@ -18,7 +18,7 @@ from ml.networks import Policy
 from ml.sampling import EpisodeSpec
 
 from .staging import stage
-from .transitions import Observation, TransitionBatch
+from .transitions import Observation, Transition, TransitionBatch
 from .workers import Worker, WorkerClient
 
 
@@ -69,77 +69,112 @@ class RolloutCollector:
         self.hidden = model.encoder.initial(sum(len(s.observations) for s in shards))
         self.timer = timer or CudaEventTimer(enabled=self.hidden.is_cuda)
 
-    @torch.no_grad()
-    def collect(self, steps: int) -> TransitionBatch:
-        """每个环境采集 steps 次决策，保存动作前的隐藏状态和采样时的联合对数概率。
+        self.pending_reset = torch.zeros(
+            len(self.hidden), dtype=torch.bool, device=self.hidden.device
+        )
 
-        真正终止时下一状态价值为零，截断时用重置前的 final_obs 估值，两者都清空后续记忆。
-        每步轮询 GPU 耗时，批次结束时同步回收剩余样本。
-        """
+    def _bootstrap(self, observations: list[Observation], state: Tensor) -> Tensor:
+        """只对截断末帧和采集块末尾仍存活的环境补算估值。"""
+        device = state.device
+        staged = stage(observations, device, include_masks=False)
+        x, _ = self.model.encoder(
+            staged.dense,
+            staged.tokens,
+            state,
+            round_start=torch.tensor([o.round_start for o in observations], device=device),
+            forced=torch.tensor([o.forced for o in observations], device=device),
+        )
+        values: Tensor = self.model.value_head(x).squeeze(-1)
+        return values
+
+    @torch.no_grad()
+    def collect(self, steps: int, *, grouped: bool = False) -> TransitionBatch:
+        """按时间采集，分组模式只推进各分支首段并跳过价值头。"""
         if steps < 1:
             raise ValueError("Expected positive rollout length")
         started = perf_counter()
-        frames = wins = losses = completed = 0
+        frames = wins = losses = completed = decisions = 0
         sim_ms = dealt = taken = 0.0
-        device = self.hidden.device
+        initial = self.hidden
+        device = initial.device
+        size = len(initial)
         history: dict[str, list[Tensor]] = {}
-        finals: list[Observation | None] = []
+        finals: list[list[Observation | None]] = []
+        routes = [(s, key) for s in self.shards for key in s.observations]
+        active = list(range(size))
+        mask_layout = None
+        for t in range(steps):
+            if not active:
+                break
+            obs = [routes[i][0].observations[routes[i][1]] for i in active]
+            layout = (len(obs[0].macro_mask), len(obs[0].delay_mask))
+            if mask_layout is not None and layout != mask_layout:
+                raise ValueError("Action mask layout changed during rollout")
+            mask_layout = layout
+            batch = stage(obs, device)
+            indices = torch.tensor(active, device=device) if len(active) < size else None
 
-        def add(key: str, value: Tensor) -> None:
-            """按采集顺序暂存同名张量，保留之后拼接各小批所需的行序。"""
-            history.setdefault(key, []).append(value)
+            def full(x: Tensor, fill: int = 0) -> Tensor:
+                """仅为已退出的分支补齐矩形批次，保持原始环境列号。"""
+                if indices is None:
+                    return x
+                return x.new_full((size, *x.shape[1:]), fill).index_copy_(0, indices, x)
 
-        mask_layout: tuple[int, int] | None = None
-        for _ in range(steps):
-            # Dispatch each shard before inferring the next. Do not wait for a reply here.
-            start = 0
-            for shard in self.shards:
-                ids = list(shard.observations)
-                actions: list[tuple[int, int, int]] = []
-                for i in range(0, len(ids), self.micro_batch):
-                    keys = ids[i : i + self.micro_batch]
-                    obs = [shard.observations[k] for k in keys]
-                    layout = (len(obs[0].macro_mask), len(obs[0].delay_mask))
-                    if mask_layout is not None and layout != mask_layout:
-                        raise ValueError("Action mask layout changed during rollout")
-                    mask_layout = layout
-                    batch = stage(obs, device)
-                    hidden = self.hidden[start : start + len(keys)]
-                    if self.model.encoder.semantics["resetOnRound"]:
-                        hidden = hidden.masked_fill(
-                            torch.tensor([o.round_start for o in obs], device=device)[:, None], 0
-                        )
-                    with self.timer.record():
-                        output = self.model.infer(
-                            batch.dense,
-                            batch.tokens,
-                            hidden,
-                            forced=torch.tensor([o.forced for o in obs], device=device),
-                            macro_mask=batch.macro_mask,
-                            delay_mask=batch.delay_mask,
-                            sample=True,
-                        )
-                        delay = torch.multinomial(output.delay_logits.softmax(-1), 1).squeeze(1)
-                        logp = output.log_prob(delay)
-                    add("dense", batch.dense)
-                    add("tokens", batch.tokens)
-                    add("hidden", hidden)
-                    add("state", output.hidden)
-                    add("macro", output.macro)
-                    add("delay", delay)
-                    add("log_prob", logp)
-                    add("value", output.value)
-                    if batch.macro_mask is not None:
-                        add("macro_mask", batch.macro_mask)
-                    if batch.delay_mask is not None:
-                        add("delay_mask", batch.delay_mask)
-                    actions.extend(zip(keys, output.macro.tolist(), delay.tolist()))
-                    start += len(keys)
-                shard.worker.submit(actions)
-            rows = []
-            for shard in self.shards:
+            def add(key: str, x: Tensor, fill: int = 0) -> None:
+                history.setdefault(key, []).append(full(x, fill))
+
+            reset = self.pending_reset if indices is None else self.pending_reset[indices]
+            if self.model.encoder.semantics["resetOnRound"]:
+                reset = reset | torch.tensor([o.round_start for o in obs], device=device)
+            forced = torch.tensor([o.forced for o in obs], device=device)
+            hidden = self.hidden if indices is None else self.hidden[indices]
+            hidden = hidden.masked_fill(reset[:, None], 0)
+            add("dense", batch.dense)
+            add("tokens", batch.tokens)
+            add("forced", forced)
+            add("reset", reset)
+            add("valid", torch.ones_like(reset))
+            if batch.macro_mask is not None:
+                add("macro_mask", batch.macro_mask, 1)
+            if batch.delay_mask is not None:
+                add("delay_mask", batch.delay_mask, 1)
+            parts: dict[str, list[Tensor]] = {}
+            with self.timer.record():
+                for start in range(0, len(obs), self.micro_batch):
+                    sl = slice(start, start + self.micro_batch)
+                    out = self.model.infer(
+                        batch.dense[sl],
+                        batch.tokens[sl],
+                        hidden[sl],
+                        forced=forced[sl],
+                        macro_mask=batch.macro_mask[sl] if batch.macro_mask is not None else None,
+                        delay_mask=batch.delay_mask[sl] if batch.delay_mask is not None else None,
+                        sample=True,
+                        critic=not grouped,
+                    )
+                    delay = torch.multinomial(out.delay_logits.softmax(-1), 1).squeeze(1)
+                    parts.setdefault("macro", []).append(out.macro)
+                    parts.setdefault("delay", []).append(delay)
+                    parts.setdefault("log_prob", []).append(out.log_prob(delay))
+                    parts.setdefault("state", []).append(out.hidden)
+                    if not grouped:
+                        parts.setdefault("value", []).append(out.value)
+            outputs = {k: v[0] if len(v) == 1 else torch.cat(v) for k, v in parts.items()}
+            state = outputs.pop("state")
+            for name, x in outputs.items():
+                add(name, x)
+            actions = torch.stack((outputs["macro"], outputs["delay"]), -1).tolist()
+            requests: dict[int, list[tuple[int, int, int]]] = {}
+            for lane, (macro, bucket) in zip(active, actions):
+                shard, env_id = routes[lane]
+                requests.setdefault(id(shard), []).append((env_id, macro, bucket))
+            ready = [s for s in self.shards if id(s) in requests]
+            for shard in ready:
+                shard.worker.submit(requests[id(shard)])
+            rows: list[Transition] = []
+            for shard in ready:
                 reply = shard.worker.receive()
-                if [r.env_id for r in reply] != list(shard.observations):
+                if [r.env_id for r in reply] != [a[0] for a in requests[id(shard)]]:
                     raise ValueError("Worker returned wrong environment order")
                 for row in reply:
                     row.validate(self.gamma)
@@ -148,59 +183,66 @@ class RolloutCollector:
                     stats = shard.worker.telemetry
                     assert stats is not None
                     sim_ms += stats.sim_ms
-                    completed += stats.episodes_completed
                     wins += stats.wins
                     losses += stats.losses
                     dealt += stats.mean_damage_dealt * stats.episodes_completed
                     taken += stats.mean_damage_taken * stats.episodes_completed
-                    if self.refill:
-                        resets_needed = {
+                    if self.refill and not grouped:
+                        refill = {
                             r.env_id: self.refill() for r in reply if r.terminated or r.truncated
                         }
-                        if resets_needed:
-                            shard.observations.update(shard.worker.reset(resets_needed))
+                        if refill:
+                            shard.observations.update(shard.worker.reset(refill))
                 rows.extend(reply)
-            for name in ("reward", "discount", "duration_frames", "terminated", "truncated"):
-                dtype = (
-                    torch.long
-                    if name == "duration_frames"
-                    else torch.bool
-                    if name in ("terminated", "truncated")
-                    else torch.float32
-                )
+
+            end_obs: list[Observation | None] = [None] * size
+            for i, row in zip(active, rows):
+                end_obs[i] = row.final_obs
+            finals.append(end_obs)
+            for name, dtype in (
+                ("reward", torch.float32),
+                ("discount", torch.float32),
+                ("duration_frames", torch.long),
+                ("terminated", torch.bool),
+                ("truncated", torch.bool),
+            ):
                 add(
                     name, torch.tensor([getattr(r, name) for r in rows], dtype=dtype, device=device)
                 )
-            finals.extend(r.final_obs for r in rows)
-            state = torch.cat(history.pop("state"))
-            # Bootstrap cutoffs from the last live world, never from the autoreset state.
-            bootstrap = [
-                r.final_obs if r.truncated and r.final_obs is not None else r.observation
-                for r in rows
-            ]
-            staged = stage(bootstrap, device, include_masks=False)
-            resets = torch.tensor(
-                [o.round_start for o in bootstrap], dtype=torch.bool, device=device
-            )
-            x, _ = self.model.encoder(staged.dense, staged.tokens, state, round_start=resets)
-            terminated = history["terminated"][-1]
-            add("next_value", self.model.value_head(x).squeeze(-1).masked_fill(terminated, 0))
-            self.hidden = state.masked_fill((terminated | history["truncated"][-1])[:, None], 0)
+            self.pending_reset = history["terminated"][-1] | history["truncated"][-1]
+            self.hidden = full(state).masked_fill(self.pending_reset[:, None], 0)
+            if not grouped:
+                extra = [
+                    i
+                    for i, r in enumerate(rows)
+                    if r.truncated or (t == steps - 1 and not r.terminated)
+                ]
+                bootstrap = initial.new_zeros(size)
+                if extra:
+                    observations = [rows[i].final_obs or rows[i].observation for i in extra]
+                    bootstrap[extra] = self._bootstrap(observations, state[extra])
+                add("bootstrap", bootstrap)
+            decisions += len(rows)
+            live = [i for i, r in zip(active, rows) if not (r.terminated or r.truncated)]
+            completed += len(rows) - len(live)
+            if grouped:
+                active = live
             count = sum(r.duration_frames for r in rows)
             frames += count
             self.sink.increment("rollout.frames", count)
             for reading in self.timer.poll_ready():
                 self.sink.observe("rollout.cuda_ms", reading)
 
-        def flat(name: str) -> Tensor:
-            """合并同一字段的所有小批，按时间在外、环境在内排列各行。"""
-            return torch.cat(history[name])
-
-        def scalar(name: str) -> Tensor:
-            """把逐行标量恢复为 [决策步, 环境]，便于沿时间倒推优势。"""
-            return flat(name).view(steps, -1)
-
-        self.sink.increment("rollout.decisions", steps * len(self.hidden))
+        data = {key: torch.stack(values) for key, values in history.items()}
+        if grouped:
+            value = next_value = initial.new_empty(0)
+        else:
+            value = data["value"]
+            next_value = data["bootstrap"]
+            next_value[:-1] = torch.where(
+                data["terminated"][:-1] | data["truncated"][:-1], next_value[:-1], value[1:]
+            )
+        self.sink.increment("rollout.decisions", decisions)
         for reading in self.timer.flush(synchronize=True):
             self.sink.observe("rollout.cuda_ms", reading)
         elapsed = perf_counter() - started
@@ -208,33 +250,39 @@ class RolloutCollector:
             "rollout_ms": elapsed * 1000,
             "worker_sim_ms": sim_ms,
             "fps": frames / max(elapsed, 1e-9),
+            "frames": float(frames),
+            "decisions": float(decisions),
             "episodes_completed": float(completed),
             "wins": float(wins),
             "losses": float(losses),
             "win_rate": wins / max(1, wins + losses),
             "mean_damage_dealt": dealt / max(1, completed),
             "mean_damage_taken": taken / max(1, completed),
-            "mean_reward": float(flat("reward").mean()),
+            "mean_reward": float(data["reward"].sum()) / decisions,
         }
-        for key, value in metrics.items():
-            self.sink.observe("rollout." + key, value)
+        for key, metric in metrics.items():
+            if key not in ("frames", "decisions"):
+                self.sink.observe("rollout." + key, metric)
         self.sink.flush()
         return TransitionBatch(
-            scalar("reward"),
-            scalar("duration_frames"),
-            scalar("discount"),
-            scalar("terminated"),
-            scalar("truncated"),
-            finals,
-            flat("dense"),
-            flat("tokens"),
-            flat("hidden"),
-            flat("macro"),
-            flat("delay"),
-            flat("log_prob"),
-            scalar("value"),
-            scalar("next_value"),
-            flat("macro_mask") if "macro_mask" in history else None,
-            flat("delay_mask") if "delay_mask" in history else None,
-            metrics,
+            reward=data["reward"],
+            duration_frames=data["duration_frames"],
+            discount=data["discount"],
+            terminated=data["terminated"],
+            truncated=data["truncated"],
+            final_obs=finals,
+            dense=data["dense"],
+            tokens=data["tokens"],
+            hidden=initial,
+            macro=data["macro"],
+            delay=data["delay"],
+            log_prob=data["log_prob"],
+            value=value,
+            next_value=next_value,
+            macro_mask=data.get("macro_mask"),
+            delay_mask=data.get("delay_mask"),
+            reset=data["reset"],
+            forced=data["forced"],
+            valid=data["valid"],
+            metrics=metrics,
         )

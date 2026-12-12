@@ -108,3 +108,96 @@ def test_trained_actor_replays_in_node(tmp_path):
     info = json.loads(result.stdout)
     assert info["verifiedFrames"] == info["finalFrame"] + 1
     assert replay.read_bytes()[:4] == (210).to_bytes(4, "little")
+
+
+@pytest.mark.parametrize("observe", [False, True])
+def test_forced_wait_keeps_decision_context_across_windows(tmp_path, observe):
+    from ml.train.bc.trainer import windows, validate
+    from ml.train.run import TrainingRun
+
+    semantics = {"resetOnRound": True, "observeForcedSpan": observe}
+    recipe = replace(
+        starter("bc"), hiddenDim=8, batchSize=2, device="cpu", recurrentSemantics=semantics
+    )
+    run = TrainingRun("bc", recipe, tmp_path)
+    data = replace(
+        demo(),
+        episode_start=torch.tensor([True, False, False, False]),
+        frame_index=torch.tensor([0, 5, 5, 30]),
+        forced=torch.tensor([False, True, True, False]),
+        supervision_mask=torch.tensor([True, False, False, True]),
+    )
+    data.macro_mask[1:3] = data.delay_mask[1:3] = 0
+    chunks = list(windows(data, run))
+    assert len(chunks) == 2 and not chunks[1].episode_start.any()
+    assert torch.cat([chunk.forced.flatten() for chunk in chunks]).tolist() == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    state = None
+    expected = 0
+    for i in [0, 1, 2, 3] if observe else [0, 3]:
+        row = slice(i, i + 1)
+        out = run.model(
+            data.dense[row],
+            data.tokens[row],
+            state,
+            macro=data.macro[row],
+            macro_mask=data.macro_mask[row],
+            delay_mask=data.delay_mask[row],
+        )
+        state = out.hidden
+        if i in (0, 3):
+            expected -= out.log_prob(data.delay[row]).sum() / 2
+    torch.testing.assert_close(bc.bc_loss(run.model, data), expected)
+    assert validate(run, data)["val_loss"] == pytest.approx(expected.item(), abs=1e-5)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
+        ),
+    ],
+)
+def test_batched_gru_matches_independent_cells(device):
+    torch.manual_seed(17)
+    enc = StateEncoder(starter("bc").blockIds, 32).to(device)
+    cell = torch.nn.GRUCell(32, 32).to(device)
+    cell.load_state_dict({k.removesuffix("_l0"): v for k, v in enc.gru.state_dict().items()})
+    dense = torch.randn(9, 4, WIDTH, device=device)
+    tokens = torch.randint(0, 8, (9, 4, TOKENS), device=device)
+    reset = torch.rand(9, 4, device=device) < 0.2
+    forced = torch.rand(9, 4, device=device) < 0.3
+    original = state = torch.randn(4, 32, device=device)
+    result, last = enc.sequence(dense, tokens, state, reset, forced)
+    expected = []
+    for t in range(len(dense)):
+        state = state.masked_fill(reset[t, :, None], 0)
+        state = torch.where(
+            forced[t, :, None], state, cell(enc.project(dense[t], tokens[t]), state)
+        )
+        expected.append(enc.out_ln(state))
+    torch.testing.assert_close(result, torch.stack(expected), rtol=0, atol=1e-4)
+    torch.testing.assert_close(last, state, rtol=0, atol=1e-4)
+    assert not torch.equal(last, original)
+
+
+def test_resume_restores_chunk_position_and_memory(tmp_path):
+    from ml.train.bc.trainer import train_updates
+    from ml.train.run import TrainingRun
+
+    dataset = replace(demo(), episode_start=torch.tensor([True, False, False, False]))
+    recipe = replace(starter("bc"), hiddenDim=8, batchSize=2, device="cpu")
+    expected = bc.train(replace(recipe, updates=2), tmp_path / "full", dataset)
+    directory = tmp_path / "short"
+    bc.train(recipe, directory, dataset)
+    run = TrainingRun("bc", recipe, directory, resume=directory / "checkpoint.pt")
+    resumed = train_updates(run, dataset)
+    for actual, target in zip(resumed.parameters(), expected.parameters()):
+        torch.testing.assert_close(actual, target, atol=0, rtol=0)

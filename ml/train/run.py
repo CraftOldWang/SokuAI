@@ -13,7 +13,7 @@ from torch import Tensor
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
 from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
-from ml.networks.serialization import restore_model
+from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
 
 from .recipes import Recipe, write_snapshot
@@ -67,7 +67,9 @@ class TrainingRun:
             self.model.parameters(), lr=recipe.learningRate, foreach=False
         )
         self.step = 0
+        self.sequence_cursor: tuple[int, int, Tensor] | None = None
         self.anchor: Policy | None = None
+        self.anchor_hidden: Tensor | None = None
         if resume:
             data = torch.load(resume, map_location="cpu", weights_only=True)
             if data.get("algorithm") != algorithm or data.get("optimizer_name") != recipe.optimizer:
@@ -77,6 +79,7 @@ class TrainingRun:
             for group in self.optimizer.param_groups:
                 group["lr"] = recipe.learningRate
             self.step = int(data["step"])
+            self.sequence_cursor = data.get("sequence_cursor")
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
@@ -85,7 +88,7 @@ class TrainingRun:
         if recipe.klCoef and algorithm != "bc":
             self.anchor = deepcopy(self.model).eval().requires_grad_(False)
             if resume and data.get("anchor") is not None:
-                self.anchor.load_state_dict(data["anchor"])
+                load_weights(self.anchor, data["anchor"])
         write_snapshot(recipe, run_dir)
 
     def update(
@@ -94,6 +97,8 @@ class TrainingRun:
         *,
         epochs: int = 1,
         rollout: dict[str, float] | None = None,
+        evaluate: Callable[[], dict[str, float]] | None = None,
+        skip_step: bool = False,
     ) -> float:
         """记录各轮均值和整批耗时，更新编号只在该批全部完成后递增。"""
         if epochs < 1:
@@ -102,7 +107,7 @@ class TrainingRun:
         self.model.train()
         totals: dict[str, Tensor] = {}
         with self.timer.record():
-            for _ in range(epochs):
+            for _ in range(0 if skip_step else epochs):
                 self.optimizer.zero_grad(set_to_none=True)
                 result = objective()
                 parts = (
@@ -129,12 +134,18 @@ class TrainingRun:
             ),
             0.0,
         )
+        if skip_step:
+            totals = dict.fromkeys(("loss", "policy_loss"), torch.zeros((), device=self.device))
         metrics.update(rollout or {})
         metrics.update({key: float(value / epochs) for key, value in totals.items()})
         metrics["train_cuda_ms"] = sum(self.timer.flush(synchronize=True))
         metrics["train_ms"] = (perf_counter() - started) * 1000
         for key in (*totals, "train_cuda_ms", "train_ms"):
             self.sink.observe("train." + key.removeprefix("train_"), metrics[key])
+        if evaluate is not None:
+            for key, score in evaluate().items():
+                metrics[key] = score
+                self.sink.observe("train." + key, score)
         self.sink.increment("train.updates")
         self.writer.write(self.step, metrics)
         self.sink.flush()
@@ -150,6 +161,7 @@ class TrainingRun:
             self.model,
             folder / "checkpoint.pt",
             step=self.step,
+            sequence_cursor=self.sequence_cursor,
             algorithm=self.recipe.algorithm,
             optimizer_name=self.recipe.optimizer,
             optimizer=self.optimizer.state_dict(),

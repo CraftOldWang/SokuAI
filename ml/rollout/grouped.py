@@ -57,4 +57,6 @@ class GroupedRolloutCollector:
             for i in range(0, len(observations), self.group_size)
         ):
             raise ValueError("Grouped rollouts must start at the same anchor")
-        return RolloutCollector(self.model, shards, self.gamma, sink=self.sink).collect(steps)
+        return RolloutCollector(self.model, shards, self.gamma, sink=self.sink).collect(
+            steps, grouped=True
+        )

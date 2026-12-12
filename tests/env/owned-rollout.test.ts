@@ -187,3 +187,15 @@ for (const macroMode of ['youmu', 'generic'] as const) {
     assert.deepEqual(await trace(false), retained);
   });
 }
+
+test('collector-owned reset waits for a new curriculum spec at the cutoff', async (t) => {
+  const opponent = await buildOpponent({ type: 'noop' });
+  const reset = t.mock.method(opponent, 'reset');
+  const env = new MacroEnv({ data, layout, gamma: 1, horizon: 1, autoReset: false, opponent });
+  env.reset(closeStart(100));
+  const row = env.step({ macroId: 28, delayBucket: 0 });
+  assert.ok(row.truncated && row.finalObservation && row.next.forced);
+  assert.equal(reset.mock.callCount(), 1);
+  env.reset(closeStart(500));
+  assert.equal(reset.mock.callCount(), 2);
+});

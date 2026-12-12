@@ -52,9 +52,54 @@ class ValueHead(nn.Linear):
         super().__init__(width, 1)
 
 
+def masked_log_probs(logits: Tensor) -> Tensor:
+    """无合法延迟的禁用宏保留全负无穷，避免全屏蔽行进入 softmax。"""
+    empty = logits.isneginf().all(-1, keepdim=True)
+    return logits.masked_fill(empty, 0).log_softmax(-1).masked_fill(empty, -torch.inf)
+
+
+@dataclass
+class JointLogProbs:
+    """宏对数概率及每个宏的条件延迟对数概率，末两维依次为宏和延迟。"""
+
+    macro: Tensor
+    delay: Tensor
+
+    def selected(self, macro: Tensor, delay: Tensor) -> Tensor:
+        """按已执行的动作组合取联合对数概率。"""
+        idx = macro[..., None, None].expand(*macro.shape, 1, self.delay.size(-1))
+        conditional = self.delay.gather(-2, idx).squeeze(-2)
+        return (
+            self.macro.gather(-1, macro[..., None]) + conditional.gather(-1, delay[..., None])
+        ).squeeze(-1)
+
+    def _expectation(self, reference: JointLogProbs | None) -> Tensor:
+        """在当前分布下求和，非法项先清零，宏概率也参与反向传播。"""
+
+        def term(logp: Tensor, logq: Tensor | None) -> Tensor:
+            invalid = logp.isneginf()
+            score = logp.masked_fill(invalid, 0)
+            if logq is not None:
+                score = score - logq.masked_fill(invalid, 0)
+            return (logp.exp() * score).sum(-1)
+
+        base = term(self.macro, reference.macro if reference else None)
+        conditional = term(self.delay, reference.delay if reference else None)
+        return base + (self.macro.exp() * conditional).sum(-1)
+
+    def entropy(self) -> Tensor:
+        """精确联合熵，按所有宏的概率加权条件熵。"""
+        return -self._expectation(None)
+
+    def kl(self, reference: JointLogProbs) -> Tensor:
+        """计算当前策略到冻结参考策略的联合 KL。"""
+        return self._expectation(reference)
+
+
 @dataclass
 class PolicyOutput:
     """保存每行选定的宏动作、两组分数、价值和下一步记忆，辅助预测按名称索引。"""
+
     macro_logits: Tensor
     delay_logits: Tensor
     macro: Tensor
@@ -64,6 +109,7 @@ class PolicyOutput:
 
     def log_prob(self, delay: Tensor) -> Tensor:
         """将宏动作与其条件延迟的对数概率相加，得到每行实际动作组合的联合对数概率。"""
+
         def selected(logits: Tensor, ids: Tensor) -> Tensor:
             """按行提取指定编号的对数概率，去掉索引产生的单列维度。"""
             return logits.log_softmax(-1).gather(1, ids[:, None]).squeeze(1)
@@ -105,6 +151,7 @@ class Policy(nn.Module):
         delay_mask: Tensor | None = None,
         sample: bool = False,
         auxiliary: bool = True,
+        critic: bool = True,
     ) -> PolicyOutput:
         """指定 macro 可重放标签，否则按 sample 采样或取最高分动作。
 
@@ -112,6 +159,20 @@ class Policy(nn.Module):
         输出包含延迟分数，具体档位由调用方选择。
         """
         x, h = self.encoder(dense, tokens, hidden, round_start=round_start, forced=forced)
+        return self.heads(x, h, macro, macro_mask, delay_mask, sample, auxiliary, critic)
+
+    def heads(
+        self,
+        x: Tensor,
+        h: Tensor,
+        macro: Tensor | None,
+        macro_mask: Tensor | None,
+        delay_mask: Tensor | None,
+        sample: bool = False,
+        auxiliary: bool = False,
+        critic: bool = False,
+    ) -> PolicyOutput:
+        """采样和示范学习只计算选中宏的延迟分布。"""
         logits: Tensor = self.macro_head(x)
         if macro_mask is not None:
             logits = logits.masked_fill(~macro_mask.bool(), -torch.inf)
@@ -126,7 +187,23 @@ class Policy(nn.Module):
                 (bits & (1 << torch.arange(DELAYS, device=bits.device))) == 0, -torch.inf
             )
         aux = {k: head(x) for k, head in self.aux_heads.items()} if auxiliary else {}
-        return PolicyOutput(logits, delay, macro, self.value_head(x).squeeze(-1), h, aux)
+        value = self.value_head(x).squeeze(-1) if critic else x.new_empty(0)
+        return PolicyOutput(logits, delay, macro, value, h, aux)
+
+    def joint(
+        self, x: Tensor, macro_mask: Tensor | None, delay_mask: Tensor | None
+    ) -> JointLogProbs:
+        """沿宏维批量计算全部合法延迟分布，支持任意前导批次维度。"""
+        logits: Tensor = self.macro_head(x)
+        if macro_mask is not None:
+            logits = logits.masked_fill(~macro_mask.bool(), -torch.inf)
+        ids = torch.arange(logits.size(-1), device=x.device).expand_as(logits)
+        delay: Tensor = self.delay_head(x.unsqueeze(-2).expand(*ids.shape, x.size(-1)), ids)
+        if delay_mask is not None:
+            bits = 1 << torch.arange(delay.size(-1), device=x.device)
+            delay = delay.masked_fill((delay_mask[..., None] & bits) == 0, -torch.inf)
+        delay = delay.masked_fill(logits.isneginf()[..., None], -torch.inf)
+        return JointLogProbs(masked_log_probs(logits), masked_log_probs(delay))
 
     @torch.no_grad()
     def infer(
@@ -140,6 +217,7 @@ class Policy(nn.Module):
         macro_mask: Tensor | None = None,
         delay_mask: Tensor | None = None,
         sample: bool = False,
+        critic: bool = True,
     ) -> PolicyOutput:
         """关闭梯度并跳过 aux_heads，保留宏动作、延迟分数、估值和下一步隐藏状态。"""
         return self.forward(
@@ -152,4 +230,5 @@ class Policy(nn.Module):
             delay_mask=delay_mask,
             sample=sample,
             auxiliary=False,
+            critic=critic,
         )

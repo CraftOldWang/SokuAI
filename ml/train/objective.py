@@ -1,10 +1,33 @@
-"""【ml/train/ 优化层】两种在线算法共用的掩码策略损失。"""
+"""【ml/train/ 优化层】按采集块展开策略记忆，计算联合分布的裁剪目标。"""
 
 import torch
 from torch import Tensor
 
-from ml.networks import Policy, PolicyOutput
+from ml.networks import Policy
+from ml.networks.policy import JointLogProbs
 from ml.rollout import TransitionBatch
+from ml.train.run import TrainingRun
+
+
+def unroll(model: Policy, batch: TransitionBatch, hidden: Tensor) -> tuple[Tensor, Tensor]:
+    """块内梯度贯穿连续决策，遇到终局后的首步或指定回合边界时清零。"""
+    return model.encoder.sequence(batch.dense, batch.tokens, hidden, batch.reset, batch.forced)
+
+
+@torch.no_grad()
+def reference_probs(run: TrainingRun, batch: TransitionBatch) -> JointLogProbs | None:
+    """冻结策略独立推进记忆，每批只缓存一次所有宏和延迟的对数概率。"""
+    anchor = run.anchor
+    if anchor is None:
+        return None
+    hidden = run.anchor_hidden
+    if hidden is None or run.recipe.algorithm == "grpo":
+        hidden = anchor.encoder.initial(batch.reward.size(1))
+    features, state = unroll(anchor, batch, hidden)
+    if run.recipe.algorithm == "ppo":
+        done = batch.terminated[-1] | batch.truncated[-1]
+        run.anchor_hidden = state.masked_fill(done[:, None], 0)
+    return anchor.joint(features, batch.macro_mask, batch.delay_mask)
 
 
 def clipped_objective(
@@ -15,51 +38,38 @@ def clipped_objective(
     *,
     returns: Tensor | None = None,
     weights: Tensor | None = None,
-    anchor: Policy | None = None,
+    reference: JointLogProbs | None = None,
     value_coef: float = 0.5,
     entropy_coef: float = 0,
     kl_coef: float = 0,
 ) -> dict[str, Tensor]:
-    """对合法宏和已采样宏的条件延迟计算熵与 KL，分组权重排除重置后的尾段。"""
-
-    def predict(policy: Policy) -> PolicyOutput:
-        output: PolicyOutput = policy(
-            batch.dense,
-            batch.tokens,
-            batch.hidden,
-            macro=batch.macro,
-            macro_mask=batch.macro_mask,
-            delay_mask=batch.delay_mask,
-            auxiliary=False,
-        )
-        return output
+    """对有效决策计算联合熵和正向 KL；PPO 记录归一化前的优势统计。"""
 
     def mean(x: Tensor) -> Tensor:
-        return x.mean() if weights is None else (x * weights).sum() / weights.sum()
+        return x.mean() if weights is None else (x * weights).sum() / weights.sum().clamp_min(1e-12)
 
-    output = predict(model)
-    ratio = (output.log_prob(batch.delay) - batch.log_prob).exp()
+    features, _ = unroll(model, batch, batch.hidden)
+    policy = model.joint(features, batch.macro_mask, batch.delay_mask)
+    log_ratio = (policy.selected(batch.macro, batch.delay) - batch.log_prob).clamp(-20.0, 20.0)
+    ratio = log_ratio.exp()
+    stats = {}
+    if returns is not None:
+        std, avg = torch.std_mean(advantage, correction=0)
+        stats = {"adv_mean": avg, "adv_std": std}
+        advantage = torch.where(std > 1e-8, (advantage - avg) / std.clamp_min(1e-8), advantage)
     actor = -mean(torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage))
-    value = actor.new_zeros(()) if returns is None else (output.value - returns).square().mean()
-    entropy = actor.new_zeros(())
-    kl = actor.new_zeros(())
-    with torch.no_grad():
-        reference = predict(anchor) if anchor is not None else None
-    for name in ("macro_logits", "delay_logits"):
-        logits: Tensor = getattr(output, name)
-        # 非法位置概率为零，先清除负无穷再做乘法。
-        invalid = logits.isneginf()
-        logp = logits.log_softmax(-1).masked_fill(invalid, 0)
-        p = logits.softmax(-1)
-        entropy = entropy - mean((p * logp).sum(-1))
-        if reference is not None:
-            target: Tensor = getattr(reference, name)
-            logq = target.log_softmax(-1).masked_fill(invalid, 0)
-            kl = kl + mean((p * (logp - logq)).sum(-1))
+    value = actor.new_zeros(())
+    if returns is not None:
+        value = mean((model.value_head(features).squeeze(-1) - returns).square())
+    entropy = mean(policy.entropy())
+    kl = mean(policy.kl(reference)) if reference is not None else actor.new_zeros(())
     return {
         "loss": actor + value_coef * value - entropy_coef * entropy + kl_coef * kl,
         "policy_loss": actor,
         "value_loss": value,
         "entropy": entropy,
         "kl": kl,
+        "approx_kl": mean((ratio - 1) - log_ratio),
+        "clip_fraction": mean(((ratio - 1).abs() > clip).float()),
+        **stats,
     }

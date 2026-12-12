@@ -36,10 +36,9 @@ def test_grouped_rollout_excludes_reset_tail_and_critic(tmp_path):
     model = Policy(StateEncoder(recipe.blockIds, 8))
     anchors = [EpisodeSpec(i, "lua") for i in range(2)]
     batch = GroupedRolloutCollector(model, shard, recipe.gamma, 2).collect(anchors, 4)
-    assert batch.reward.shape == (4, 4)
+    assert batch.reward.shape == (2, 4)
     loss = grpo.grpo_loss(model, batch, 2, recipe.clip)
-    batch.reward[2:] += torch.arange(4) * 100
-    torch.testing.assert_close(loss, grpo.grpo_loss(model, batch, 2, recipe.clip))
+    assert batch.metrics["decisions"] == 8 and batch.metrics["frames"] == 16
     loss.backward()
     assert model.value_head.weight.grad is None
     assert model.macro_head.weight.grad.abs().sum() > 0

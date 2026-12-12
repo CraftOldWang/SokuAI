@@ -66,7 +66,8 @@ class Transition:
 class TransitionBatch:
     """奖励、帧数、折扣、结束标志和估值为 [时间, 环境]。
 
-    观测、动作、对数概率、决策前记忆和末观测按时间优先展平，同一行对应同一次决策。
+    观测和动作保持相同的前两维，hidden 仅保存块首的 [环境, 隐层] 记忆。
+    reset 在消费本步观测前生效，valid 排除已结束分支的填充位。
     """
 
     reward: Tensor
@@ -74,7 +75,7 @@ class TransitionBatch:
     discount: Tensor
     terminated: Tensor
     truncated: Tensor
-    final_obs: list[Observation | None]
+    final_obs: list[list[Observation | None]]
     dense: Tensor
     tokens: Tensor
     hidden: Tensor
@@ -85,4 +86,7 @@ class TransitionBatch:
     next_value: Tensor
     macro_mask: Tensor | None
     delay_mask: Tensor | None
+    reset: Tensor
+    forced: Tensor
+    valid: Tensor
     metrics: dict[str, float] = field(default_factory=dict)

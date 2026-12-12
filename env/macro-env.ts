@@ -17,11 +17,11 @@ import { Episode, type EpisodeOptions } from './episode.ts';
 import { contextFor, type CompactView } from './match.ts';
 import type { ResetSpec } from './reset/index.ts';
 export type { Decision, MacroAction };
-/** next 是下次交互的决策，跨局时它属于新局，旧局末帧在 finalObservation。 */
+/** 末帧保存在 finalObservation，外部重置模式下 next 仅用于协议占位。 */
 export interface DecisionTransition extends SemiMdpTransition<
   FeatureBuffers & { roundReset: boolean }
 > {
-  /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
+  /** 自动重置时为新局的首个决策点。 */
   readonly next: Decision;
   readonly summary?: { score: number; dealt: number; taken: number };
 }
@@ -43,6 +43,8 @@ export type MacroEnvOptions = (
     gamma: number;
     recurrent?: RecurrentObserver;
     emitForced?: boolean;
+    /** 课程采集器接管重置时，终局后等待下一次显式 reset。 */
+    autoReset?: boolean;
   };
 
 /** 按决策推进的半马尔可夫环境，内部保留每帧奖励的时间顺序。 */
@@ -109,7 +111,6 @@ export class MacroEnv implements DecisionEnv {
       const finalObservation = tick.finalObservation
         ? this.#controller.finalObservation(tick.finalObservation)
         : null;
-      /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
       const summary = finalObservation
         ? {
             score: terminated
@@ -119,7 +120,11 @@ export class MacroEnv implements DecisionEnv {
             taken: this.#taken,
           }
         : undefined;
-      const next = finalObservation ? this.reset(this.#spec) : this.#inspect();
+      const next = !finalObservation
+        ? this.#inspect()
+        : this.#options.autoReset === false
+          ? this.#controller.forcedDecision(after)
+          : this.reset(this.#spec);
       if (next)
         return {
           reward,

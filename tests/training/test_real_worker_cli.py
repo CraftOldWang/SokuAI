@@ -234,6 +234,8 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
     assert not result.stdout
     recipe = json.loads((out / "recipe.snapshot.json").read_text())
     assert recipe["workers"] == 4 and recipe["quietCooldownMs"] == 150
+    metrics = json.loads((out / "report.json").read_text())["metrics"]
+    assert math.isfinite(metrics["val_loss"]) and 0 <= metrics["val_macro_acc"] <= 1
     bc = load_checkpoint(out / "checkpoint.pt")
     grouped = tmp_path / "grpo"
     main(
@@ -256,7 +258,8 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
     )
     policy = load_checkpoint(grouped / "checkpoint.pt")
     torch.testing.assert_close(bc.value_head.weight, policy.value_head.weight)
-    assert not torch.equal(bc.macro_head.weight, policy.macro_head.weight)
+    ties = json.loads((grouped / "report.json").read_text())["metrics"]["tie_rate"]
+    assert torch.equal(bc.macro_head.weight, policy.macro_head.weight) == (ties == 1)
 
 
 def test_online_sources_and_non_mirror_resets(tmp_path: Path) -> None:

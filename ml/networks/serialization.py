@@ -110,12 +110,22 @@ def restore_model(
         del expected["modelFingerprint"]
     if any(data.get(k) != v for k, v in expected.items()):
         raise ValueError("Checkpoint metadata mismatch")
-    model.load_state_dict(data["weights"], strict=True)
+    load_weights(model, data["weights"])
     return model
 
 
+def load_weights(model: Policy, weights: dict[str, torch.Tensor]) -> None:
+    """旧检查点使用 GRUCell 的参数名，加载时补上单层 GRU 的层号。"""
+    state = weights.copy()
+    for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
+        key = "encoder.gru." + name
+        if key in state and key + "_l0" not in state:
+            state[key + "_l0"] = state.pop(key)
+    model.load_state_dict(state, strict=True)
+
+
 def export_weights(model: Policy, path: Path) -> None:
-    """按 JsMacroBackend 的命名导出 JSON，省去价值头和辅助头，将 GRUCell 参数映射到第 0 层。"""
+    """按 JsMacroBackend 的命名导出 JSON，省去价值头和辅助头。"""
     weights = {}
     for key, tensor in model.state_dict().items():
         if key.startswith(("value_head.", "aux_heads.")):
@@ -125,8 +135,6 @@ def export_weights(model: Policy, path: Path) -> None:
             .replace("delay_head.layers.", "delay_head.")
             .replace("delay_head.macro_emb.", "macro_emb.")
         )
-        if name.startswith("gru."):
-            name += "_l0"
         weights[name] = tensor.detach().cpu().tolist()
     path.write_text(
         json.dumps({**metadata(model), "weights": weights}, allow_nan=False), encoding="utf8"

@@ -17,11 +17,11 @@ from ml.sampling import EpisodeSpec
 from ml.train.curricula import BalancedCurriculum, Curriculum
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
-from ml.train.objective import clipped_objective
+from ml.train.objective import clipped_objective, reference_probs
 
 
 def gae(batch: TransitionBatch, lam: float) -> tuple[Tensor, Tensor]:
-    """沿时间倒推各环境的优势，按时间优先展平输出优势和价值目标。
+    """沿时间倒推各环境的优势，保持优势和价值目标的时间与环境维度。
 
     非终止步的 discount = gamma^dt 已计入持续帧数，lam 每次决策只乘一次。
     终止和截断都切断跨局递推，截断步仍用末观测的 next_value 估值。
@@ -33,7 +33,7 @@ def gae(batch: TransitionBatch, lam: float) -> tuple[Tensor, Tensor]:
     for t in reversed(range(len(delta))):
         trace = delta[t] + batch.discount[t] * lam * keep[t] * trace
         advantage[t] = trace
-    return advantage.flatten(), (advantage + batch.value).flatten()
+    return advantage, advantage + batch.value
 
 
 def ppo_loss(
@@ -47,6 +47,7 @@ def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int) -> None:
     """固定本批优势与价值目标，复用优化器多轮训练。"""
     r = run.recipe
     advantage, returns = gae(batch, r.gaeLambda)
+    reference = reference_probs(run, batch)
     run.update(
         lambda: clipped_objective(
             run.model,
@@ -54,7 +55,7 @@ def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int) -> None:
             advantage,
             r.clip,
             returns=returns,
-            anchor=run.anchor,
+            reference=reference,
             value_coef=r.valueCoef,
             entropy_coef=r.entropyCoef,
             kl_coef=r.klCoef,

@@ -63,6 +63,11 @@ def test_encoder_heads_and_checkpoint(tmp_path: Path) -> None:
         load_checkpoint(path, clone).infer(x, t).macro_logits, result.macro_logits
     )
     bad = torch.load(path, weights_only=True)
+    bad["weights"] = {k.removesuffix("_l0"): v for k, v in bad["weights"].items()}
+    torch.save(bad, path)
+    torch.testing.assert_close(
+        load_checkpoint(path, clone).infer(x, t).macro_logits, result.macro_logits
+    )
     bad["fingerprints"]["actionsFingerprint"] = "bad"
     torch.save(bad, path)
     with pytest.raises(ValueError, match="fingerprint"):
@@ -141,6 +146,25 @@ def test_recurrent_parity(tmp_path: Path, reset: bool, forced: bool) -> None:
         delay = model.delay_head(model.encoder.out_ln(state), torch.tensor([28]))
         torch.testing.assert_close(delay[0], torch.tensor(row["delay"]), atol=2e-5, rtol=2e-5)
     assert state is not None
+    if not forced:
+        # 在真实 NeuralFrameAgent 的相邻决策间插入无监督等待，比较联合损失。
+        decisions = [row for row in rows if row]
+        starts = [i == 0 or rows[i - 1] is None for i, row in enumerate(rows) if row]
+        n = len(decisions)
+        data = BCDataset(
+            torch.tensor([d["dense"] for d in decisions]).repeat_interleave(2, dim=0),
+            torch.tensor([d["tokens"] for d in decisions]).repeat_interleave(2, dim=0),
+            torch.full((2 * n,), 28),
+            torch.zeros(2 * n, dtype=torch.long),
+            torch.tensor([1.0, 0.0] * n),
+            episode_start=torch.tensor([[flag, False] for flag in starts]).flatten(),
+            forced=torch.tensor([False, True] * n),
+        )
+        macro = torch.tensor([d["macro"] for d in decisions]).log_softmax(-1)
+        delay_logp = torch.tensor([d["delay"] for d in decisions]).log_softmax(-1)
+        torch.testing.assert_close(
+            bc.bc_loss(model, data), -(macro[:, 28] + delay_logp[:, 0]).mean(), rtol=0, atol=1e-4
+        )
     skip = StateEncoder(("self", "actions"), 8)
     _, same = skip(
         torch.zeros(1, 29), torch.ones(1, 2, dtype=torch.long), state, forced=torch.tensor([True])
@@ -153,13 +177,13 @@ def test_semimdp_and_group_normalization() -> None:
     batch = RolloutCollector(net, [Shard(Stub(0), {0: OBS, 1: OBS})], 0.997, micro_batch=1).collect(
         3
     )
-    assert batch.reward.shape == (3, 2) and batch.final_obs[2] and not batch.hidden[-1].any()
+    assert batch.reward.shape == (3, 2) and batch.final_obs[1][0] and not batch.hidden[-1].any()
     batch.value.zero_()
     batch.next_value.fill_(2.0)
     adv, _ = ppo.gae(batch, 1.0)
     d = 0.997**2
     torch.testing.assert_close(
-        adv[::2], torch.tensor([(1 + 2 * d) * (1 + d), 1 + 2 * d, 1 + 2 * d])
+        adv[:, 0], torch.tensor([(1 + 2 * d) * (1 + d), 1 + 2 * d, 1 + 2 * d])
     )
     torch.testing.assert_close(
         grpo.group_advantages(torch.tensor([1.0, 3.0, 9.0, 9.0]), 2),
@@ -196,13 +220,13 @@ def test_cpu_training_smoke(tmp_path: Path) -> None:
         recipe = replace(starter(name), hiddenDim=8, device="cpu")
         net = Policy(StateEncoder(recipe.blockIds, 8))
         before = net.macro_head.weight.detach().clone()
-        recurrent = net.encoder.gru.weight_hh.detach().clone()
+        recurrent = net.encoder.gru.weight_hh_l0.detach().clone()
         timer = CudaEventTimer(enabled=False)
         train(
             recipe, path, arg, model=net, timer=timer, sink=JsonlMetricSink(path / "metrics.jsonl")
         )
         assert not torch.equal(before, net.macro_head.weight)
-        assert not torch.equal(recurrent, net.encoder.gru.weight_hh)
+        assert not torch.equal(recurrent, net.encoder.gru.weight_hh_l0)
         assert load_recipe(path / "recipe.snapshot.json") == recipe
         assert (
             load_checkpoint(path / "checkpoint.pt").encoder.semantics == recipe.recurrentSemantics
