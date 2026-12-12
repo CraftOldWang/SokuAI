@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】用仿真试走各角色的候选指令，找出当前能执行的宏和延迟。
+ * 策略用掩码选动作，执行器和回放标注共用对应的输入计划。
+ */
+
 import type { BattleState, BattleData, PlayerState, Side } from '../../battle/types.ts';
 import type { MacroPlan, MacroMasks } from '../../contracts/index.ts';
 import { downed, inRange, character, charge } from '../mechanics/generic.ts';
@@ -27,6 +32,7 @@ import {
 import { MACRO_NAMES, DELAY_BUCKETS, MACRO_COUNT, CARD_ONLY_CADENCE } from '../vocabulary.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
+/** 战斗数据决定可试招式，可指定角色校验并传入两组可复用掩码。 */
 export interface GenericOptions {
   data: BattleData;
   charId?: number;
@@ -49,6 +55,7 @@ type CharacterCache = {
   last?: SkillProfile;
   dash?: Map<number, { id: number; tick: number }>;
 };
+/** 需要按顺序等待和输入的指令计划，完成时要核对实际动作。 */
 export type Command = Exclude<MacroPlan, { hold: true }>;
 type Plan = { bits: number; row: (MacroPlan | undefined)[]; cancel: boolean };
 type AllPlans = {
@@ -80,6 +87,7 @@ const guard = (id: number) => id >= 150 && id <= 166;
 const borderGuard = (id: number) => id >= 150 && id <= 158;
 const world = (w: number, face: number) =>
   face > 0 ? w : (w & ~12) | ((w & 4) << 1) | ((w & 8) >> 1);
+/** 比较相邻帧的动作及进度，识别重新起招。 */
 export const entered = (old: Entry, p: Entry) =>
   old.actionId !== p.actionId ||
   (p.currentFrame === 0 &&
@@ -239,6 +247,7 @@ function profile(data: BattleData, p: PlayerState) {
   char.profiles.set(key, char.last);
   return result;
 }
+/** 按本方技能配置列出地面和空中各宏可触发的引擎动作编号。 */
 export function genericMoveTable(state: BattleState, side: Side, { data, charId }: GenericOptions) {
   const p = state.players[side];
   character(p, charId);
@@ -254,6 +263,7 @@ export function genericMoveTable(state: BattleState, side: Side, { data, charId 
 function ownDirection(p: PlayerState, q: PlayerState) {
   return Math.sign(q.positionX - p.positionX) || p.direction;
 }
+/** 为持续宏计算本帧实际按键，方向随双方位置和朝向调整。 */
 export function holdWord(m: number, p: PlayerState, q: PlayerState) {
   if (m === 1) return world(8, ownDirection(p, q));
   if (m === 2 || m === 4) return world(4, ownDirection(p, q)) | (m === 4 ? 2 : 0);
@@ -304,6 +314,7 @@ function cardWords(m: number, p: PlayerState) {
     : [[word]];
 }
 
+/** 根据前后手牌和动作识别用卡或升级，避免把延后扣费重复计入。 */
 export function cardEvent(old: PlayerState, p: PlayerState | FighterReceipt) {
   const card = old.hand.cards[0]?.id,
     id = p.actionId;
@@ -320,6 +331,7 @@ export function cardEvent(old: PlayerState, p: PlayerState | FighterReceipt) {
   return consumed ? 'card' : null;
 }
 
+/** 比较输入前后角色状态，核实指定宏对应的动作或牌序变化是否发生。 */
 export function receipt(
   m: number,
   old: PlayerState,
@@ -353,6 +365,7 @@ export function receipt(
 }
 
 const plansCache = new WeakMap<BattleState, FramePlans>();
+/** 按战局帧和数据复用双方计划，让掩码计算和执行取到同一组结果。 */
 export function framePlans(state: BattleState, data: BattleData) {
   let cached = plansCache.get(state);
   if (cached?.frame !== state.frame || cached.data !== data) {
@@ -397,6 +410,7 @@ function lockedCycle(state: BattleState, side: Side, data: BattleData) {
 
 // A locked attack offers only WAIT, charge and cycle. On a cycle sampling
 // tick an exact release/press forecast takes at most two steps.
+/** 快速排除确定无需决策的帧，返回假时仍需检查可用计划。 */
 export function isKnownForcedTick(
   state: BattleState,
   side: Side,
@@ -426,6 +440,7 @@ const remainingDecisionProbes = Array.from({ length: MACRO_COUNT - 1 }, (_, i) =
 
 // All recipe checks in a session share wait states and command prefixes.
 // The frame cache keeps only complete plans, leaving the forecast tree local.
+/** 共享等待帧和指令前缀，先试是否有选择，再按需补齐所选宏的延迟。 */
 export function createLazyPlanSession(
   state: BattleState,
   side: Side,
@@ -617,6 +632,7 @@ export function createLazyPlanSession(
   }
 
   // 只需判断能否决策时，找到首个合法方案即可。选中宏后 completeMacro 再补齐可用延迟。
+  /** 试到首个可行延迟就停止，同一宏再次询问可复用结果。 */
   function planSingleMacro(m: number) {
     if (checked[m] === undefined) checked[m] = scan(m, true);
     return checked[m] !== null;
@@ -632,6 +648,7 @@ export function createLazyPlanSession(
     return plan !== null;
   }
 
+  /** 优先检查已选宏和持续按键，必要时试走指令，找到可选项即可停止。 */
   function hasDecision(selected = 0) {
     if (selected !== 0 && (selected !== 52 || cardOnlyDecision(state, side, p))) return true;
     if (unavailable) return false;
@@ -652,6 +669,7 @@ export function createLazyPlanSession(
   return {
     planSingleMacro,
     hasDecision,
+    /** 补齐指定宏的合法延迟桶并缓存给执行器，没有方案时抛错。 */
     completeMacro(m: number) {
       const first = checked[m];
       const plan = first && !first.cancel ? first : scan(m, false, first);
@@ -659,6 +677,7 @@ export function createLazyPlanSession(
       framePlans(state, data).accepted[side] = { m, row: plan.row };
       return plan;
     },
+    /** 扫描全部宏，按宏编号汇总输入方案、延迟位集和可选总数。 */
     allPlans() {
       const plans = {
         rows: new Array<Plan['row'] | undefined>(MACRO_COUNT),
@@ -679,11 +698,13 @@ export function createLazyPlanSession(
   };
 }
 
+/** 校验本方角色后按席位缓存完整计划表，行列分别对应宏和延迟桶。 */
 export function plansFor(state: BattleState, side: Side, options: GenericOptions) {
   character(state.players[side], options.charId);
   const { sides } = framePlans(state, options.data);
   return (sides[side] ??= createLazyPlanSession(state, side, options).allPlans());
 }
+/** 按计划填充宏可用位和每宏的延迟位集，传入的数组会被清零重写。 */
 export function extractMacroMasks(state: BattleState, side: Side, options: GenericOptions) {
   const plans = plansFor(state, side, options);
   const macroMask = options.macroMask ?? new Uint8Array(MACRO_COUNT),
@@ -700,6 +721,7 @@ export function extractMacroMasks(state: BattleState, side: Side, options: Gener
 
 // A skill card can issue its move immediately or install via the directional
 // card input. Read both receipts from the same plans used by the executor.
+/** 从执行计划区分首牌直接发动和升级的预期动作，空手时返回 null。 */
 export function resolveGenericTopCard(state: BattleState, side: Side, options: GenericOptions) {
   const p = state.players[side],
     charId = character(p, options.charId),
@@ -719,6 +741,7 @@ export function resolveGenericTopCard(state: BattleState, side: Side, options: G
   };
 }
 
+/** 将换牌、用卡或新动作映射回宏，无法确定宏时保留原动作编号。 */
 export function labelGenericEvent(
   old: PlayerState,
   p: PlayerState,
@@ -745,6 +768,7 @@ export function labelGenericEvent(
   return null;
 }
 
+/** 排除只有等待的帧，仅剩换牌可选时按换牌节奏决定是否询问策略。 */
 export function hasMacroDecision(state: BattleState, side: Side, masks: MacroMasks) {
   if (masks.legalMacroCount <= 1) return false;
   const p = state.players[side];

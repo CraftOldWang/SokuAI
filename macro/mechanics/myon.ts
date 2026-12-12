@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】跟踪妖梦半灵本体、掩护弹和分身的活动状态。
+ * 观测编码读取物件，规划器据此判断新指令能否及时送达半灵。
+ */
+
 import type {
   BattleState,
   BattleData,
@@ -10,9 +15,12 @@ import { cloneBattleState as copy } from '../../battle/state.ts';
 import { replayStepper } from '../../battle/forecast/index.ts';
 
 type Context = { state: BattleState; side: Side; data: BattleData; freeze: number };
+/** 读取本方分身剩余帧数，使用角色内存中的有符号短整数。 */
 export const cloneTimer = (p: PlayerState) => readActorInt16(p, 2262);
+/** 只有分身计时仍为正时才计作生效。 */
 export const cloneActive = (p: PlayerState) => cloneTimer(p) > 0;
 // Initial 899 is spawned with customData[2] = 0. Its trails have 1 or 4 there.
+/** 按生成参数从同编号物件中区分半灵本体与残影。 */
 export function persistentMyon(state: BattleState, side: Side) {
   if (state.players[side].characterId !== 5) return null;
   return (
@@ -29,10 +37,12 @@ const coverShot = (o: BattleObject | null | undefined): o is BattleObject =>
   o.collisionLimit > 0 &&
   o.collisionType === 0;
 
+/** 筛出本方半灵产生的掩护弹，排除外观相同的其他射击。 */
 export function coverShots(state: BattleState, side: Side) {
   return state.objectManagers[side].slots.filter(coverShot);
 }
 
+/** 只需判断掩护是否存在时，在首个匹配物件处停止。 */
 export function hasCoverShot(state: BattleState, side: Side) {
   return state.objectManagers[side].slots.some(coverShot);
 }
@@ -41,6 +51,7 @@ const forecastCache = new WeakMap<
   BattleState,
   { frame: number; data: BattleData; ticks: number[] }
 >();
+/** 先查半灵动作的结束时机，必要时用空输入推演并按席位缓存结果。 */
 export function myonBusyFrames(state: BattleState, side: Side, data: BattleData) {
   const m = persistentMyon(state, side);
   if (!m || m.sequenceId === 0) return 0;
@@ -91,6 +102,7 @@ const releasePose = new Map([
   [572, -1],
   [573, -1],
 ]);
+/** 比较指令写入时刻和半灵归还时刻，同帧写入会被清掉，须更晚到达。 */
 export function deliveryAllowed(ctx: Context, target: number, tick: number) {
   const pose = releasePose.get(target);
   if (pose === undefined) return true;

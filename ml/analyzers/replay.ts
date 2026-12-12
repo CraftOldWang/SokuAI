@@ -1,14 +1,24 @@
+/**
+ * 【ml/analyzers/ 对局分析层】用带观察点的仿真逐帧重演对局。
+ * 把输入、动作和物件来源串起来，供压制分析与分支试验使用。
+ */
+
 import type { BattleData, PlayerState, BattleState, Side } from '../../battle/types.ts';
 // 链路六 · 向分析进程加载的游戏规则插入观测点，逐帧回放并记录动作、防御接触及对象来源。
 import { getInstrumentedEngine } from '../../battle/instrumentation.ts';
 export const { advance, loadMatchData, startMatch, fighting, initialize, stepper } =
   await getInstrumentedEngine();
 export const ids = [0, 2, 3, 5, 6, 7, 9, 14, 17, 18];
+/** 标记回放中的防御姿势，供估算防御结束帧。 */
 export const guard = (id: number) => id >= 150 && id <= 166;
+/** 标记地面和空中的破防动作。 */
 export const crush = (id: number) => id === 143 || id === 145;
+/** 以离最近版边的距离为准，距离不超过 160 时记为版边。 */
 export const zone = (x: number) => (Math.min(x - 40, 1240 - x) <= 160 ? 'corner' : 'mid');
+/** 按动作编号标注回放中的防御姿态。 */
 export const stance = (id: number) =>
   id === 158 ? 'air' : id >= 159 ? 'wrong' : id >= 154 ? 'crouch' : 'stand';
+/** 累加当前姿势到序列结束的帧数，扣除已过时间并计入命中停顿。 */
 export function remaining(data: BattleData, p: PlayerState) {
   const group = data.actionSequences(p.characterId, p.actionId);
   if (group.kind !== 'ok') return 0;
@@ -16,6 +26,7 @@ export function remaining(data: BattleData, p: PlayerState) {
   const poses = ring[p.sequenceId % ring.length].poses;
   return poses.slice(p.poseId).reduce((n, q) => n + q.duration, 0) - p.poseFrame + p.hitstop;
 }
+/** 按动作编号区分结界、跳跃、后撤和各类反击，未归类时返回 null。 */
 export function defenderMove(id: number) {
   if (id >= 220 && id <= 226 && id !== 221) return 'BE';
   if (id >= 208 && id <= 212) return 'HJ';
@@ -40,6 +51,7 @@ const commandSeq: Record<number, number> = {
   572: 10,
   573: 10,
 };
+/** 按席位和句柄定位仍在场的物件，槽位已复用时返回 null。 */
 export const live = (state: BattleState, side: number, handle: number | null) => {
   if (handle === null) return null;
   const obj = state.objectManagers[side].slots[handle & 65535];
@@ -52,6 +64,7 @@ type ActorSource = {
   actionId: number;
   sequenceId: number;
 };
+/** 为双方记录指令、动作、派生物件和防御接触，供回放推进时回填结果。 */
 export function observer(data: BattleData) {
   const rounds: { first: number; last?: number }[] = [];
   type Row = {
@@ -75,7 +88,9 @@ export function observer(data: BattleData) {
       handle: number | null;
       a: number | null;
       start: number | null;
+      /** 标记回放中的防御姿势，供估算防御结束帧。 */
       guard: number;
+      /** 以离最近版边的距离为准，距离不超过 160 时记为版边。 */
       zone: string;
       distance: number | null;
       cover: boolean;
@@ -89,6 +104,7 @@ export function observer(data: BattleData) {
       handle?: number;
       a?: number;
       start?: number;
+      /** 以离最近版边的距离为准，距离不超过 160 时记为版边。 */
       zone?: string;
       distance?: number | null;
       cover?: boolean;
@@ -294,6 +310,7 @@ export function observer(data: BattleData) {
     sides,
     stats,
     rounds,
+    /** 在原地推进前绑定当前战局，供引擎观察点读取。 */
     setState(state: BattleState) {
       current = state;
       if (state.matchState === fighting) {
@@ -301,6 +318,7 @@ export function observer(data: BattleData) {
         r.last = state.frame + 1;
       }
     },
+    /** 在推进完成后补全本帧接触记录的恢复时机。 */
     finalizeFrame(state: BattleState) {
       for (const side of [0, 1]) {
         const s = sides[side],
@@ -324,6 +342,7 @@ export function observer(data: BattleData) {
 }
 // Single-owner stepping. advanceFrame reads the old players' color at 272..275 for afterimages.
 // Preserve those bytes and the memory image sizes. Snapshots passed to independent branches use structuredClone.
+/** 原地推进并返回最终状态，onFrame 返回 false 可提前停下，保留分支需复制状态。 */
 export function walk(
   replay: import('../../battle/types.ts').ParsedReplay,
   data: BattleData,

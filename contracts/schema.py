@@ -1,4 +1,7 @@
-"""Typed Python views of the JSON contracts shared with TypeScript."""
+"""【contracts/ 跨语言契约层】
+把共享 JSON 读成 Python 类型，统一双方计算指纹时的序列化规则。
+网络据此确定输入和动作维度，采集器用指纹核对工作进程的协议。
+"""
 
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ JsonValue: TypeAlias = (
 
 @dataclass(frozen=True, slots=True)
 class ActionContract:
+    """固定宏动作编号、结果码、按键保持节奏和延迟档位，策略输出按表中顺序解释。"""
     schemaVersion: Literal[1]
     macroNames: tuple[str, ...]
     outcomeCodes: Mapping[str, int]
@@ -27,6 +31,7 @@ class ActionContract:
 
 
 class DenseBlockSpec(TypedDict):
+    """用 width 指定连续特征占用的 float32 列数，可附带离散字段名。"""
     kind: Literal["dense"]
     dtype: Literal["float32"]
     width: int
@@ -34,18 +39,21 @@ class DenseBlockSpec(TypedDict):
 
 
 class TokenBlockSpec(TypedDict):
+    """按 tokens 列出的顺序存放 int32 编号，供编码器查嵌入表。"""
     kind: Literal["tokens"]
     dtype: Literal["int32"]
     tokens: list[str]
 
 
 class ValidityMaskSpec(TypedDict):
+    """用一个字节区分有效实体（1）和空槽（0），避免把全零特征误当作空槽。"""
     dtype: Literal["uint8"]
     valid: Literal[1]
     invalid: Literal[0]
 
 
 class EntitySlotSpec(TypedDict):
+    """为同类实体预留 capacity 个槽，每槽包含数值、离散编号和有效位。"""
     kind: Literal["entities"]
     capacity: int
     dense: DenseBlockSpec
@@ -60,12 +68,14 @@ BlockSpec: TypeAlias = DenseBlockSpec | TokenBlockSpec | EntitySlotSpec
 
 @dataclass(frozen=True, slots=True)
 class ObservationContract:
+    """描述可选观测块及其布局，模型配方从 blocks 中按名称选取输入。"""
     schemaVersion: Literal[1]
     layout: str
     blocks: Mapping[str, BlockSpec]
 
 
 class RecurrentSemantics(TypedDict):
+    """约定换回合时是否清零隐藏状态，以及强制动作期间是否继续更新记忆。"""
     resetOnRound: bool
     observeForcedSpan: bool
 
@@ -75,6 +85,7 @@ Observation = TypeVar("Observation")
 
 @dataclass(frozen=True, slots=True)
 class SemiMdpTransition(Generic[Observation]):
+    """记录一次决策跨过的帧数和奖励。非终止时按 gamma^帧数折扣，截断时用末观测估值。"""
     reward: float
     durationFrames: int
     discount: float
@@ -97,12 +108,14 @@ WireEncoding: TypeAlias = Literal[
 
 
 class WireField(TypedDict):
+    """将字段名对应到线上编码，供双方按协议顺序解释字节。"""
     name: str
     encoding: WireEncoding
     description: str
 
 
 class PacketSpec(TypedDict):
+    """规定包的编号、允许的传输方向和负载字段顺序。"""
     id: int
     direction: Literal["bidirectional", "collector-to-worker", "worker-to-collector"]
     fields: list[WireField]
@@ -110,6 +123,7 @@ class PacketSpec(TypedDict):
 
 @dataclass(frozen=True, slots=True)
 class WorkerProtocolContract:
+    """汇总小端包头、握手规则、循环状态约定和每次决策的转移格式。"""
     schemaVersion: Literal[1]
     byteOrder: Literal["little-endian"]
     framing: str
@@ -126,6 +140,7 @@ Contract: TypeAlias = ActionContract | ObservationContract | WorkerProtocolContr
 
 
 def _read_contract(filename: str) -> dict[str, object]:
+    """从契约目录读取 JSON 对象，仅接受整数版本号 1。"""
     document: object = json.loads(Path(__file__).with_name(filename).read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError(f"{filename} must contain a JSON object")
@@ -137,6 +152,7 @@ def _read_contract(filename: str) -> dict[str, object]:
 
 
 def load_action_contract() -> ActionContract:
+    """读取 actions.json，保留宏动作和延迟档位的原始编号顺序。"""
     document = _read_contract("actions.json")
     return ActionContract(
         schemaVersion=1,
@@ -149,6 +165,7 @@ def load_action_contract() -> ActionContract:
 
 
 def load_observation_contract() -> ObservationContract:
+    """读取 observation.json，供布局构建器按块名查找字段宽度和槽数。"""
     document = _read_contract("observation.json")
     return ObservationContract(
         schemaVersion=1,
@@ -158,6 +175,7 @@ def load_observation_contract() -> ObservationContract:
 
 
 def load_worker_protocol_contract() -> WorkerProtocolContract:
+    """读取 worker-protocol.json，将包头和转移字段按协议顺序保存为元组。"""
     document = _read_contract("worker-protocol.json")
     return WorkerProtocolContract(
         schemaVersion=1,
@@ -176,6 +194,7 @@ def load_worker_protocol_contract() -> WorkerProtocolContract:
 
 
 def _json_number(value: int | float) -> str:
+    """按 JavaScript 的双精度与指数格式规范化有限数，统一正负零。"""
     # Match JavaScript's binary64 interpretation and shortest decimal formatting.
     try:
         number = float(value)
@@ -193,10 +212,12 @@ def _json_number(value: int | float) -> str:
 
 
 def _json_string(value: str) -> str:
+    """保留可编码的 Unicode 字符，将孤立代理码转义以便写入 UTF-8。"""
     return json.dumps(value, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _canonical_json(value: JsonValue) -> str:
+    """按 UTF-16 码元递归排列对象键，保留数组顺序，生成无多余空白的 JSON。"""
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -215,14 +236,14 @@ def _canonical_json(value: JsonValue) -> str:
 
 
 def compute_contract_fingerprint(document: Contract | JsonValue) -> str:
-    """Hash compact UTF-8 JSON with object keys sorted by UTF-16 code unit."""
+    """对规范化的 UTF-8 JSON 计算 SHA-256 十六进制指纹，供 Python 和 TypeScript 逐字比对。"""
     if isinstance(document, (ActionContract, ObservationContract, WorkerProtocolContract)):
         document = cast(Mapping[str, JsonValue], asdict(document))
     return hashlib.sha256(_canonical_json(document).encode("utf-8")).hexdigest()
 
 
 def assert_contract_compatible(expected: Contract | str, received: Contract | str) -> None:
-    """Compare two local contracts or a local contract and a peer's hex digest."""
+    """比对契约对象或现成的十六进制指纹，发现差异时抛出含双方摘要的 ValueError。"""
     expected_hash = (
         expected if isinstance(expected, str) else compute_contract_fingerprint(expected)
     )

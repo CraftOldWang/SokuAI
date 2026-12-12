@@ -1,3 +1,8 @@
+/**
+ * 【battle/ 仿真防腐层】让宏规划器从同一帧试走多组候选输入。
+ * 预测树复用相同的按键前缀，向规划器返回完整分支或末帧出招结果。
+ */
+
 import type {
   BattleData,
   BattleObject,
@@ -164,6 +169,7 @@ function forkForecastFrame(
     weather,
   };
 }
+/** 复制预测会改写的容器，共享只读历史记录以降低分支开销。 */
 export function cloneForecastFrame(s: BattleState): BattleState {
   return forkForecastFrame(s, false);
 }
@@ -578,6 +584,7 @@ function normalReceipt(
 }
 
 /** Fighter fields that terminal forecasts retain after dispatch and collision. */
+/** 输入处理和碰撞后保留的本方动作、动画进度与手牌，用于核对出招。 */
 export interface FighterReceipt {
   readonly actionId: number;
   readonly sequenceId: number;
@@ -588,6 +595,7 @@ export interface FighterReceipt {
 }
 
 /** Move locks already computed by the caller for the current fighter profile. */
+/** 调用方预先算好的招式锁定条件，供快速判断能否转招。 */
 export interface ForecastMetadata {
   normalLocks: Readonly<Record<'ground' | 'air', readonly number[]>>;
   moves: ReadonlyMap<number, { moveLock: number; minSpirit?: number }>;
@@ -606,6 +614,7 @@ type Transition<T> = {
 };
 
 /** A full checkpoint. Treat its state as read-only while the session uses it. */
+/** 可继续推演的完整检查点，会话使用期间须保持其状态只读。 */
 export interface ForecastNode {
   readonly state: BattleState;
   /** @internal */
@@ -842,11 +851,13 @@ function createForecastTree(
 }
 
 /** A prefix tree for one fighter. The opposing fighter receives neutral input. */
+/** 为一方缓存输入前缀，对方每帧使用空输入。 */
 export class ForecastSession {
   readonly root: ForecastNode;
   readonly #tree: ReturnType<typeof createForecastTree>;
   readonly #side: Side;
 
+  /** 以当前局面为根，compactReceipts 控制末帧是否只保留精简结果。 */
   constructor(
     state: BattleState,
     side: Side,
@@ -860,26 +871,31 @@ export class ForecastSession {
     this.root = this.#tree.root;
   }
 
+  /** 从指定节点试走一帧，返回可继续分叉的节点。 */
   fork(node: ForecastNode, input: InputWord): ForecastNode {
     return this.#tree.fork(node, input);
   }
 
+  /** 只看末帧本方是否出招或换牌，无需保留后续分支。 */
   receipt(node: ForecastNode, input: InputWord): FighterReceipt {
     const player = this.#tree.receipt(node, input).players[this.#side];
     return 'pennyActive' in player ? player : projectReceipt(player);
   }
 
   /** Begin a detached prefix at a full checkpoint owned by the caller. */
+  /** 从调用方持有的完整等待帧另起一条输入路径。 */
   waitNode(state: BattleState): ForecastNode {
     return this.#tree.waitNode(state);
   }
 
   /** Try the dispatch shortcut for an unambiguous normal or high jump. */
+  /** 尝试直接判定普攻或大跳，返回 undefined 时仍需实际推演。 */
   projectAction(node: ForecastNode, input: InputWord, kind: ProjectedInput): number | undefined {
     return this.#tree.projectAction(node, input, kind);
   }
 
   /** @internal Preserve the Phase 1 macro adapter's existing return shape. */
+  /** 为旧宏接口保留原有的末帧结果结构。 @internal */
   legacyReceipt(node: ForecastNode, input: InputWord): ReceiptFrame {
     return this.#tree.receipt(node, input);
   }
@@ -893,6 +909,7 @@ export {
 } from '../core/advance-frame.mjs';
 
 /** Prepare a detached fighter for a move probe. */
+/** 在分离的预测状态上直接切换动作，供招式探测使用。 */
 export function setForecastAction(state: BattleState, data: BattleData, side: Side, action: number) {
   setAction(frameContext(state, data, {}), state.players[side], action);
 }

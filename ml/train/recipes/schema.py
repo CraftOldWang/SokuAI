@@ -1,3 +1,8 @@
+"""【ml/train/recipes/ 配方层】
+读取并校验训练配置，统一三个算法对字段和数值范围的要求。
+通过网络布局、工作进程协议和采样池检查配置，再交给课程和训练器使用。
+"""
+
 from __future__ import annotations
 
 import json
@@ -16,6 +21,7 @@ TERMS = {"winLoss", "damage", "spiritGuard", "combat"}
 
 @dataclass(frozen=True)
 class Recipe:
+    """一次训练的配置，包含算法、观测块顺序、循环规则、奖励项、抽样权重与优化参数。"""
     schemaVersion: int
     algorithm: Algorithm
     blockIds: tuple[str, ...]
@@ -36,6 +42,10 @@ class Recipe:
 
 
 def parse_recipe(data: object) -> Recipe:
+    """将配置对象校验为 Recipe，schemaVersion 必须是整数 1，仅 optimizer 可省略，默认 adamw。
+
+    核对观测布局、奖励项、循环规则、抽样权重和超参数范围，未知字段也会报错。
+    """
     if isinstance(data, dict):
         data = {"optimizer": "adamw", **data}
     if not isinstance(data, dict) or data.keys() != {f.name for f in fields(Recipe)}:
@@ -92,8 +102,10 @@ def parse_recipe(data: object) -> Recipe:
 
 
 def load_recipe(path: Path) -> Recipe:
+    """从 path 读取 UTF-8 JSON 并执行完整配方校验，便于在启动训练前发现配置错误。"""
     return parse_recipe(json.loads(path.read_text(encoding="utf8")))
 
 
 def starter(algorithm: Algorithm) -> Recipe:
+    """按算法名读取本包随附的 youmu_<算法>_v1.json，并执行与外部配方相同的校验。"""
     return load_recipe(Path(__file__).with_name(f"youmu_{algorithm}_v1.json"))

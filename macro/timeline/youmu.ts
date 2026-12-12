@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】让妖梦规划复用通用指令的预测结果。
+ * 对同一帧和席位缓存世界方向按键与实际等待时长，供执行时重放。
+ */
+
 import type { BattleState, BattleData, Side } from '../../battle/types.ts';
 import { createLazyPlanSession } from '../planner/generic.ts';
 
@@ -9,6 +14,7 @@ type Session = ReturnType<typeof createLazyPlanSession>;
 type CachedPlan = ReturnType<Session['completeMacro']> | null;
 type SideCache = { session: Session; plans: Map<number, CachedPlan> };
 const cache = new WeakMap<BattleState, { frame: number; data: BattleData; sides: SideCache[] }>();
+/** 按宏编号查本帧共享计划，找不到可行方案时也缓存结果。 */
 export function youmuReplayPlan(state: BattleState, side: Side, data: BattleData, macro: number) {
   let entry = cache.get(state);
   if (!entry || entry.frame !== state.frame || entry.data !== data) {

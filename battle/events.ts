@@ -1,3 +1,8 @@
+/**
+ * 【battle/ 仿真防腐层】把引擎记录和前后帧差异整理成战斗事件。
+ * 运行时每步调用，奖励项和观察器据此识别命中、破防与回合结束。
+ */
+
 import type { BattleEvent as EngineEvent, BattleState, PlayerState, Side } from '../types/soku.d.ts';
 import { MATCH_PHASE } from './constants/common.ts';
 import { getTechDirection } from './queries/index.ts';
@@ -5,6 +10,7 @@ import { getTechDirection } from './queries/index.ts';
 type TechDirection = 'forward' | 'back' | 'neutral';
 type RoundOutcome = 'p1_win' | 'p2_win' | 'double_ko' | 'aborted';
 
+/** 上层可按 kind 区分的战斗结果，包含事件涉及的席位。 */
 export type BattleEvent =
   | {
       kind: 'action_changed';
@@ -27,10 +33,12 @@ export type BattleEvent =
   | { kind: 'tech_started'; side: Side; direction: TechDirection }
   | { kind: 'round_ended'; outcome: RoundOutcome; p1Rounds: number; p2Rounds: number };
 
+/** 提取事件所需的最小引擎记录，只保留种类、席位和数值。 */
 export type RawBattleEvent = Pick<EngineEvent, 'kind' | 'side' | 'amount'>;
 type PreviousPlayer = Pick<PlayerState, 'actionId' | 'sequenceId' | 'score'>;
 type CurrentPlayer = PreviousPlayer & Pick<PlayerState, 'roundLost' | 'hp'>;
 
+/** 原地推进前需保留的阶段和双方字段，用于识别本帧变化。 */
 export interface BattleEventState {
   matchState: BattleState['matchState'];
   players: readonly [PreviousPlayer, PreviousPlayer];
@@ -44,6 +52,7 @@ const NO_EVENTS: readonly BattleEvent[] = Object.freeze([]);
 const SIDES = [0, 1] as const;
 
 /** Capture the fields needed before an in-place engine step. Pass a buffer to reuse it. */
+/** 推进前复制比较所需的字段，传入旧缓冲区可避免每帧分配。 */
 export function captureBattleEventState(
   state: BattleEventState,
   buffer?: BattleEventState,
@@ -89,6 +98,7 @@ function getRoundOutcome(previous: BattleEventState, current: CurrentEventState)
 }
 
 /** Translate one frame of native telemetry and observable state transitions. */
+/** 配对引擎标记与接触记录，再结合前后状态补出破防和回合结果。 */
 export function extractBattleEvents(
   previous: BattleEventState,
   current: CurrentEventState,

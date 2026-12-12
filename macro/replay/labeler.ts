@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】用实际输入和仿真分支反推回放里的宏动作。
+ * 角色适配器提供事件识别和执行器，标注器核对时机、动作及手牌结果。
+ */
+
 import type { BattleState, BattleData, PlayerState, Side, PlayerHand } from '../../battle/types.ts';
 import type { MacroExecutor, MacroMasks } from '../../contracts/index.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
@@ -7,16 +12,19 @@ import { DELAY_BUCKETS } from '../vocabulary.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
 type InputStream = { inputWords: ArrayLike<number> };
+/** 双方按帧排列的原始按键流，frameCount 限定可读取范围。 */
 export interface ReplayInputs {
   frameCount: number;
   player1: InputStream;
   player2: InputStream;
 }
+/** 记录实际动作编号和事件类别，macro 为 null 时保留未匹配的事件。 */
 export interface ReplayEvent {
   macro: number | null;
   id: number;
   kind: string;
 }
+/** 注入角色对应的执行器和事件分类器，复用同一套回放匹配流程。 */
 export interface LabelOptions {
   executor: (options: { side: Side; data: BattleData; actionable: boolean }) => MacroExecutor;
   labelEvent: (before: PlayerState, after: PlayerState) => ReplayEvent | null;
@@ -40,12 +48,14 @@ function position(tape: Tape) {
 const LOOKAHEAD = 80;
 const FLY_WORDS = [6, 2, 10, 4, 8, 5, 1, 9];
 const DASH_ATTACK = new Set([40, 41, 42]);
+/** 将飞行中的水平输入按朝向转为前后，组合垂直轴得到相对方向位。 */
 export function flightDirection(p: PlayerState) {
   const { horizontalAxis, verticalAxis } = p.inputData.keyInput;
   const x = Math.sign(horizontalAxis) * p.direction;
   return (x > 0 ? 8 : x < 0 ? 4 : 0) | (verticalAxis > 0 ? 2 : verticalAxis < 0 ? 1 : 0);
 }
 
+/** 将相对飞行方向映射为宏编号，无匹配方向时返回 null。 */
 export function flightMacro(direction: number) {
   const i = FLY_WORDS.indexOf(direction);
   return i < 0 ? null : 13 + i;
@@ -123,6 +133,7 @@ function sameCommit(
   );
 }
 
+/** 按需向前重演并缓存帧，consume 可丢弃已标注的前缀。 */
 export function tapeFor(
   state: BattleState,
   replay: ReplayInputs,
@@ -389,6 +400,7 @@ function matchForcedSpan(
   }
 }
 
+/** 从当前回放位置尝试合法宏及延迟桶，返回匹配结果与帧坐标。 */
 export function inverse(
   tape: Tape,
   side: Side,
@@ -398,6 +410,7 @@ export function inverse(
 ) {
   return { ...position(tape), ...matchDecision(tape, side, data, masks, actionable) };
 }
+/** 沿回放查找下一次可选择的时机，标记中间由游戏强制推进的跨度。 */
 export function forcedSpan(
   tape: Tape,
   side: Side,

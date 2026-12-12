@@ -1,3 +1,8 @@
+/**
+ * 【features/ 观测编码层】在引擎帧、相对按键和各版本模型向量之间转换。
+ * 训练编码与在线推理复用同一套战斗查询、掩码和特征块。
+ */
+
 import type { BattleState, Side, PlayerState, BattleData } from '../battle/types.ts';
 // 链路 3｜把对局状态编码为训练和 JS 推理共用的己方、环境特征。以下索引从 0 起，区间含两端。
 // 妖梦宏 v2 的 self 为 77 维，env 在镜像模式为 71 维、全角色模式为 91 维；v3 为 100+102，v4 为 138+190，v5 为 142+215。
@@ -85,6 +90,7 @@ const DIR9_TO_EGO_BITS = [
   DOWN | LEFT, // 8: DB
 ];
 
+/** 按朝向把屏幕输入拆成相对九方向、六个按钮位和完整 egoWord。 */
 export function encodeEgoAction(rawWord: number, direction: 1 | -1) {
   const egoWord = toEgoWord(rawWord, direction);
   const u = (egoWord & UP) !== 0;
@@ -98,6 +104,7 @@ export function encodeEgoAction(rawWord: number, direction: 1 | -1) {
   return { dir9, buttons6, egoWord };
 }
 
+/** 将相对方向和按钮重新组合，按执行时朝向还原世界输入。 */
 export function decodeEgoAction(dir9: number, buttons6: number, direction: 1 | -1) {
   const dirBits = DIR9_TO_EGO_BITS[dir9] ?? 0;
   const egoWord = dirBits | ((buttons6 & 0x3f) << 4);
@@ -111,6 +118,7 @@ function writeSelfFeatures(self: PlayerState, out: Float32Array) {
   out[18] = (cards[0]?.cost ?? 0) / 5;
 }
 
+/** 编码旧版本方状态，prevEgoWord 应传上一帧已转成相对方向的按键。 */
 export function extractSelfFeatures(state: BattleState, side: Side, prevEgoWord = 0) {
   const out = new Float32Array(SELF_DIM);
   writeSelfFeatures(state.players[side], out);
@@ -120,6 +128,7 @@ export function extractSelfFeatures(state: BattleState, side: Side, prevEgoWord 
   return out;
 }
 
+/** 按本方席位编码旧版对手、天气与场上物件信息。 */
 export function extractEnvFeatures(state: BattleState, side: Side) {
   const self = state.players[side];
   const opp = state.players[1 - side];
@@ -154,6 +163,7 @@ export function extractEnvFeatures(state: BattleState, side: Side) {
   return out;
 }
 
+/** 按本方、对方顺序返回招式 actionId，招内动画分支另由 sequenceId 表示。 */
 export function extractActionIds(state: BattleState, side: Side) {
   return [state.players[side].actionId | 0, state.players[1 - side].actionId | 0];
 }
@@ -174,6 +184,7 @@ function topCardUsable(cards: PlayerState['hand']['cards']) {
   return cards.length > 0 && cards.length >= (cards[0].cost || 1);
 }
 
+/** 计算旧版可选按钮位，同时标记纯受击硬直。 */
 export function extractActionMask(state: BattleState, side: Side) {
   const self = state.players[side];
   const act = self.actionId;
@@ -194,6 +205,7 @@ export function extractActionMask(state: BattleState, side: Side) {
   return { btnMask, isPureHitstun };
 }
 
+/** 低六位存按钮掩码，位 6 单独记录纯受击硬直。 */
 export function encodeActionMaskByte(state: BattleState, side: Side) {
   const { btnMask, isPureHitstun } = extractActionMask(state, side);
   return btnMask | (isPureHitstun ? 0b1000000 : 0);
@@ -209,6 +221,7 @@ function playerTimer(player: PlayerState, offset: number) {
   return player.mem ? readPlayerI16(player, offset) : 0;
 }
 
+/** 按输入是否仍会被引擎接收判断按钮可用性，命中停顿中仍可预输入。 */
 export function extractActionMaskV2(state: BattleState, side: Side) {
   const self = state.players[side];
   // Even frozen inputs update the input manager and command history when a
@@ -218,6 +231,7 @@ export function extractActionMaskV2(state: BattleState, side: Side) {
   return { btnMask, isPureHitstun };
 }
 
+/** 将新版按钮可用位和纯硬直标志合并到一个字节。 */
 export function encodeActionMaskByteV2(state: BattleState, side: Side) {
   const { btnMask, isPureHitstun } = extractActionMaskV2(state, side);
   return btnMask | (isPureHitstun ? 0b1000000 : 0);
@@ -225,6 +239,7 @@ export function encodeActionMaskByteV2(state: BattleState, side: Side) {
 
 // Set bits mark channels with full supervision weight. Other channels can
 // still learn buffered presses and releases under a lower, state-only weight.
+/** 置位的按钮通道按完整权重监督，其余通道仍可低权重学习预输入。 */
 export function extractButtonSupervisionMaskV2(state: BattleState, side: Side) {
   const { btnMask } = extractActionMaskV2(state, side);
   if (!btnMask) return 0;
@@ -291,12 +306,14 @@ function topCardUsableV2(player: PlayerState, state: BattleState) {
   );
 }
 
+/** 为当前本方分配并填充独立的第二版观测向量。 */
 export function extractSelfFeaturesV2(state: BattleState, side: Side) {
   return writeSelfFeaturesV2(state, side, new Float32Array(SELF_DIM_V2));
 }
 
 // self[0–18] 为运动、资源和当前动作，19–28 为取消、动作进度与连段，29–34 为卡牌和防御受击状态。
 // 35–49 是五张手牌各三个值，50–60 为碰撞、无敌计时及高跳取消。宏编码器从 61 起续写。
+/** 把本方特征写入预分配数组，宏布局可从下标 61 继续写。 */
 export function writeSelfFeaturesV2(state: BattleState, side: Side, out: Float32Array) {
   const self = state.players[side];
   const cards = self.hand?.cards ?? [];
@@ -324,6 +341,7 @@ export function writeSelfFeaturesV2(state: BattleState, side: Side, out: Float32
 
 // env[0–13] 为对手相对状态，14–16 为天气，17–36 为最近四个敌方对象；37–44 为对手动作、防御和资源。
 // 45–59 为对手手牌，60–70 为碰撞、计时和取消状态；全角色布局在 71–90 写对手角色独热编码。
+/** 汇总第二版对手、手牌、物件和计时信息并检查数值。 */
 export function extractEnvFeaturesV2(state: BattleState, side: Side) {
   const opp = state.players[1 - side];
   const out = new Float32Array(ENV_DIM_V2);
@@ -531,6 +549,7 @@ function writeProjectileClusters(
   }
 }
 
+/** 从当前姿势到序列末尾累加时长，扣除当前姿势已走过的帧。 */
 export function remainingPoseTicks(data: BattleData, p: PlayerState) {
   const group = data.actionSequences(p.characterId, p.actionId);
   if (group.kind !== 'ok') return 0;
@@ -542,6 +561,7 @@ export function remainingPoseTicks(data: BattleData, p: PlayerState) {
 // 妖梦 v3 起 env[91–101] 为对手墙距、防御姿态、剩余防御时间及相关条件，含 mem[2062] 与偏移 1186 的 i16。
 // v4 的 102–173、174–189 分别容纳六个敌簇和两个己簇；v5 扩为 102–191、192–211。
 // v5 的 212–214 依次标记受击且达到连段上限、倒地或起身、指定技能或符卡动作尚不可取消且无碰撞。
+/** 按模型要求的宽度补入对手状态、弹幕分组和版本专属字段。 */
 export function macroEnvFeatures(state: BattleState, side: Side, width: number, data: BattleData) {
   const base = extractEnvFeaturesV2(state, side);
   if (width === ENV_DIM_V2) return base;

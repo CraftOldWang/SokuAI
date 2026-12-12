@@ -1,3 +1,8 @@
+/**
+ * 【features/ 观测编码层】编码决定宏动作能否衔接的局面信息。
+ * 从技能、空冲和取消窗口提取数值，供通用和妖梦布局复用。
+ */
+
 import type {
   BattleState,
   BattleData,
@@ -29,6 +34,7 @@ function flagAge(
   return Math.min(age, 60) / 60;
 }
 
+/** 按角色技能表步长写入变体和等级，并记录空冲余量、蓄力与取消时机。 */
 export function writeMacroContext(
   result: Float32Array,
   state: BattleState,
@@ -60,6 +66,7 @@ export function writeMacroContext(
 }
 export const macroContext: FeatureBlock = {
   id: 'macro-context',
+  /** 从本方技能和动作阶段填入当前宏所需的附加信息。 */
   write({ state, side, data }, { dense }) {
     writeMacroContext(dense, state, side, data, state.players[side].characterId !== 5);
   },

@@ -1,3 +1,8 @@
+/**
+ * 【ml/train/rewards/ 奖励层】为旧版训练计算压制和防守事件的附加奖励。
+ * 工作端逐帧传入事件，模块按配置系数累计并向行为观察器分摊。
+ */
+
 import type { BattleState, BattleData, EngineEvent, Side } from '../../../battle/types.ts';
 import type { BehaviorObserver } from '../../analyzers/behavior-counters.ts';
 // 链路 4 · legacy 压制奖励。workerShaping 按可配置系数把破防、擦弹、逃脱被抓等事件折算为单步增量。
@@ -15,6 +20,7 @@ import { hasCoverShot } from '../../../macro/mechanics/myon.ts';
 
 // Engine block costs belong to the victim. Hit and counterHit belong to
 // the attacker; hit.actionId is the victim's action before hitstun.
+/** 为指定席位跟踪破防、擦弹和抓逃等结果，用 take 取走本次累计增量。 */
 export function workerShaping(
   side: Side,
   coefficients: Record<string, number> = {},
@@ -111,6 +117,7 @@ export function workerShaping(
   }
   return {
     totals,
+    /** 按事件所属席位记录攻防反馈，供后续分项结算。 */
     event(e: EngineEvent) {
       outcomes.event(e);
       spells.event(e);
@@ -143,15 +150,18 @@ export function workerShaping(
           add('escapeCatch', 1);
       }
     },
+    /** 对比相邻状态更新压制和连携结果，结束时收尾。 */
     frame(before: BattleState, after: BattleState, roundEnd: boolean, terminal = roundEnd) {
       outcomes.frame(before, after, terminal);
       spells.frame(before, after, terminal);
       links?.frame(before, after, terminal);
       if (terminal) grazed.clear();
     },
+    /** 在采样结束时结清仍在跟踪的符卡窗口。 */
     finishEpisode() {
       if (coefficients.rawAttackSpell) spells.finish();
     },
+    /** 结算待处理的防御项并取走本步累计的奖励增量。 */
     take() {
       if (pendingBlock) add('block', 1);
       pendingBlock = false;
@@ -182,9 +192,11 @@ function pressureLinks(
     priorBlock: { frame: number; gap: boolean } | undefined;
   const special = (id: number) => id === 510 || id === 511;
   return {
+    /** 按事件所属席位记录攻防反馈，供后续分项结算。 */
     event(e: EngineEvent) {
       events.push(e);
     },
+    /** 对比相邻状态更新压制和连携结果，结束时收尾。 */
     frame(before: BattleState, after: BattleState, terminal: boolean) {
       const p = after.players[side],
         q = after.players[1 - side];

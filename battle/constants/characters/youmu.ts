@@ -1,4 +1,10 @@
+/**
+ * 【battle/ 仿真防腐层】集中列出妖梦专属动作、技能卡、符卡和物件编号。
+ * 宏规划和特征提取用这些名字识别引擎中的妖梦状态。
+ */
+
 /** Normal attacks and shots used by the Youmu macro vocabulary and analysis. */
+/** 妖梦普攻和射击的动作编号，供宏规划与招式分析共用。 */
 export const YOUMU_ACTION_ID = {
   CLOSE_5A: 300,
   FAR_5A: 301,
@@ -32,6 +38,7 @@ export const YOUMU_ACTION_ID = {
 } as const;
 
 /** Each pair gives the ground B and C actions. 236B's default skill has only one variant. */
+/** 每对编号依次对应地面 B 和 C，默认 236B 只有一种变体。 */
 export const YOUMU_SKILL_ACTION = {
   M236: { DEFAULT: { B: 500 }, ALT_1: { B: 505, C: 506 }, ALT_2: { B: 510, C: 511 } },
   M623: { DEFAULT: { B: 520, C: 521 }, ALT_1: { B: 525, C: 526 }, ALT_2: { B: 530, C: 531 } },
@@ -63,6 +70,7 @@ export const YOUMU_SKILL_CARD_ID = {
 } as const;
 
 /** Card ID in the deck and the action ID observed on activation. */
+/** 把牌组内的卡号对应到实际发动后的动作编号。 */
 export const YOUMU_SPELL = {
   PRESENT_WORLD_SLASH: { cardId: 200, actionId: 600 },
   MEDITATION_SLASH: { cardId: 201, actionId: 601 },

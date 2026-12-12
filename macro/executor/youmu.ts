@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】跟踪妖梦指令、蓄力、飞行和换牌的实际执行过程。
+ * 读取规划器的输入方案，每帧结合冻结、转向和动作反馈决定按键。
+ */
+
 import type { BattleState, Side } from '../../battle/types.ts';
 import type { MacroExecutor, MacroState, DelayBucket } from '../../contracts/index.ts';
 import { byte, freeze, chargeButton, meaningfulCharge } from '../mechanics/youmu.ts';
@@ -77,6 +82,7 @@ const EMPTY_OUTCOME: Required<MacroState> = {
   interruptReason: null,
 };
 
+/** 建立本方执行器，延迟按有效帧计，elapsedFrames 包括停顿，出键后仍要确认招式生效。 */
 export function createYoumuMacroExecutor({
   side,
   holdCadence = DEFAULT_HOLD_CADENCE,
@@ -230,6 +236,7 @@ export function createYoumuMacroExecutor({
   }
 
   // Accept an offset in active frames. Use DELAY_BUCKETS[index] for a mask bit.
+  /** delayBucket 传入桶对应的有效帧数，冻结帧只计入实际经过时间。 */
   function startMacro(state: BattleState, macroId: number, delayBucket: DelayBucket = 0) {
     sync(state);
     const bucket = DELAY_BUCKETS.indexOf(delayBucket);
@@ -291,6 +298,7 @@ export function createYoumuMacroExecutor({
     emitted = undefined;
   }
 
+  /** 按实际朝向和动作进度输出下一帧按键，临近触发时重新检查指令。 */
   function nextWord(state: BattleState) {
     sync(state);
     if (state === emitted) return word;
@@ -394,12 +402,14 @@ export function createYoumuMacroExecutor({
   }
 
   return {
+    /** 先用当前帧结算旧计划，战斗中且已空闲时才需要检查下一决策。 */
     needsDecision(state: BattleState) {
       sync(state);
       return plan === null && state.matchState === fighting;
     },
     startMacro,
     nextWord,
+    /** 将执行中、成功、中断或无效映射为契约中的结果编号。 */
     outcomeCode() {
       if (plan) return MACRO_OUTCOME.pending;
       const reason = outcome.interruptReason;
@@ -407,6 +417,7 @@ export function createYoumuMacroExecutor({
         return MACRO_OUTCOME.interrupted;
       return outcome.committed ? MACRO_OUTCOME.completed : MACRO_OUTCOME.invalid;
     },
+    /** 执行中返回当前宏和已过帧数，空闲时返回最近一次结算状态。 */
     status() {
       return plan
         ? {
@@ -420,6 +431,7 @@ export function createYoumuMacroExecutor({
           }
         : { ...outcome };
     },
+    /** 只看上一次已经结束的宏，便于在新宏执行中读取旧结果。 */
     lastOutcome() {
       return { ...outcome };
     },

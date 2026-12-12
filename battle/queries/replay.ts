@@ -1,3 +1,8 @@
+/**
+ * 【battle/ 仿真防腐层】为回放复建和受控开局提供具名引擎操作。
+ * 分析器和场景工具据此初始化战局、设置动作和读取物件。
+ */
+
 // Replay reconstruction and controlled-state fixtures.
 export {
   Ha as fighting,

@@ -1,3 +1,8 @@
+"""【ml/rollout/ 批量采集层】
+将各分片的观测分小批送入策略，先发出所有动作，再按环境顺序收回结果。
+从工作进程取得奖励和帧数，为训练器准备旧策略概率、估值和隐藏状态。
+"""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -17,13 +22,15 @@ from .workers import Worker, WorkerClient
 
 @dataclass
 class Shard:
-    """One independently pipelined worker and its reset observations."""
+    """一个工作进程及其按环境编号保存的当前观测，字典顺序决定隐藏状态的行序。"""
 
     worker: Worker
     observations: dict[int, Observation]
 
 
 class RolloutCollector:
+    """协调多个分片的推理和收发，跨多次 collect 调用保留每个环境的记忆。"""
+
     def __init__(
         self,
         model: Policy,
@@ -34,6 +41,7 @@ class RolloutCollector:
         sink: MetricSink | None = None,
         timer: CudaEventTimer | None = None,
     ):
+        """检查分片独占工作进程及客户端布局与循环约定。gamma 是逐帧折扣，micro_batch 限制单次推理行数。"""
         if (
             not shards
             or any(not s.observations for s in shards)
@@ -59,6 +67,11 @@ class RolloutCollector:
 
     @torch.no_grad()
     def collect(self, steps: int) -> TransitionBatch:
+        """每个环境采集 steps 次决策，保存动作前的隐藏状态和采样时的联合对数概率。
+
+        真正终止时下一状态价值为零，截断时用重置前的 final_obs 估值，两者都清空后续记忆。
+        每步轮询 GPU 耗时，批次结束时同步回收剩余样本。
+        """
         if steps < 1:
             raise ValueError("Expected positive rollout length")
         device = self.hidden.device
@@ -66,6 +79,7 @@ class RolloutCollector:
         finals: list[Observation | None] = []
 
         def add(key: str, value: Tensor) -> None:
+            """按采集顺序暂存同名张量，保留之后拼接各小批所需的行序。"""
             history.setdefault(key, []).append(value)
 
         mask_layout: tuple[int, int] | None = None
@@ -151,9 +165,11 @@ class RolloutCollector:
                 self.sink.observe("rollout.cuda_ms", reading)
 
         def flat(name: str) -> Tensor:
+            """合并同一字段的所有小批，按时间在外、环境在内排列各行。"""
             return torch.cat(history[name])
 
         def scalar(name: str) -> Tensor:
+            """把逐行标量恢复为 [决策步, 环境]，便于沿时间倒推优势。"""
             return flat(name).view(steps, -1)
 
         self.sink.increment("rollout.decisions", steps * len(self.hidden))

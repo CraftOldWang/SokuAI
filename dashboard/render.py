@@ -1,5 +1,7 @@
-# 链路 4 · 静态训练报告。render_dashboard 将 PPO 指标与可选的 Lua 评估渲染为独立 HTML，可内嵌多次训练结果供切换。
-"""Render training metrics and optional Lua arena benchmarks into a standalone HTML file."""
+"""【dashboard/ 独立看板应用】
+合并训练快照与增量日志，把更新曲线和可选对战评估渲染成独立 HTML。
+命令行可导出多次训练供切换，实时服务也复用这里的读取器和页面模板。
+"""
 
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ Record = dict[str, Any]
 
 
 def read_json(path: Path) -> Record:
+    """读取可带 BOM 的 UTF-8 JSON 对象，把 NaN 和无穷大常量转成空值供页面展示。"""
     result = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=lambda _: None)
 
     if not isinstance(result, dict):
@@ -25,10 +28,12 @@ def read_json(path: Path) -> Record:
 
 
 def read_report(directory: Path) -> Record:
+    """按步号合并 updates.jsonl 和 report.json，同一步以快照为准，允许日志末行尚未写完。"""
     rows: dict[int, Record] = {}
     algorithm: str | None = None
 
     def ingest(report: object) -> None:
+        """校验报告版本、算法一致性和指标有限性，将 step 转为图表使用的 update。"""
         nonlocal algorithm
         if not isinstance(report, dict) or report.get("schemaVersion") != 1:
             raise ValueError("Unsupported training report version")
@@ -66,6 +71,7 @@ def read_report(directory: Path) -> Record:
 
 
 def read_metrics(path: Path) -> Record:
+    """统一读取运行目录、新版报告或旧版指标文件。旧版按快照最后一步补齐日志并更新耗时。"""
     if path.is_dir():
         return read_report(path)
     if path.name in ("updates.jsonl", "report.json"):
@@ -120,12 +126,14 @@ def read_metrics(path: Path) -> Record:
 
 
 def display(value: float | None, percent: bool = False) -> str:
+    """将指标格式化为六位有效数字或两位小数的百分比，用破折号区分缺失值和零。"""
     if value is None:
         return "—"
     return f"{value:.2%}" if percent else f"{value:,.6g}"
 
 
 def display_elapsed(seconds: float | None) -> str:
+    """将秒数四舍五入后拆成时、分、秒，省略不需要的高位单位。"""
     if seconds is None:
         return "—"
     minutes, seconds = divmod(round(seconds), 60)
@@ -138,6 +146,7 @@ def display_elapsed(seconds: float | None) -> str:
 
 
 def training_timing(metrics: Record) -> tuple[float | None, float | None, float | None]:
+    """依次计算总耗时、平均每步耗时和有效更新耗时之和，单位为秒。缺少总耗时时用更新耗时之和估算。"""
     updates = metrics["updates"]
     durations = [row.get("updateSec") for row in updates]
     durations = [
@@ -157,10 +166,12 @@ def training_timing(metrics: Record) -> tuple[float | None, float | None, float 
 
 
 def timing_labels(elapsed: float | None, average: float | None) -> tuple[str, str]:
+    """将总秒数和平均每步秒数排成两条卡片标签，缺失项显示破折号。"""
     return display_elapsed(elapsed), f"{average:.1f}s/u" if average is not None else "—"
 
 
 def summary_cards(metrics: Record) -> str:
+    """用最新一步指标和全程统计生成摘要卡片 HTML，按报告中实际提供的字段选择展示项。"""
     updates = metrics["updates"]
     latest = updates[-1] if updates else {}
     fps = [row["fps"] for row in updates if row.get("fps") is not None]
@@ -266,10 +277,12 @@ def summary_cards(metrics: Record) -> str:
 
 
 def benchmark_table(evaluations: dict[str, Record]) -> str:
+    """按模型分列展示对战胜场、伤害和按键频率，仅在有数据时加入可选指标行。"""
     if not evaluations:
         return '<p class="muted">No arena evaluation files found.</p>'
 
     def wins(result: Record) -> str:
+        """有总场次时并列展示胜场和总场次，否则只格式化胜场数。"""
         count, matches = result.get("wins"), result.get("matches")
         return (
             f"{count} / {matches}" if count is not None and matches is not None else display(count)
@@ -314,6 +327,7 @@ def benchmark_table(evaluations: dict[str, Record]) -> str:
 
 
 def bo3_benchmark(evaluation_dir: Path) -> str:
+    """从评估目录的 JSON 中筛选三局两胜记录，按模型与对手整理成对战表格。"""
     results = [read_json(path) for path in sorted(evaluation_dir.glob("*.json"))]
     show_iku_4a = any(
         result.get("mode") == "bo3" and "iku4aStartsPer1kFightingFrames" in result
@@ -904,17 +918,20 @@ renderCharts(initial.updates, initial.baseline, initial.arch);
 
 
 def make_page(**sections: str) -> str:
+    """按模板中的占位标记填入具名页面片段，未提供的区域留空。"""
     return "".join(
         sections.get(part, "") if index % 2 else part for index, part in enumerate(PAGE.split("@@"))
     )
 
 
 def chart_data_json(chart_data: object) -> str:
+    """将图表数据编码为 JSON，拒绝非有限数并转义小于号，避免字符串提前结束脚本标签。"""
     # Escape HTML's script boundary even when it appears inside a JSON string.
     return json.dumps(chart_data, allow_nan=False).replace("<", "\\u003c")
 
 
 def dashboard_run(tag: str, models_dir: Path, metrics_path: Path | None = None) -> Record:
+    """把一次训练整理成曲线、摘要卡和评估区块，旧版行为克隆报告用 epoch 作为横轴。"""
     if metrics_path is None and any(
         (models_dir / n).is_file() for n in ("updates.jsonl", "report.json")
     ):
@@ -995,6 +1012,10 @@ def render_dashboard(
     published_models: Sequence[Path] = (),
     out_dir: Path | None = None,
 ) -> str:
+    """生成完整 HTML 字符串，可嵌入其他训练供切换，并按 out_dir 计算模型下载链接。
+
+    额外训练名须唯一，发布的每个模型都要有配套的 JSON 和二进制文件。
+    """
     run = dashboard_run(tag, models_dir, metrics_path)
     controls, extra_script = "", ""
     if additional_metrics:
@@ -1055,6 +1076,7 @@ def render_dashboard(
 
 
 def main() -> None:
+    """从命令行确定指标来源、标签和输出路径，将独立看板写入 HTML 文件。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag")
     parser.add_argument("--models-dir", type=Path)

@@ -1,3 +1,8 @@
+/**
+ * 【env/ 对局编排层】为训练逐局抽取对手与起始场景。
+ * 采样端提供种子和候选池，场景层负责读取并恢复所选快照。
+ */
+
 // 链路 4 · worker 的开局采样器。将 reset 配置解析成对手和可选快照；种子与用途名共同派生随机流。
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -17,6 +22,7 @@ interface OpponentConfig {
   modelPath?: string;
   name?: string;
 }
+/** 把对手范围、专项池和可复现的固定索引放在同一份采样配置中。 */
 export interface SamplingConfig extends OpponentConfig {
   seed: number;
   opponent?: OpponentConfig;
@@ -36,6 +42,7 @@ export interface SamplingConfig extends OpponentConfig {
 type Pool = Pick<SnapshotPool, 'groups' | 'format' | 'at' | 'sample' | 'opponentModel'>;
 type Loader = (path: string, options: PoolOptions & { grpo?: boolean }) => Promise<Pool>;
 // Adjacent rollout seeds should sample unrelated first draws from xorshift.
+/** 从种子和用途名称派生独立随机流，让不同抽样步骤互不挤占序列。 */
 export function episodeRng(seed: number, stream: string) {
   return makeRng(
     createHash('sha256')
@@ -45,6 +52,7 @@ export function episodeRng(seed: number, stream: string) {
   );
 }
 
+/** 创建带池缓存的异步抽样器，mirrorOnly 限制默认角色范围。 */
 export function createEpisodeSampler(
   mirrorOnly: boolean,
   generic = false,

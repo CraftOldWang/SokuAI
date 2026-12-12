@@ -1,3 +1,9 @@
+/**
+ * 【agents/neural/ 神经策略层】集中处理可复现的随机选择。
+ * 脚本和神经策略传入种子或随机源，采样时按掩码排除非法项。
+ */
+
+/** 相同种子和调用顺序产生相同的随机序列。 */
 export function makeRng(seed: number) {
   let s = seed >>> 0 || 1;
   return () => {
@@ -8,6 +14,7 @@ export function makeRng(seed: number) {
   };
 }
 
+/** 仅在允许的下标中采样，温度非正时取最高分，空掩码会报错。 */
 export function sampleMasked(
   logits: ArrayLike<number>,
   allowed: (index: number) => boolean,

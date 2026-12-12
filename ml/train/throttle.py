@@ -1,5 +1,7 @@
-# 链路 4 · 训练资源控制。根据参数设置进程优先级、PyTorch 线程数和 CUDA 显存比例，并为训练循环提供可配置的休眠。
-"""Optional process limits and synchronized idle time for shared GPUs."""
+"""【ml/train/ 训练资源控制层】
+为命令行训练提供进程优先级、线程数、显存占比和休眠选项。
+入口解析参数后应用限制，训练循环可在批次间等待设备空闲。
+"""
 
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ WINDOWS_PRIORITY_FLAGS = {"below_normal": 0x00004000, "idle": 0x00000040}
 
 
 def nonnegative(value: str) -> float:
+    """将命令行参数解析为有限的非负数，允许用零关闭休眠。"""
     number = float(value)
     if not math.isfinite(number) or number < 0:
         raise argparse.ArgumentTypeError("expected a finite nonnegative number")
@@ -22,6 +25,7 @@ def nonnegative(value: str) -> float:
 
 
 def fraction(value: str) -> float:
+    """校验显存占比在 (0, 1] 内，按小数填写，例如 0.5 表示一半。"""
     number = float(value)
     if not 0 < number <= 1:
         raise argparse.ArgumentTypeError("expected a fraction in (0, 1]")
@@ -29,6 +33,7 @@ def fraction(value: str) -> float:
 
 
 def add_limits(parser: argparse.ArgumentParser, positive_int: Callable[[str], int]) -> None:
+    """为训练命令注册三项资源限制，线程数沿用调用方的正整数校验器。"""
     parser.add_argument(
         "--gpu-mem-fraction",
         type=fraction,
@@ -46,10 +51,12 @@ def add_limits(parser: argparse.ArgumentParser, positive_int: Callable[[str], in
 
 
 def subprocess_priority_flags(args: argparse.Namespace) -> int:
+    """将优先级选项转换为 Windows 子进程创建标志，默认优先级或其他系统使用 0。"""
     return WINDOWS_PRIORITY_FLAGS.get(args.process_priority, 0) if os.name == "nt" else 0
 
 
 def apply_limits(args: argparse.Namespace, device: torch.device) -> None:
+    """按需降低当前进程优先级、限制 PyTorch 线程数，使用 CUDA 时还可限制分配器显存占比。"""
     if args.process_priority != "normal":
         if os.name == "nt":
             import ctypes
@@ -75,6 +82,7 @@ def apply_limits(args: argparse.Namespace, device: torch.device) -> None:
 
 
 def idle(seconds: float, device: torch.device) -> None:
+    """在 CUDA 上先等已排队的工作完成再休眠 seconds 秒，传零时跳过同步和休眠。"""
     if seconds:
         # CUDA 先同步再休眠，使这段时间在先前排队的 GPU 工作完成后才开始计算。
         if device.type == "cuda":

@@ -1,3 +1,8 @@
+/**
+ * 【agents/lua/ 脚本玩家层】按难度加载本地妖梦脚本。
+ * 对手工厂提供难度和脚本位置，Lua 驱动负责实际出招。
+ */
+
 // 链路 1｜loadYoumuDriver 将本地妖梦脚本交给 Lua 运行时，按阵营、种子和难度创建对战驱动。
 import { readdir, readFile } from 'node:fs/promises';
 import { createDriver, LuaFrameAgent, type ScriptBundle } from './driver.ts';
@@ -20,12 +25,14 @@ async function loadScripts(scripts = new URL('youmu/', battleRoot)): Promise<Scr
   );
   return { ...manifest, files };
 }
+/** 从脚本清单装配指定席位的驱动，可指定种子和难度。 */
 export async function loadYoumuDriver(
   data: BattleData,
   { scripts, seed, difficulty, side }: YoumuOptions & { side: Side },
 ) {
   return createDriver(await loadScripts(scripts), { data, seed, difficulty, side });
 }
+/** 预读脚本并返回逐帧玩家，每局用环境给出的参数初始化。 */
 export async function createYoumuAgent(difficulty: YoumuDifficulty = 'normal', scripts?: URL) {
   const bundle = await loadScripts(scripts);
   return new LuaFrameAgent('local-youmu-' + difficulty, ({ data, seed, side }) =>

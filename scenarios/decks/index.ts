@@ -1,3 +1,8 @@
+/**
+ * 【scenarios/ 场景层】为训练、对战和回放场景分配双方卡组。
+ * 结合角色目录、脚本预设和显式覆盖项选牌，再交给仿真初始化。
+ */
+
 import type { BattleState, BattleData } from '../../battle/types.ts';
 import { advance, initializeReplay } from '../../battle/engine.ts';
 import { type AdvanceOptions, replayStepper } from '../../battle/forecast/index.ts';
@@ -19,13 +24,16 @@ export const DEFAULT_DECKS = [
 export * from './catalog.ts';
 
 const godProfileSlots = 4;
+/** 优先采用角色主流卡组，缺失时按四个 God 槽位轮选。 */
 export function mainstreamDeck(data: BattleData, char: number, index = 0) {
   return hasMainstreamOpponentDeck(char)
     ? getMainstreamOpponentDeck(char, index)
     : godDeck(data, char, index % godProfileSlots);
 }
 
+/** 可传预设槽号，或用数组、CSV、JSON 指定二十张牌。 */
 export type DeckOverride = number | string | number[];
+/** 分别配置双方牌表和预设编号，可启用现代目录。 */
 export interface DeckConfig {
   p1Deck?: DeckOverride;
   p2Deck?: DeckOverride;
@@ -34,11 +42,14 @@ export interface DeckConfig {
   modernDecks?: boolean;
 }
 type Opponent = { char?: number; humanBC?: boolean; type?: string; defaultDeck?: number };
+/** 决定未显式指定卡组时使用哪个目录或空牌组。 */
 export type DeckPolicy = 'default' | 'mainstream' | 'modern' | 'god' | 'empty';
+/** 角色按 P1、P2 排列，与各自的覆盖配置一一对应。 */
 export interface ScenarioSpec extends DeckConfig {
   deckPolicy: DeckPolicy;
   characters: readonly [number, number];
 }
+/** 按席位先应用显式配置，再按场景策略选牌，随机源用于挑选候选。 */
 export function selectDecks(data: BattleData, spec: ScenarioSpec, rng: () => number = () => 0) {
   return spec.characters.map((char, i) => {
     const override = i ? (spec.p2Deck ?? spec.p2DeckId) : (spec.p1Deck ?? spec.p1DeckId);
@@ -59,6 +70,7 @@ export function selectDecks(data: BattleData, spec: ScenarioSpec, rng: () => num
     }
   });
 }
+/** 根据训练角色、对手来源和配置生成双方牌表，用传入随机源复现选择。 */
 export function trainingDecks(
   data: BattleData,
   policy: DeckPolicy,
@@ -141,6 +153,7 @@ function explicitDeck(data: BattleData, value: DeckOverride, char: number): numb
 
 // A replay snapshot can have already paid/discarded cards. Every visible card
 // must still fit in the original audited 20-card deck, in its original seat.
+/** 按原席位核对可见牌及数量，允许开局前已经消耗或丢弃部分牌。 */
 export function verifySnapshotDecks(data: BattleData, state: BattleState, decks: number[][]) {
   if (!Array.isArray(decks) || decks.length !== 2)
     throw Error('Expected the original decks for both snapshot seats');
@@ -167,6 +180,7 @@ function defaultOpponentDeck(data: BattleData, char: number) {
   return hasMainstreamOpponentDeck(char) ? getMainstreamOpponentDeck(char) : godDeck(data, char);
 }
 
+/** 结合策略、脚本或神经对手角色选择对战牌表，并应用双方覆盖项。 */
 export function evaluationDecks(
   data: BattleData,
   policy: {
@@ -204,6 +218,7 @@ export function evaluationDecks(
   return decks;
 }
 
+/** 带指定卡组建局并推进到可操作的战斗阶段，未能进入战斗时抛错。 */
 export function startYoumuDeckMatch(
   data: BattleData,
   seed: number,

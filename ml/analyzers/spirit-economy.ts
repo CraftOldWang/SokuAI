@@ -1,3 +1,8 @@
+/**
+ * 【ml/analyzers/ 对局分析层】统计低灵力、飞行消耗和自身破防情况。
+ * 既可跟随回放原地推进，也可接收环境帧事件汇总整局资源使用。
+ */
+
 import type { BattleState, EngineEvent, Side } from '../../battle/types.ts';
 import type { BattleObserver, ObserverFrame } from './observer.ts';
 import type { BattleEvent } from '../../battle/events.ts';
@@ -14,6 +19,7 @@ function spiritCounters() {
   };
 }
 
+/** 对指定席位在推进前记录灵力和动作，推进后计算跨飞行边界的消耗。 */
 export function spiritObserver(sides: readonly Side[]) {
   const counts = spiritCounters();
   // Replay playback mutates the players in place. Remember only the two
@@ -23,6 +29,7 @@ export function spiritObserver(sides: readonly Side[]) {
 
   return {
     counts,
+    /** 在原地推进前保存灵力与动作，统计战斗帧中的低灵和飞行占比所需次数。 */
     before(state: BattleState) {
       active = state.matchState === fighting;
       if (!active) return;
@@ -36,6 +43,7 @@ export function spiritObserver(sides: readonly Side[]) {
         counts.flightFrames += Number(actionId === 214);
       }
     },
+    /** 只要前后任一帧处于飞行，就把本帧灵力净减少计入飞行消耗。 */
     after(state: BattleState) {
       if (!active) return;
       for (const prior of tracked) {
@@ -45,6 +53,7 @@ export function spiritObserver(sides: readonly Side[]) {
         }
       }
     },
+    /** 统计所选席位在战斗阶段遭受的破防。 */
     event(event: EngineEvent) {
       if (active && event.kind === 'guardCrush' && sides.includes(event.side)) {
         counts.selfGuardCrushes++;
@@ -53,6 +62,7 @@ export function spiritObserver(sides: readonly Side[]) {
   };
 }
 
+/** 先合并各场帧数再算占比，分母为零时对应统计返回 null。 */
 export function spiritSummary(matches: ReturnType<typeof spiritCounters>[]) {
   const totals = spiritCounters();
   const fields = Object.keys(totals) as (keyof typeof totals)[];
@@ -69,20 +79,24 @@ export function spiritSummary(matches: ReturnType<typeof spiritCounters>[]) {
   };
 }
 
+/** 从单方视角合并飞行消耗、破防次数和防御耗灵。 */
 export class SpiritEconomy implements BattleObserver<
   ReturnType<typeof spiritCounters> & { blockedCost: number }
 > {
   readonly side: Side;
   private tracker: ReturnType<typeof spiritObserver>;
   private blockedCost = 0;
+  /** 选定要统计灵力变化的席位。 */
   constructor(side: Side = 0) {
     this.side = side;
     this.tracker = spiritObserver([side]);
   }
+  /** 重建逐帧跟踪器并清空累计防御消耗。 */
   reset() {
     this.tracker = spiritObserver([this.side]);
     this.blockedCost = 0;
   }
+  /** 从事件累计防御成本，提供前后帧时还可计算飞行资源变化。 */
   observe(events: readonly BattleEvent[], frame?: ObserverFrame) {
     if (frame) {
       this.tracker.before(frame.before.state);
@@ -94,6 +108,7 @@ export class SpiritEconomy implements BattleObserver<
         this.tracker.counts.selfGuardCrushes++;
     }
   }
+  /** 输出本方资源计数并附上累计防御成本。 */
   summary() {
     return { ...this.tracker.counts, blockedCost: this.blockedCost };
   }

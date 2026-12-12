@@ -1,3 +1,8 @@
+/**
+ * 【scenarios/ 场景层】核对训练快照来自哪些回放、合成练习或自对弈。
+ * 快照池加载时比对独立摘要和分区清单，筛除来源冲突的记录。
+ */
+
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -15,14 +20,17 @@ import {
 import { remiliaCategories } from '../drills/index.ts';
 
 import assert from 'node:assert/strict';
+/** 对原始字节或文本计算十六进制 SHA-256，供文件身份比对。 */
 export function sha256(bytes: Uint8Array | string) {
   return createHash('sha256').update(bytes).digest('hex');
 }
+/** 整池字节匹配外部审计摘要才标记 independently_audited，未提供摘要返回 unverified。 */
 export function checkPoolProvenance(bytes: Uint8Array, verifiedSha256?: string) {
   if (verifiedSha256 === undefined) return 'unverified' as const;
   if (sha256(bytes) !== verifiedSha256) throw Error('Verified training pool SHA-256 mismatch');
   return 'independently_audited' as const;
 }
+/** 优先校验显式 sourceType，旧记录按类别推断生成方式，整池可信度另看 provenance。 */
 export function snapshotSource(row: LegacyKey): SourceType {
   if (row.sourceType !== undefined) {
     if (!sourceTypes.includes(row.sourceType)) throw Error('Invalid snapshot sourceType');
@@ -34,10 +42,12 @@ export function snapshotSource(row: LegacyKey): SourceType {
     ? 'synthetic_drill'
     : 'human_replay';
 }
+/** 用回放摘要、席位、回合与帧号定位同一回放中的唯一观察点。 */
 export function replayIdentity(row: LegacyKey) {
   if (!row.sha256 || !/^[0-9a-f]{64}$/.test(row.sha256)) throw Error('Invalid replay SHA-256');
   return [row.sha256, row.side, row.round, row.frame].join('/');
 }
+/** 检查对局组、回放标识或内容摘要是否任一命中排除集合。 */
 export function overlaps(
   row: { id?: string; replay?: string; set: string | number; sha256?: string },
   split: Guard,
@@ -48,12 +58,14 @@ export function overlaps(
     split.hashes.has(row.sha256 ?? '')
   );
 }
+/** 统一文件 URL 和本地路径，拒绝直接指向受保护回放目录的输入。 */
 export function inputPath(path: string | URL) {
   const absolute = resolve(path instanceof URL ? fileURLToPath(path) : path);
   if (/(?:^|[\\/])benchmarks[\\/]held-out(?:[\\/]|$)/i.test(absolute))
     throw Error('Protected path. Supply an independent exclusion manifest');
   return absolute;
 }
+/** 先检查输入路径，再以 UTF-8 读取并解析清单。 */
 export async function readJson<T>(path: string | URL): Promise<T> {
   return JSON.parse(await readFile(inputPath(path), 'utf8'));
 }
@@ -66,6 +78,7 @@ const partitionFile = (name: string) =>
 export const manifestPath = partitionDir
   ? partitionFile('manifest.json')
   : new URL('../../data/web-collect-rep/soku-top10-high/manifest.json', import.meta.url);
+/** 将允许的排除清单名解析到独立分区目录。 */
 export function exclusionPath(
   name:
     'pressure-benchmark-baseline.json' | 'held-out-replays.json' | 'combo-benchmark-baseline.json',
@@ -83,6 +96,7 @@ export const rivalTags = [
   '236b_gap',
 ];
 
+/** 交叉核对回放清单和压制基线，返回可用行、排除集合及逐行检查函数。 */
 export async function readPartition(
   source: string | URL = manifestPath,
   benchmark: string | URL = baselinePath,
@@ -136,6 +150,7 @@ export async function readPartition(
   };
 }
 
+/** 整理需排除的对局组、回放编号及文件大小，先确认记录数和大小有效。 */
 export async function readBenchmarkExclusions() {
   const { sets, heldIds, heldRows } = await readPartition();
   if (
@@ -148,6 +163,7 @@ export async function readBenchmarkExclusions() {
   return { sets, heldIds, heldSizes };
 }
 
+/** 从独立清单装配同时覆盖压制与连段基线的回放索引。 */
 export async function protectedReplayIndex() {
   return createReplayIndex({
     manifest: await readJson<ReplaySources['manifest']>(manifestPath),
@@ -157,6 +173,7 @@ export async function protectedReplayIndex() {
     replayRoot: fileURLToPath(new URL('.', manifestPath)),
   });
 }
+/** 根据传入清单建立候选索引，按需读取合格回放并核验内容。 */
 export function createReplayIndex({ manifest, pressure, pins, combo, replayRoot }: ReplaySources) {
   const pressureSets = new Set(pressure.snapshots.map((row) => String(row.set)));
   const rows = new Map(manifest.replays.map((row) => [row.id, row]));
@@ -237,6 +254,7 @@ export function createReplayIndex({ manifest, pressure, pins, combo, replayRoot 
   return { rows, eligible, read, reads, verify };
 }
 
+/** 按来源和训练标签核验 GRPO 快照，返回审计统计。 */
 export async function verifyGrpoRows(
   rows: LegacyKey[],
   index?: ReturnType<typeof createReplayIndex>,
@@ -298,6 +316,7 @@ export async function verifyGrpoRows(
   return audit;
 }
 
+/** 逐行核对压制池的回放摘要或合成种子，自对弈记录要求整池独立审计。 */
 export async function verifyPressureRows(rows: LegacyRow[]) {
   const split = await readPartition();
   const source = new Map(split.rows.map((row) => [row.id, row]));

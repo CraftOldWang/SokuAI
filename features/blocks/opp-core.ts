@@ -1,6 +1,12 @@
+/**
+ * 【features/ 观测编码层】从本方视角编码对手状态。
+ * 观测写入器传入本方席位，模块据此定位另一名玩家并计算相对量。
+ */
+
 import type { FeatureBlock } from '../types.ts';
 import type { BattleState, Side } from '../../battle/types.ts';
 
+/** side 指观察者，将对手相对位置、运动和战斗状态写入 out。 */
 export function writeOpponent(state: BattleState, side: Side, out: Float32Array) {
   const self = state.players[side];
   const opp = state.players[1 - side];
@@ -27,6 +33,7 @@ export function writeOpponent(state: BattleState, side: Side, out: Float32Array)
 }
 export const oppCore: FeatureBlock = {
   id: 'environment',
+  /** 写入对手相对状态、天气和角色独热编码。 */
   write({ state, side }, { dense }) {
     writeOpponent(state, side, dense);
     const opp = state.players[1 - side];

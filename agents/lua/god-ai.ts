@@ -1,3 +1,8 @@
+/**
+ * 【agents/lua/ 脚本玩家层】管理可选的 God 脚本对手及其加载过程。
+ * 环境用标识选择脚本包，再交给 Lua 驱动逐帧执行。
+ */
+
 // 链路 1｜按对手 ID 装载 God AI 脚本或本地妖梦驱动，供对战侧逐帧取输入。
 import { readdir, readFile } from 'node:fs/promises';
 import {
@@ -9,6 +14,7 @@ import {
 } from './driver.ts';
 import { loadYoumuDriver, createYoumuAgent } from './youmu-ai.ts';
 import type { BattleData, BattleState, Side, YoumuDifficulty } from '../../battle/types.ts';
+/** 把对手标识关联到脚本入口和参赛角色。 */
 export type GodOpponent =
   | { id: string; charId: number; name: string; defaultDeck: 0 | 4; difficulty?: never }
   | {
@@ -40,6 +46,7 @@ for (const difficulty of ['normal', 'hard', 'super', 'human'] as const) {
   opponents.push({ id: 'local-youmu-' + difficulty, charId: 5, difficulty, defaultDeck: 0 });
 }
 
+/** 按完整标识查找对手，未知标识会报错。 */
 export function godOpponent(id: string) {
   const entry = opponents.find((o) => o.id === id || o.name === id);
   if (!entry) throw new Error('Unknown God AI opponent ' + id);
@@ -50,6 +57,7 @@ export const trainingOpponents = opponents.filter((entry) => entry.id !== '00_re
 
 // Both uncaught JS errors and errors reported by the Lua VM disable this
 // episode's driver. Keep stderr separate from the worker's binary stdout.
+/** 捕获脚本或虚拟机错误，首次告警后本局改为按双方位置下后防御。 */
 export function isolateLua(
   driver: Pick<LuaDriver, 'word'> & { errors?: readonly string[] },
   side: Side,
@@ -61,9 +69,11 @@ export function isolateLua(
     get warningCount() {
       return warnings;
     },
+    /** 脚本第一次失败后，本局每帧按当前站位重新计算下后防御。 */
     word(state: BattleState) {
       if (!warnings) {
         try {
+          /** 脚本第一次失败后，本局每帧按当前站位重新计算下后防御。 */
           const word = driver.word(state);
           if (driver.errors?.length) throw Error(driver.errors.at(-1));
           return word;
@@ -119,6 +129,7 @@ async function bundle(entry: GodOpponent & { name: string }) {
   return { format: 'th123ai-bundle/1', entry: entry.name, files };
 }
 
+/** 复用缓存的脚本包，结合对局数据和席位创建独立驱动。 */
 export async function loadGodDriver(data: BattleData, id: string, options: LuaDriverOptions) {
   const entry = godOpponent(id);
   if (entry.difficulty) return loadYoumuDriver(data, { ...options, difficulty: entry.difficulty });
@@ -128,6 +139,7 @@ function cachedBundle(entry: GodOpponent & { name: string }) {
   if (!bundles.has(entry.id)) bundles.set(entry.id, bundle(entry));
   return bundles.get(entry.id)!;
 }
+/** 预加载指定对手，开局时再从环境注入数据、席位和种子。 */
 export async function createGodAgent(
   id: string,
   options: Omit<LuaDriverOptions, 'side' | 'seed'> = {},

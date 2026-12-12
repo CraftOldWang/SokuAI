@@ -1,3 +1,8 @@
+"""【ml/train/ppo/ 算法优化层】
+根据每次决策实际跨过的帧数估计优势，限制新旧策略的概率比变化对目标的影响。
+从批量采集器取得转移，复用同一批优势和价值目标执行多轮更新。
+"""
+
 from collections.abc import Callable
 from pathlib import Path
 
@@ -15,7 +20,11 @@ from ml.train.run import TrainingRun
 
 
 def gae(batch: TransitionBatch, lam: float) -> tuple[Tensor, Tensor]:
-    """Per-decision lambda. The environment already discounts elapsed frames."""
+    """沿时间倒推各环境的优势，按时间优先展平输出优势和价值目标。
+
+    非终止步的 discount = gamma^dt 已计入持续帧数，lam 每次决策只乘一次。
+    终止和截断都切断跨局递推，截断步仍用末观测的 next_value 估值。
+    """
     delta = batch.reward + batch.discount * batch.next_value - batch.value
     trace = torch.zeros_like(delta[0])
     advantage = torch.empty_like(delta)
@@ -29,6 +38,7 @@ def gae(batch: TransitionBatch, lam: float) -> tuple[Tensor, Tensor]:
 def ppo_loss(
     model: Policy, batch: TransitionBatch, advantage: Tensor, returns: Tensor, clip: float
 ) -> Tensor:
+    """用采集时的记忆与掩码重算动作概率，取裁剪前后较小的策略目标取负，再加一半价值均方误差。"""
     output: PolicyOutput = model(
         batch.dense,
         batch.tokens,
@@ -56,6 +66,7 @@ def train(
     sink: MetricSink | None = None,
     timer: CudaEventTimer | None = None,
 ) -> Policy:
+    """用 reset 建立 episodes 个分片，采集 steps 个决策步并计算一次优势，复用该批更新 epochs 轮后保存策略。"""
     run = TrainingRun("ppo", recipe, run_dir, model, sink, timer)
     queue = (curriculum or BalancedCurriculum(recipe)).schedule(episodes)
     shards = [reset(spec) for spec in queue.take(episodes)]

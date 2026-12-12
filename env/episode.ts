@@ -1,3 +1,8 @@
+/**
+ * 【env/ 对局编排层】管理单个玩家视角下的一局训练。
+ * 每帧合并对手输入，调用仿真并把结果交给观察器和奖励项。
+ */
+
 import { LocalSimulatorRuntime, type GameRuntime } from '../battle/runtime.ts';
 import { MATCH_PHASE } from '../battle/constants/common.ts';
 import { isFighting } from '../battle/queries/index.ts';
@@ -13,10 +18,14 @@ import {
 } from './match.ts';
 import { resetBattle, type ResetSpec } from './reset/index.ts';
 
+/** 以本方席位解释一帧变化，可跨帧保存计分所需的状态。 */
 export interface RewardTerm {
+  /** 在新局首帧建立计分基线。 */
   reset?(initial: FrameView, side: Side): void;
+  /** 返回当前帧对本方的奖励增量，各项相加得到帧奖励。 */
   reward(frame: FrameStep, side: Side): number;
 }
+/** 指定对手、帧数上限和额外结束条件，默认结束后自动重开。 */
 export interface EpisodeOptions {
   data: BattleData;
   opponent: FrameAgent;
@@ -27,6 +36,7 @@ export interface EpisodeOptions {
   terminate?: (frame: FrameStep, side: Side) => boolean;
   autoReset?: boolean;
 }
+/** 把双人仿真包装为单方提交按键的逐帧环境。 */
 export class Episode {
   readonly #options: EpisodeOptions;
   #spec!: ResetSpec;
@@ -35,17 +45,21 @@ export class Episode {
   #view!: FrameView;
   #elapsed = 0;
   #done = true;
+  /** horizon 必须为正整数，按实际推进帧数计数。 */
   constructor(options: EpisodeOptions) {
     if (!Number.isSafeInteger(options.horizon) || options.horizon < 1)
       throw RangeError('Invalid frame horizon');
     this.#options = options;
   }
+  /** 当前可供策略观察的帧，自动重开后指向新局。 */
   get view() {
     return this.#view;
   }
+  /** 当前受控玩家的固定席位，由开局配置或快照决定。 */
   get side() {
     return this.#side;
   }
+  /** 按场景创建战局并重置对手、观察器和奖励项，返回初始帧。 */
   reset(spec: ResetSpec) {
     const { data, metrics, opponent, observers, rewards } = this.#options;
     const { state, side } = resetBattle(data, spec);
@@ -60,6 +74,7 @@ export class Episode {
     for (const term of rewards ?? []) term.reset?.(initial, side);
     return initial;
   }
+  /** 自然结束优先于超时截断，自动重开后用 finalObservation 读取上一局末帧。 */
   step(input: number) {
     if (this.#done) throw Error('Episode needs reset');
     const {

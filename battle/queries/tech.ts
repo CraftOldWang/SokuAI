@@ -1,6 +1,13 @@
+/**
+ * 【battle/ 仿真防腐层】为受身和追击场景生成对手输入。
+ * 陪练根据受击进度、双方位置和预设回应逐帧出键。
+ */
+
 import { ACTION_RANGE, ACTION_ID } from '../constants/common.ts';
 import type { PlayerState, BattleState, Side } from '../types.ts';
+/** 判断当前动作是否属于这里跟踪的两种空中受身。 */
 export const inAirTech = (p: PlayerState) => p.actionId === 180 || p.actionId === 181;
+/** 筛出空中受击且距可受身最多八帧的存活角色，排除已满限制值的情况。 */
 export const techCandidate = (p: PlayerState) =>
   p.positionY > 0 &&
   p.actionId >= 50 &&
@@ -9,6 +16,7 @@ export const techCandidate = (p: PlayerState) =>
   p.realLimit < 100 &&
   p.untech <= 8;
 
+/** 蕾米莉亚 22B 场景按动作阶段续按 B、松键或转入后防。 */
 export function remilia22bOpponent(state: BattleState, side: Side) {
   const p = state.players[side],
     q = state.players[1 - side];
@@ -18,6 +26,7 @@ export function remilia22bOpponent(state: BattleState, side: Side) {
 }
 export const responses = ['tech_mash_ja', 'tech_bullet', 'tech_guard'];
 
+/** 按指定方向和回应风格创建受身策略，用传入随机源决定随机分支。 */
 export function techDefense({
   rng,
   response,
@@ -58,6 +67,7 @@ export function techDefense({
   };
 }
 
+/** 平时向后防御，受击时持续尝试用新的按钮输入触发恢复。 */
 export function alwaysTechWord(state: BattleState, side: Side) {
   const p = state.players[side],
     q = state.players[1 - side];

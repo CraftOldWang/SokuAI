@@ -1,3 +1,8 @@
+/**
+ * 【scenarios/ 场景层】按角色整理主流卡组和现代补充卡组。
+ * 场景选牌时按角色与候选序号取出独立副本。
+ */
+
 // 链路 4 · 按角色索引的对手牌组目录。主流牌组与现代补充牌组分别查询，返回数组副本供开局使用。
 export const MAINSTREAM_YOUMU_DECKS = Object.freeze(
   [
@@ -149,10 +154,12 @@ const decks = new Map<number, readonly (readonly number[])[]>([
   ],
 ]);
 
+/** 判断该角色是否有主流候选，供选牌策略决定是否回退。 */
 export function hasMainstreamOpponentDeck(charId: number) {
   return decks.has(charId);
 }
 
+/** 按角色与序号选择主流卡组，返回可独立修改的牌表。 */
 export function getMainstreamOpponentDeck(charId: number, index = 0) {
   const deck = decks.get(charId)?.[index];
   if (!deck) throw Error('No mainstream deck for character ' + charId + ' at index ' + index);
@@ -315,6 +322,7 @@ const modernRanked = new Map<number, readonly (readonly number[])[]>([
   ],
 ]);
 
+/** 优先查现代目录，缺少该角色时回退主流目录，序号按候选数循环。 */
 export function getModernOpponentDeck(charId: number, index = 0) {
   // 现代目录优先，缺少该角色时回退主流目录；非负序号按实际候选数循环选择。
   const choices = modernRanked.get(charId) ?? decks.get(charId);

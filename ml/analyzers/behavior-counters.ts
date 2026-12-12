@@ -1,3 +1,8 @@
+/**
+ * 【ml/analyzers/ 对局分析层】将逐帧行为、宏结果和奖励分项汇总为固定顺序的计数。
+ * 采样端写入统计数组，训练报表按契约下标读取各列。
+ */
+
 import type {
   BattleData,
   BattleState,
@@ -73,6 +78,7 @@ const buckets = [
   'human',
 ];
 
+/** 用对手池和难度确定分组，每组预留二十个角色编号。 */
 export function opponentCode(char: number, pool: string, difficulty = '') {
   const bucket = buckets.indexOf(
     pool === 'lua' && buckets.includes(difficulty) ? difficulty : pool,
@@ -80,6 +86,7 @@ export function opponentCode(char: number, pool: string, difficulty = '') {
   return 20 * Math.max(0, bucket) + char;
 }
 
+/** 为行为计数及奖励分项的有符号值和绝对值分配连续数组。 */
 export function behaviorTotals() {
   return new Float64Array(counterKeys.length + 2 * rewardKeys.length);
 }
@@ -91,6 +98,7 @@ const special = (id: number) => id === 510 || id === 511;
 
 export { chargeNormal };
 
+/** 在一个宏的执行期间追踪压制、分身和符卡事件，并累计折现奖励。 */
 export class BehaviorObserver {
   airContactGap: boolean | null;
   totals: Float64Array;
@@ -116,6 +124,7 @@ export class BehaviorObserver {
   airProjectiles: Float64Array;
   airProjectileCount: number;
 
+  /** 绑定调用方的累计数组和观察席位，按角色启用妖梦专属统计。 */
   constructor(totals: Float64Array, side: Side, youmu: boolean, data?: BattleData) {
     this.totals = totals;
     this.side = side;
@@ -154,16 +163,19 @@ export class BehaviorObserver {
     this.airProjectileCount = 0;
   }
 
+  /** 开始新宏并清空本步奖励及中断标记，保留整局统计。 */
   begin() {
     this.active = true;
     this.rewards.fill(0);
     this.executionInterrupted = false;
   }
 
+  /** 按当前帧折现系数把增量加到指定奖励列。 */
   reward(index: number, amount: number) {
     this.rewards[index] += this.discount * amount;
   }
 
+  /** 按物件句柄识别本方空中射击，兼顾复用半灵本体的 j.6C。 */
   airProjectile(object: EngineEvent['object'], state?: BattleState) {
     if (object?.manager !== this.side) return false;
     for (let i = 0; i < this.airProjectileCount; i++) {
@@ -174,6 +186,7 @@ export class BehaviorObserver {
     return myon?.sequenceId === 3 && myon.handle === object.handle;
   }
 
+  /** 仅在统计开启时处理引擎事件，用可选战局定位物件来源。 */
   event(e: EngineEvent, state?: BattleState) {
     if (!this.active) return;
     if (e.kind === 'guardCrush') {
@@ -228,6 +241,7 @@ export class BehaviorObserver {
       this.airContactGap ??= this.gap;
   }
 
+  /** 比较相邻帧并更新连携间隙、蓄力和命中状态，回合结束时清理衔接记录。 */
   frame(
     before: BattleState,
     after: BattleState,
@@ -303,6 +317,7 @@ export class BehaviorObserver {
   }
 
   // 各奖励通道先按宏内折扣累加，再与整步奖励对账；输出同时保留有符号增量和每步分项的绝对值。
+  /** 结算宏结果和分项，传入原始步奖励时要求分项和与其相差不超过 1e-9。 */
   finish(outcome: number, terminal: boolean, rawStepReward?: number) {
     if (terminal) this.spells.finish();
     if (
@@ -341,18 +356,23 @@ const counts = () => ({
   techs: 0,
   actions: 0,
 });
+/** 仅用标准战斗事件统计一方的命中、防御、受身和动作变化。 */
 export class BehaviorCounters implements BattleObserver<ReturnType<typeof counts>> {
   readonly side: Side;
   private totals = counts();
+  /** 选择观察席位，默认统计 P1。 */
   constructor(side: Side = 0) {
     this.side = side;
   }
+  /** 清空该席位此前累计的各项次数与伤害。 */
   reset() {
     this.totals = counts();
   }
+  /** 返回计数副本，后续观察不会改写已取出的结果。 */
   summary() {
     return { ...this.totals };
   }
+  /** 按事件中的攻击方、防守方或动作所属方归入本方计数。 */
   observe(events: readonly BattleEvent[]) {
     for (const e of events) {
       if (e.kind === 'hit_landed' && e.attacker === this.side) {

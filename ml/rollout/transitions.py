@@ -1,3 +1,8 @@
+"""【ml/rollout/ 转移数据层】
+描述一次决策前后的观测、奖励、持续帧数和结束原因。
+工作进程客户端解码单条转移，采集器校验后将它们拼成优化器使用的批次。
+"""
+
 from __future__ import annotations
 
 import math
@@ -8,6 +13,7 @@ from torch import Tensor
 
 @dataclass(frozen=True)
 class Observation:
+    """一个环境的决策输入，含实体有效位、合法宏动作、各动作的延迟位集及回合起点标志。"""
     dense: tuple[float, ...]
     tokens: tuple[int, ...] = ()
     validity: tuple[int, ...] = ()
@@ -18,6 +24,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class Transition:
+    """记录一次跨帧决策的结果。observation 供下一步使用，final_obs 保留自动重置前的末状态。"""
     env_id: int
     observation: Observation
     reward: float
@@ -28,6 +35,10 @@ class Transition:
     final_obs: Observation | None = None
 
     def validate(self, gamma: float | None = None) -> None:
+        """检查正帧数、有限奖励和结束标志。终止与截断互斥且都需末观测。
+
+        终止折扣必须为零，给定 gamma 时其余转移按 discount = gamma^duration_frames 核对。
+        """
         if (
             self.duration_frames < 1
             or not math.isfinite(self.reward)
@@ -50,7 +61,10 @@ class Transition:
 
 @dataclass
 class TransitionBatch:
-    """Scalar tensors use [time, environment]. Observations are in row-major order."""
+    """奖励、帧数、折扣、结束标志和估值为 [时间, 环境]。
+
+    观测、动作、对数概率、决策前记忆和末观测按时间优先展平，同一行对应同一次决策。
+    """
 
     reward: Tensor
     duration_frames: Tensor

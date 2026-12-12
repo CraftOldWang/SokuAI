@@ -1,3 +1,8 @@
+"""【ml/train/ 训练编排层】
+统一处理配方快照、策略初始化、优化器更新和检查点保存。
+各算法传入计算损失的函数，每次更新的指标由报告层写给看板。
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -15,6 +20,8 @@ from .recipes import Recipe, write_snapshot
 
 
 class TrainingRun:
+    """管理一次训练的模型、优化器和步数，统一三个算法的记录与收尾流程。"""
+
     def __init__(
         self,
         algorithm: str,
@@ -24,6 +31,7 @@ class TrainingRun:
         sink: MetricSink | None,
         timer: CudaEventTimer | None,
     ):
+        """核对算法后自动写出 recipe.snapshot.json，设置随机种子并检查模型布局、循环规则和隐藏宽度。"""
         if algorithm != recipe.algorithm:
             raise ValueError("Wrong algorithm")
         write_snapshot(recipe, run_dir)
@@ -50,6 +58,7 @@ class TrainingRun:
         self.step = 0
 
     def update(self, objective: Callable[[], Tensor]) -> float:
+        """调用 objective 计算标量损失并反向传播，将梯度范数裁到 1 后更新参数，记录并交回本步损失值。"""
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         with self.timer.record():
@@ -68,6 +77,7 @@ class TrainingRun:
         return value
 
     def finish(self) -> Policy:
+        """至少更新一次后才能保存 checkpoint.pt，随后等待剩余 GPU 计时事件并交回训练好的策略。"""
         if not self.step:
             raise ValueError("Expected at least one training update")
         save_checkpoint(self.model, self.writer.run_dir / "checkpoint.pt")

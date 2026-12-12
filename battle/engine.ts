@@ -1,3 +1,8 @@
+/**
+ * 【battle/ 仿真防腐层】准备开局所需的角色资源和初始状态。
+ * 场景层指定角色与种子，运行时使用装配好的数据推进对局。
+ */
+
 // 链路 1｜从角色动作、效果和卡表资源构建模拟器数据。startMatch 返回开战状态，advance 接收双方输入推进一帧。
 import { readFile } from 'node:fs/promises';
 import { advanceFrame as advance } from './core/advance-frame.mjs';
@@ -19,6 +24,7 @@ import {
   type Pattern,
 } from './core/move-data.mjs';
 
+/** 控制资源加载时使用的兼容选项。 */
 export interface AssetOptions {
   assetsRoot?: string;
   legacy?: boolean;
@@ -60,10 +66,12 @@ async function loadCardTable(baseUrl: URL, relativePath: string) {
   return parseCardTable(bytes);
 }
 
+/** 读取所需角色资源并绑定查询接口，返回仿真可直接使用的数据。 */
 export async function loadMatchData(...args: MatchArgs) {
   return attachMatchData(await loadMatchAssets(...args));
 }
 
+/** 按角色去重读取动作、特效和卡表，返回尚未绑定查询方法的资源。 */
 export async function loadMatchAssets(...args: MatchArgs): Promise<MatchAssets> {
   const [character1 = 5, character2 = 5, options = {}] = args;
   const opts = typeof character2 === 'object' ? character2 : options;
@@ -139,6 +147,7 @@ export async function loadMatchAssets(...args: MatchArgs): Promise<MatchAssets> 
 
 export const attachMatchData = createData;
 
+/** 用给定角色、种子和场地建局并推进到战斗阶段。 */
 export function startMatch(
   data: BattleData,
   character1 = 5,

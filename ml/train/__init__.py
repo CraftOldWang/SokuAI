@@ -1,1 +1,4 @@
-"""Recipe-driven training."""
+"""【ml/train/ 训练编排层】
+按配方组织行为克隆、PPO 和 GRPO 三种训练流程。
+各算法负责准备样本和定义损失，共用 TrainingRun 更新参数并保存结果。
+"""

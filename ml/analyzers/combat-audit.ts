@@ -1,3 +1,8 @@
+/**
+ * 【ml/analyzers/ 对局分析层】追踪妖梦出招及其后续分身、符卡和派生物件的效果。
+ * 采样统计和奖励模块用前后帧及事件把命中或破防归回原招。
+ */
+
 import type {
   BattleData,
   BattleState,
@@ -22,17 +27,24 @@ interface SpellCast {
 }
 
 // 链路 4 · 妖梦战斗事件归因。cloneWindows 跟踪分身窗口，spellWindows 把直接攻击及派生弹体的命中、防御、削血和破防归回对应施法。
+/** 在战斗审计中识别防御动作，供统计防御接触。 */
 export const guard = (id: number) => id >= 150 && id <= 166;
+/** 识别地面和空中破防，供分身窗口计算效果。 */
 export const crush = (id: number) => id === 143 || id === 145;
+/** 按审计使用的受击动作区间判断是否仍处于受击状态。 */
 export const hitstun = (id: number) => id >= 50 && id <= 99;
+/** 筛出符卡动作，供施法次数和派生攻击归因共用。 */
 export const spellAction = (id: number) => id >= 600 && id < 690;
 export const cloneDuration = Object.freeze({ 602: 240, 605: 600 });
 // The engine's signed short at offset 2262, also read by its Lua runtime.
+/** 从角色内存读取分身计时，供统计有效窗口。 */
 export const cloneTimer = (p: Pick<PlayerState, 'mem'>) =>
   (((p.mem?.[2262] ?? 0) | ((p.mem?.[2263] ?? 0) << 8)) << 16) >> 16;
+/** 同时核对角色和招式编号，将妖梦分身限定为 602 或 605。 */
 export const cloneSpell = (id: number, char: number): id is 602 | 605 =>
   char === 5 && Object.hasOwn(cloneDuration, id);
 
+/** 建立分身持续期跟踪器，逐帧按施法编号回报窗口内的统计增量。 */
 export function cloneWindows(
   side: Side,
   report: (
@@ -103,6 +115,7 @@ function confirmedAtStart(
   );
 }
 
+/** 施法动画结束后继续跟踪仍在场的派生物件，直到可以结算该次施法。 */
 export function spellWindows(
   side: Side,
   accepts: (id: number, characterId: number) => boolean,
@@ -115,11 +128,13 @@ export function spellWindows(
     events: EngineEvent[] = [];
   let active: SpellCast | undefined,
     released = false;
+  /** 结束采样时结清仍未关闭的施法记录。 */
   function finish(cast: SpellCast, unresolved = false) {
     casts.delete(cast);
     onEnd(cast, unresolved);
   }
   return {
+    /** 把引擎记录匹配到仍在跟踪的施法和派生物件。 */
     event(e: EngineEvent) {
       if (
         ['spawn', 'chip', 'comboHit', 'blockedContact', 'projectileBlocked', 'guardCrush'].includes(
@@ -128,6 +143,7 @@ export function spellWindows(
       )
         events.push(e);
     },
+    /** 跟随动作和场上物件更新施法窗口，结束时结算效果。 */
     frame(before: BattleState, after: BattleState, terminal = false) {
       const p = after.players[side],
         old = before.players[side];
@@ -209,6 +225,7 @@ export function spellWindows(
         }
       if (terminal) active = undefined;
     },
+    /** 结束采样时结清仍未关闭的施法记录。 */
     finish() {
       for (const cast of casts) finish(cast);
       active = undefined;
@@ -217,6 +234,7 @@ export function spellWindows(
     },
   };
 }
+/** 为每次独立审计创建普攻、蓄力和符卡等计数表。 */
 export const newAudit = () => ({
   normals: { 302: 0, 303: 0, 304: 0, 311: 0, 330: 0 } as Record<number, number>,
   charged: { 302: 0, 304: 0 } as Record<number, number>,
@@ -226,6 +244,7 @@ export const newAudit = () => ({
   spellStarts: {} as Record<number, number>,
 });
 
+/** 对比相邻角色状态统计起招和蓄力，识别同招帧数回绕后的再次启动。 */
 export function auditStep(
   audit: ReturnType<typeof newAudit>,
   old: PlayerState,
@@ -252,18 +271,23 @@ export function auditStep(
   if (didCycleHand(old, player)) audit.handCycles++;
 }
 
+/** 按席位统计普攻、蓄力和符卡的发动次数。 */
 export class CombatAudit implements BattleObserver<ReturnType<typeof newAudit>> {
   readonly side: Side;
   private audit = newAudit();
+  /** 指定要跟踪动作变化的玩家，默认 P1。 */
   constructor(side: Side = 0) {
     this.side = side;
   }
+  /** 重新创建各招式的计数表。 */
   reset() {
     this.audit = newAudit();
   }
+  /** 深复制嵌套的招式计数，供外部保存和比较。 */
   summary() {
     return structuredClone(this.audit);
   }
+  /** 有完整帧时比较动作进度，只有事件时用动作与序列切换还原发动次数。 */
   observe(events: readonly BattleEvent[], frame?: ObserverFrame) {
     if (frame) {
       auditStep(

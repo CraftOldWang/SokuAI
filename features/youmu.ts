@@ -1,3 +1,8 @@
+/**
+ * 【features/ 观测编码层】按妖梦模型版本拼装宏动作专用特征。
+ * 复用宏上下文并依次接入半灵、手牌和分身信息，供策略推理。
+ */
+
 import type { BattleState, Side } from '../battle/types.ts';
 export * from '../macro/vocabulary.ts';
 export {
@@ -12,6 +17,7 @@ import { MACRO_EXTRA_DIM } from '../macro/vocabulary.ts';
 import { writeMacroContext } from './blocks/macro-context.ts';
 import { writeCloneFeatures, MYON_FEATURES, writeMyonFeatures } from './blocks/myon.ts';
 import { MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './blocks/cards.ts';
+/** v3 起写半灵，v4 增加手牌，v5 再写分身，复用 out 时会清理半灵区。 */
 export function extractMacroExtraFeatures(
   state: BattleState,
   side: Side,

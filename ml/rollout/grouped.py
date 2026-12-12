@@ -1,3 +1,8 @@
+"""【ml/rollout/ 分组采集层】
+从同一初始局面展开多条独立采样的轨迹。
+GRPO 提供起点和分支工厂，由通用采集器按组连续收集各分支。
+"""
+
 from collections.abc import Callable, Sequence
 
 from metrics.sink import MetricSink
@@ -9,7 +14,7 @@ from .transitions import TransitionBatch
 
 
 class GroupedRolloutCollector:
-    """Each branch restores the same reset spec with independent policy draws."""
+    """让同组分支从相同观测出发，便于用组内回报差异比较策略选择。"""
 
     def __init__(
         self,
@@ -20,6 +25,7 @@ class GroupedRolloutCollector:
         *,
         sink: MetricSink | None = None,
     ):
+        """branch 接收起点配置和从零开始的组内编号，group_size 至少为 2。"""
         if group_size < 2:
             raise ValueError("Expected at least two branches")
         self.model = model
@@ -29,6 +35,7 @@ class GroupedRolloutCollector:
         self.sink = sink
 
     def collect(self, anchors: Sequence[EpisodeSpec], steps: int) -> TransitionBatch:
+        """检查每个分支只有一个环境且组内初始观测一致，再按起点和分支顺序采集 steps 步。"""
         shards = []
         for anchor in anchors:
             group = [self.branch(anchor, i) for i in range(self.group_size)]

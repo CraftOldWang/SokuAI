@@ -1,3 +1,8 @@
+/**
+ * 【tools/ 回放工具层】将策略对战的双方输入写成 v210 回放文件。
+ * 对局模拟提供按键和终帧，导出流程可再重放并核对逐帧指纹。
+ */
+
 import type { BattleData } from '../battle/types.ts';
 // 链路 3｜将策略对战写成 v210 .rep。simulate 记录双方输入，可选逐帧指纹用于编码后的重放校验。
 import { copyFile, mkdir, stat, writeFile } from 'node:fs/promises';
@@ -116,6 +121,7 @@ function parseArgs(argv: string[]): ExportOptions {
   };
 }
 
+/** 按 P1、P2 顺序写每步输入，末尾追加 finalFrame 的低 16 位，返回完整回放字节。 */
 export function encodeReplay(
   replay: import('../battle/types.ts').ReplayMetadata & {
     player1: ReturnType<typeof playerMetadata>;

@@ -1,10 +1,17 @@
+/**
+ * 【scenarios/ 场景层】把已加载的训练快照池放入共享内存。
+ * 主线程写入压缩记录和偏移表，工作线程按对手定位并恢复选中行。
+ */
+
 import type { SnapshotKey } from './types.ts';
 import { restoreSnapshot } from './codec.ts';
 import { loadTrainingPool, seededRandom, type PoolOptions, type SnapshotPool } from './pool.ts';
 
+/** 先走训练池的完整加载校验，再转换为可跨线程传递的共享结构。 */
 export async function loadSharedTrainingPool(path?: string | URL, options?: PoolOptions) {
   return shareTrainingPool(await loadTrainingPool(path, options));
 }
+/** 按对手连续存放描述和压缩战局，用索引保留原始行序与重复样本。 */
 export function shareTrainingPool(pool: SnapshotPool) {
   const groups = new Map<number, [number, number]>(),
     records: Buffer[][] = [];
@@ -52,6 +59,7 @@ export function shareTrainingPool(pool: SnapshotPool) {
 }
 
 // 工作线程按偏移表定位压缩记录，再按对手对应的区间采样。
+/** 在工作端绑定共享字节和偏移表，沿用原池审计状态，抽中后才解压。 */
 export function attachTrainingPool({
   data,
   offsets,
@@ -82,6 +90,7 @@ export function attachTrainingPool({
     format,
     provenance,
     at: (i: number) => restore(indices[i]),
+    /** 先按对手角色号选组，再用给定随机源等概率抽一行并恢复战局。 */
     sample(char: number, rng = random) {
       const group = groups.get(char);
       if (!group) throw Error('No training snapshots for opponent ' + char);

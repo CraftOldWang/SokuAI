@@ -1,3 +1,8 @@
+/**
+ * 【features/ 观测编码层】把双方手牌编码为类别编号和连续特征。
+ * 特征写入器按卡槽读取战局，结合天气和费用判断轮牌价值。
+ */
+
 import type { BattleState, Side, HandCard } from '../../battle/types.ts';
 import type { FeatureBlock } from '../types.ts';
 import { cardWeather, canCycleCardNow } from '../../macro/mechanics/cards.ts';
@@ -10,6 +15,7 @@ function cardToken(card?: HandCard) {
   return id !== undefined && Number.isInteger(id) && id >= 0 && id <= 255 ? id + 1 : 0;
 }
 
+/** 按本方和对方分别返回卡槽编号，有效卡号加一，零留给空槽或无效卡。 */
 export function extractHandCardTokens(state: BattleState, side: Side) {
   const selfCards = new Uint16Array(HAND_SLOTS);
   const oppCards = new Uint16Array(HAND_SLOTS);
@@ -22,6 +28,7 @@ export function extractHandCardTokens(state: BattleState, side: Side) {
   return { selfCards, oppCards };
 }
 
+/** 从 offset 写入本方逐牌特征和轮牌摘要，无可支付符卡时用一整轮表示。 */
 export function writeMacroV4CardFeatures(
   out: Float32Array,
   offset: number,
@@ -67,6 +74,7 @@ export function writeMacroV4CardFeatures(
 
 export const cards: FeatureBlock = {
   id: 'cards',
+  /** 连续区写本方用牌条件，类别区按先己后敌的顺序排列牌号。 */
   write({ state, side }, { dense, tokens }) {
     writeMacroV4CardFeatures(dense, 0, state, side);
     for (let slot = 0; slot < HAND_SLOTS; slot++) {

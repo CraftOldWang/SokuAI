@@ -1,3 +1,8 @@
+/**
+ * 【env/ 对局编排层】驱动双方玩家完成逐帧对战和回合结算。
+ * 连接运行时、玩家和观察器，保留可供回放的双方按键序列。
+ */
+
 import { matchFinished } from '../battle/engine.ts';
 import { isFighting } from '../battle/queries/index.ts';
 import { deserializeBattleState } from '../battle/state.ts';
@@ -7,27 +12,36 @@ import type { BattleEvent } from '../battle/events.ts';
 import type { FrameAgent, FrameView } from '../agents/frame-agent.ts';
 import type { MetricSink } from '../metrics/index.ts';
 
+/** 同一仿真步的前后视图、双人输入与事件，供奖励和分析共用。 */
 export interface FrameStep {
   before: FrameView;
   after: FrameView;
   inputs: readonly [number, number];
   events: readonly BattleEvent[];
 }
+/** 跟随对局生命周期监听战斗事件或完整帧。 */
 export interface BattleObserver {
+  /** 以开局视图初始化本场统计。 */
   reset?(view: FrameView): void;
+  /** 对本帧每个战斗事件调用一次，附带前后视图。 */
   onEvent?(event: BattleEvent, frame: FrameStep): void;
+  /** 本帧所有事件分发后调用一次，无事件的帧也会收到。 */
   onFrame?(frame: FrameStep): void;
 }
+/** 固定按 P1、P2 排列的玩家组合。 */
 export type Pair = readonly [FrameAgent, FrameAgent];
+/** 为轻量视图附上规划器所需的完整战局状态。 */
 export function frameView(runtime: GameRuntime, view = runtime.getView()): FrameView {
   return {
     ...view,
     state: runtime.getFrameState?.() ?? deserializeBattleState(runtime.saveSnapshot()),
   };
 }
+/** 从席位确定角色，并把本场数据和种子交给玩家。 */
 export function contextFor(view: FrameView, side: Side, data: BattleData, seed: number) {
   return { data, side, seed, charId: view.players[side].characterId };
 }
+/** 推进后先向玩家回传原始事件，再按事件和整帧的顺序通知观察器。 */
 export function advanceFrame(
   runtime: GameRuntime,
   before: FrameView,
@@ -45,6 +59,7 @@ export function advanceFrame(
   metrics?.increment('env.frames');
   return frame;
 }
+/** 记录该回合的帧数、是否击倒及双方比分。 */
 export interface RoundResult {
   frames: number;
   p1Hp: number;
@@ -52,6 +67,7 @@ export interface RoundResult {
   ko: boolean;
   score: number[];
 }
+/** 选择固定玩家或逐回合工厂，并分别限制回合与整场的运行时间。 */
 export type MatchOptions = {
   runtime: GameRuntime;
   data: BattleData;
@@ -70,6 +86,7 @@ export type MatchOptions = {
 );
 
 /** Fixed agents keep their recurrent history across rounds. Legacy callers may supply round factories. */
+/** 固定玩家跨回合复用实例，返回逐帧按键、各回合结果和停止原因。 */
 export async function runMatch(options: MatchOptions) {
   const {
     runtime,

@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】根据妖梦姿势、取消窗口和输入历史推算可用宏。
+ * 供控制器生成合法掩码，执行器再按实际帧核对指令和半灵时机。
+ */
+
 import type { BattleState, BattleData, PlayerState, Side } from '../../battle/types.ts';
 import type { MacroMasks } from '../../contracts/index.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
@@ -31,6 +36,7 @@ import {
 } from '../mechanics/youmu.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
+/** 选择防守规则、半灵送达检查和预测参数，可传入预分配的掩码数组。 */
 export interface YoumuOptions {
   data?: BattleData;
   v3?: boolean;
@@ -192,20 +198,29 @@ const RELEASE_POSE: Record<number, number> = {
   561: 5,
 };
 const RELEASE_SEQUENCE = new Set([410, 414, 416, 565, 566, 570, 571, 572, 573]);
+/** 按引擎动作编号识别防御姿势。 */
 const GUARD = (id: number) => id >= 150 && id <= 166;
+/** 按引擎动作编号识别受击和倒地反应。 */
 const HIT = (id: number) => id >= 50 && id < 150;
+/** 识别可提前写入地面受身方向的倒地动作。 */
 const GROUND_TECH = (id: number) => id === 97 || id === 98;
 const SKILL = (id: number) => id >= 500 && id < 600;
+/** 用引擎动作编号识别跳跃、大跳等离地起手阶段。 */
 const isJumpStartup = (id: number) =>
   (id >= 6 && id <= 8) || (id >= 208 && id <= 212) || id === 220 || id === 222;
+/** 按宏编号识别等待、持续移动和维持蓄力。 */
 const isHold = (id: number) => id <= 4 || id === 53;
+/** 按宏编号识别八个方向的飞行选择。 */
 const isFlight = (id: number) => id >= 13 && id <= 20;
 const isSpecial = (id: number) => id >= 43 && id <= 50;
+/** 按宏编号识别需要冲刺前缀的攻击。 */
 const isDashAttack = (id: number) => id >= 40 && id <= 42;
+/** 按当前朝向将相对前后转成屏幕左右，其他按键位保持原值。 */
 export function world(word: number, facing: number) {
   return facing < 0 ? (word & ~12) | ((word & BACK) << 1) | ((word & FORWARD) >> 1) : word;
 }
 
+/** 根据双方横坐标选择远离对手的方向，重叠时参考朝向。 */
 export function away(p: PlayerState, opp: PlayerState) {
   return opp.positionX < p.positionX
     ? FORWARD
@@ -214,6 +229,7 @@ export function away(p: PlayerState, opp: PlayerState) {
       : world(BACK, p.direction);
 }
 
+/** 防御中续按后或下后，其他状态返回空输入。 */
 export function fallback(p: PlayerState, opp: PlayerState) {
   return GUARD(p.actionId)
     ? away(p, opp) | ((p.actionId >= 154 && p.actionId <= 157) || p.actionId >= 163 ? DOWN : 0)
@@ -225,6 +241,7 @@ function moveLock(data: BattleData, action: number) {
 }
 
 // Per-perspective clock. Observe every engine frame, including forced spans and holds.
+/** 每个观察视角独立计时，强制帧和持续按键帧也要调用以跟踪接触间隔。 */
 export function createCancelClock() {
   let frame = -1,
     round = -1,
@@ -265,6 +282,7 @@ export function createCancelClock() {
 
 // The dispatcher changes a fresh dedicated AB press or physical A+B chord
 // from 1 to 4 on receipt. An uneven A/B hold can carry a stale 4 forward.
+/** 用前后输入变化识别一次新换牌，避免把持续按住的组合键重复计数。 */
 export function didCycleHand(old: PlayerState, p: PlayerState) {
   if (old.hand.cards.length < 2 || p.inputData.keyInput.changeCard !== 4) return false;
   const { a, b, changeCard } = p.inputManager;
@@ -277,6 +295,7 @@ export function didCycleHand(old: PlayerState, p: PlayerState) {
   return Math.max(changeCard, chord) === 1;
 }
 
+/** 检查能否产生新的换牌按下沿，同时保留正在进行的蓄力。 */
 export function canPlanCardCycle(state: BattleState, side: Side) {
   if (!canScheduleCardCycle(state, side)) return false;
   const p = state.players[side];
@@ -289,6 +308,7 @@ export function canPlanCardCycle(state: BattleState, side: Side) {
   );
 }
 
+/** 预分配预测时间轴和指令数组，供同一规划流程反复覆盖使用。 */
 export function createScratch() {
   return {
     flags: new Uint8Array(TIMELINE),
@@ -373,6 +393,7 @@ function fillTimeline(ctx: Context) {
   return TIMELINE;
 }
 
+/** 识别动画结束、飞行释放或即将落地等边界，提示需要实际试走。 */
 export function recoveryBoundary(p: PlayerState, ground: boolean) {
   const id = p.actionId;
   return (
@@ -383,6 +404,7 @@ export function recoveryBoundary(p: PlayerState, ground: boolean) {
   );
 }
 
+/** 把当前双方状态和预测时序填入 scratch，下一次准备会复用其中数组。 */
 export function prepare(
   state: BattleState,
   side: Side,
@@ -494,6 +516,7 @@ function cardTarget(ctx: Context, macro: number, lock: number) {
   return lock <= 50 ? (SYSTEM[card] ?? 0) : 0;
 }
 
+/** 在第 tick 个有效帧判断目标动作，零表示不可用，换牌用特殊值 -52。 */
 export function targetAt(ctx: Context, macro: number, tick: number) {
   const { id, ground, p, flags, locks, data } = ctx;
   const flag = flags[tick],
@@ -747,6 +770,7 @@ function buttonFor(word: number) {
   return word & (A | B | C | D | AB | BC);
 }
 
+/** 结合已有指令历史写出按键序列，wall 计实际帧，tick 计有效帧。 */
 export function makeRecipe(
   ctx: Context,
   macro: number,
@@ -1070,6 +1094,7 @@ function compileInstant(ctx: Context, macro: number) {
   return true;
 }
 
+/** 逐桶验证候选宏并记录可接受时机，至少一个桶可用才返回真。 */
 export function compile(ctx: Context, macro: number, myonDeliveryGate: boolean = false) {
   ctx.instant = false;
   ctx.replayPlan = null;
@@ -1118,6 +1143,7 @@ export function compile(ctx: Context, macro: number, myonDeliveryGate: boolean =
   return ctx.accepted.some((tick) => tick >= 0);
 }
 
+/** 检查当前空中姿势能否接入任一候选攻击。 */
 export function airAttackOpen(ctx: Context) {
   if (ctx.ground || ctx.freeze) return false;
   return [32, 28, 30, 33, 34, 35, 37, 38, 39].some(
@@ -1125,6 +1151,7 @@ export function airAttackOpen(ctx: Context) {
   );
 }
 
+/** 根据移动、飞行和蓄力状态判断是否允许继续按住指定宏。 */
 export function holdAllowed(ctx: Context, macro: number) {
   if (macro === 0) return true;
   if (!ctx.fighting) return false;
@@ -1140,6 +1167,7 @@ export function holdAllowed(ctx: Context, macro: number) {
 // delayMask is a byte per macro. Bit i refers to DELAY_BUCKETS[i].
 // Pass caller-owned arrays in options to reuse them across frames.
 // WAIT 始终开放。macroMask 每宏占一项，delayMask 同一项的第 b 位表示该宏可选第 b 个延迟桶。
+/** WAIT 始终可用，delayMask 每宏占一字节，第 i 位对应 DELAY_BUCKETS[i] 帧。 */
 export function extractMacroMasks(state: BattleState, side: Side, options: YoumuOptions = {}) {
   const macroMask = options.macroMask ?? new Uint8Array(MACRO_COUNT);
   const delayMask = options.delayMask ?? new Uint8Array(MACRO_COUNT);
@@ -1184,6 +1212,7 @@ export function extractMacroMasks(state: BattleState, side: Side, options: Youmu
 // Cycling is legal through many locked frames. Sample this isolated choice
 // at action onset and periodically, without creating four-frame WAIT labels.
 // 仅有 WAIT 时跳过采样；若唯一替代项是换牌，连段换牌可立即决策，其余只在未冻结的指定节拍开放。
+/** 只有等待时跳过决策，仅多出换牌时按连段状态、冻结和指定节拍放行。 */
 export function hasMacroDecision(state: BattleState, side: Side, masks: MacroMasks) {
   if (masks.legalMacroCount <= 1) return false;
   if (masks.legalMacroCount !== 2 || !masks.macroMask[52] || masks.comboCardDecision) return true;

@@ -1,3 +1,8 @@
+/**
+ * 【scenarios/ 场景层】从指定快照追踪一次连段是否成功完成。
+ * 工作端逐帧提交状态，练习器统计伤害、命中数和连段上限并返回奖励。
+ */
+
 import type { PlayerState, BattleState, Side } from '../../battle/types.ts';
 // 链路 4 · 连段快照练习。提供受身陪练输入，按帧跟踪命中数、伤害、Limit 100 和掉连，为 worker 返回练习结束标志与奖励增量。
 import { rewardIndex } from '../../contracts/rewards.ts';
@@ -7,6 +12,7 @@ const inCrush = (p: PlayerState) => p.actionId === 143 || p.actionId === 145;
 
 export { alwaysTechWord } from '../../battle/queries/tech.ts';
 
+/** 以初始局面确定连段或破防追击起点，首次达到 Limit 100 和掉连分别结算。 */
 export function createComboDrill(
   state: BattleState,
   side: Side,
@@ -31,6 +37,7 @@ export function createComboDrill(
   return {
     stats,
     done: false,
+    /** 更新连段是否结束并返回本帧奖励，达到上限的奖励只发一次。 */
     tick(next: BattleState, roundEnd: boolean) {
       const attacker = next.players[side],
         victim = next.players[1 - side];

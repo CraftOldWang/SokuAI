@@ -1,8 +1,14 @@
+/**
+ * 【features/ 观测编码层】编码本方基础状态和双方动作编号。
+ * 从角色字段计算运动、资源与动画进度，交给观测布局拼接。
+ */
+
 import type { FeatureBlock } from '../types.ts';
 import type { PlayerState } from '../../battle/types.ts';
 
 const STAGE_MIN_X = 40;
 const STAGE_MAX_X = 1240;
+/** 把单个角色的连续状态写进调用方提供的浮点数组。 */
 export function writeSelfFeatures(self: PlayerState, out: Float32Array) {
   const dir = self.direction === -1 ? -1 : 1;
   const distFrontWall = dir === 1 ? STAGE_MAX_X - self.positionX : self.positionX - STAGE_MIN_X;
@@ -27,6 +33,7 @@ export function writeSelfFeatures(self: PlayerState, out: Float32Array) {
   out[16] = self.currentFrame / 60;
 }
 
+/** 按姿势下标和姿势内进度估算零到一的完成度，序列长度的单位是姿势。 */
 export function sequenceProgress(player: PlayerState) {
   // The engine stores sequenceLength in poses and currentFrame in frames.
   if (!(player.sequenceLength > 0)) return 0;
@@ -36,6 +43,7 @@ export function sequenceProgress(player: PlayerState) {
 
 export const selfCore: FeatureBlock = {
   id: 'self',
+  /** 编码本方资源与姿势进度，并追加连段和碰撞信息。 */
   write({ state, side }, { dense: out }) {
     const self = state.players[side];
     writeSelfFeatures(self, out);
@@ -55,6 +63,7 @@ export const selfCore: FeatureBlock = {
 };
 export const actions: FeatureBlock = {
   id: 'actions',
+  /** 按先己后敌排列两个 actionId，供动作嵌入表查询。 */
   write({ state, side }, { tokens }) {
     tokens[0] = state.players[side].actionId;
     tokens[1] = state.players[1 - side].actionId;

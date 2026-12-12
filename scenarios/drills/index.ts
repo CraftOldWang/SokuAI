@@ -1,3 +1,8 @@
+/**
+ * 【scenarios/ 场景层】定义专项练习的类别、配置和允许的起手动作。
+ * 快照校验与练习采样共用此表，确保起始状态符合练习目标。
+ */
+
 export const remiliaCategories = Object.freeze(['remilia_22b_defense', 'remilia_564_punish']);
 export const replaySpecialistProfiles = Object.freeze({
   tech_catch: 'tech_reactive',

@@ -1,3 +1,8 @@
+/**
+ * 【battle/ 仿真防腐层】定义 God 对手可选的角色和预设卡组。
+ * Lua 对手与场景工厂按角色编号和槽位从战斗数据选牌。
+ */
+
 import type { BattleData } from './types.ts';
 import { readdir, readFile } from 'node:fs/promises';
 
@@ -20,6 +25,7 @@ for (const [id, cards] of [
   library[id].push(cards.flatMap((card) => Array<number>(4).fill(card)));
 }
 
+/** 按角色和槽位返回卡组副本，调用方可独立调整牌序。 */
 export function godDeck(data: BattleData, id: number, slot = 0) {
   const cards = library[id]?.[slot];
   if (

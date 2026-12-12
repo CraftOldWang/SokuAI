@@ -1,3 +1,8 @@
+/**
+ * 【battle/ 仿真防腐层】为回放分析加载带观察点的引擎实例。
+ * 分析器通过此入口监听内部事件，普通仿真沿用常规加载路径。
+ */
+
 // Only the instrumented module graph sees these observation points. The ordinary
 // engine can be imported before or after this entry point, including in workers.
 import { registerHooks } from 'node:module';
@@ -84,6 +89,7 @@ async function loadInstrumentedEngine() {
 let instrumented: ReturnType<typeof loadInstrumentedEngine> | undefined;
 
 /** Activate observation points for replay analysis. */
+/** 首次调用时安装观察点并缓存实例，后续回放共用该实例。 */
 export function getInstrumentedEngine() {
   return (instrumented ??= loadInstrumentedEngine());
 }

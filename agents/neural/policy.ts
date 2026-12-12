@@ -1,3 +1,8 @@
+/**
+ * 【agents/neural/ 神经策略层】让不同格式的策略共用逐帧出招入口。
+ * 对局驱动加载模型后，按模型类型连接特征、采样和宏执行器。
+ */
+
 import type { BattleState } from '../../battle/types.ts';
 import {
   ENV_DIM_V2,
@@ -29,6 +34,7 @@ export {
   readPolicyWeights,
 } from './checkpoint.ts';
 export { makeRng, sampleMasked } from '../random.ts';
+/** 允许替换模型读取方式，读取后统一解码成策略。 */
 export async function loadModel(path: string, readSource = readModelSource) {
   const model = await readSource(path);
   return decodeModel(model);
@@ -42,6 +48,7 @@ async function attachMacroRuntime(policy: Record<string, any>) {
   return policy;
 }
 
+/** 根据模型结构选择推理实现，并带上动作重复设置。 */
 export async function decodeModel(model: Record<string, any>) {
   if (model.arch === 'gru_macro' && model.recipe) {
     const source = model as ModelSource;
@@ -96,6 +103,7 @@ interface AgentOptions {
   lazyMask?: boolean;
   onMacro?: (side: 0 | 1, state: BattleState, macroId: number) => void;
 }
+/** 把已加载的策略绑定到席位和随机源，返回按帧给出输入的玩家。 */
 export function createAgent(
   policy: Record<string, any>,
   {
@@ -160,6 +168,7 @@ export function createAgent(
     buttons6: 0,
     selfAction: 0,
     ...decisionCounters(),
+    /** 按策略节奏决定是否重新采样，返回当前世界方向的按键。 */
     word(state: BattleState, frame = 0) {
       const [selfAct, oppAct] = extractActionIds(state, side);
       agent.selfAction = selfAct;
@@ -190,6 +199,7 @@ export function createAgent(
       }
       if (policy.useActionMask) agent.buttons6 &= extractActionMaskV2(state, side).btnMask;
       const { direction } = state.players[side];
+      /** 按策略节奏决定是否重新采样，返回当前世界方向的按键。 */
       const word = decodeEgoAction(agent.dir9, agent.buttons6, direction);
       prevEgoWord = toEgoWord(word, direction);
       return word;
@@ -199,6 +209,7 @@ export function createAgent(
 }
 
 // 仅在合法项间采样：温度非正时选最高分，正温度时按温度缩放后的 softmax 抽样。
+/** 按温度生成候选宏的尝试顺序，供策略按排名逐个检查是否合法。 */
 export function createMacroRanking(count: number, temp: number, rng: () => number) {
   const order = Array.from({ length: count }, (_, i) => i);
   const scores = new Float64Array(count);
@@ -283,6 +294,7 @@ function createMacroAgent(
     buttons6: 0,
     selfAction: 0,
     ...decisionCounters(),
+    /** 按策略节奏决定是否重新采样，返回当前世界方向的按键。 */
     word(state: BattleState) {
       if (state === previous) return previousWord;
       if (
@@ -374,6 +386,7 @@ function createMacroAgent(
   return agent;
 }
 
+/** 比较双方剩余体力，按第二方的策略类型返回胜者标签，等血记平局。 */
 export function matchWinner(p1Hp: number, p2Hp: number, opponentType: string) {
   if (p1Hp > p2Hp) return 'neural_p1';
   if (p2Hp > p1Hp) return opponentType === 'neural' ? 'neural_p2' : 'lua_p2';

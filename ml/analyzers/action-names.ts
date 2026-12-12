@@ -1,3 +1,8 @@
+/**
+ * 【ml/analyzers/ 对局分析层】为战斗分析提供动作编号到名称的对照表。
+ * 回放报告可据此把引擎动作编号显示为可读招式名。
+ */
+
 export const names: Record<number, string> = {
   6: '跳8',
   7: '跳9',

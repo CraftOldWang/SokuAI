@@ -1,3 +1,8 @@
+/**
+ * 【env/ 对局编排层】规定采集器和工作端如何交换二进制消息。
+ * 按契约和特征布局编解码握手、动作批次与决策结果。
+ */
+
 import {
   contractFingerprints,
   verifyFingerprints,
@@ -16,20 +21,27 @@ import type { MacroAction } from '../../agents/neural/macro-controller.ts';
 
 const protocol = loadWorkerProtocolContract();
 const HEADER = 16;
+/** 握手同时比较契约指纹、特征块顺序和循环记忆规则。 */
 export type Hello = ContractFingerprints & RecurrentSemantics & { blockIds: readonly string[] };
+/** 用 envId 将宏编号和延迟桶路由到指定环境。 */
 export type ActionRecord = MacroAction & { envId: number };
+/** observation 用于下一决策，结束时另带重置前的 finalObservation。 */
 export type TransitionRecord = SemiMdpTransition<FeatureBuffers> & {
   envId: number;
+  /** 继续采样用的观测，跨局时旧局末帧单独保存在 finalObservation。 */
   observation: FeatureBuffers;
 };
+/** 用工作端和请求编号配对消息，type 决定后续载荷。 */
 export type Packet = { workerId: number; requestId: number } & (
   | { type: 'hello'; hello: Hello }
   | { type: 'step'; actions: ActionRecord[] }
   | { type: 'stepResult'; transitions: TransitionRecord[] }
 );
+/** 将本地指纹、布局顺序和记忆配置组成握手内容。 */
 export function makeHello(layout: FeatureLayout, semantics = protocol.recurrentSemantics): Hello {
   return { ...contractFingerprints(), blockIds: layout.blockIds, ...semantics };
 }
+/** 任一契约、块顺序或记忆开关不匹配时中止握手。 */
 export function checkHello(expected: Hello, received: Hello) {
   verifyFingerprints(received);
   if (JSON.stringify(expected.blockIds) !== JSON.stringify(received.blockIds))
@@ -40,6 +52,7 @@ export function checkHello(expected: Hello, received: Hello) {
   )
     throw Error('Recurrent semantics mismatch');
 }
+/** 从包头推算含头总长度，头未收齐时返回 Infinity，超大载荷会报错。 */
 export function packetSize(header: Buffer) {
   if (header.length < HEADER) return Infinity;
   if (header.readUInt16LE(0) !== protocol.schemaVersion)
@@ -51,6 +64,7 @@ export function packetSize(header: Buffer) {
 // 链路 4 · 流式二进制拆包。调用方用 packetLength 解释各自的包头，生成器按顺序交出完整包，能处理半包和同一块里的多个包。
 // Pipe chunks can split a header or payload at any byte. Copy a fragmented
 // payload once into its final buffer instead of concatenating it per chunk.
+/** 把任意分块的字节流拼成完整消息逐包交出，流结束时检查残包。 */
 export async function* readBinaryPackets(
   stream: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
   packetLength: (header: Buffer) => number = packetSize,
@@ -165,6 +179,7 @@ class Cursor {
       observeForcedSpan: this.bool(value?.observeForcedSpan),
     };
   }
+  /** 继续采样用的观测，跨局时旧局末帧单独保存在 finalObservation。 */
   observation(layout: FeatureLayout, source?: FeatureBuffers) {
     const result = source ?? allocateObservation(layout);
     const { dense, tokens, validityMask } = result;
@@ -203,6 +218,7 @@ class Cursor {
   }
   transition(layout: FeatureLayout, v?: TransitionRecord): TransitionRecord {
     const envId = this.u32(v?.envId);
+    /** 继续采样用的观测，跨局时旧局末帧单独保存在 finalObservation。 */
     const observation = this.observation(layout, v?.observation);
     const reward = this.float(v?.reward),
       durationFrames = this.u32(v?.durationFrames),
@@ -236,6 +252,7 @@ class Cursor {
 function observationBytes(layout: FeatureLayout) {
   return 4 * (layout.denseDim + layout.tokenDim) + layout.entityCapacity;
 }
+/** 按布局预计算字节数并写入小端消息，末帧观测按需附加。 */
 export function encodePacket(packet: Packet, layout: FeatureLayout = createLayout()) {
   const size = observationBytes(layout);
   const payload =
@@ -269,6 +286,7 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
   if (c.offset !== c.bytes.length) throw Error('Payload length mismatch');
   return c.bytes;
 }
+/** 按约定布局还原消息，校验包长、类型和剩余字节。 */
 export function decodePacket(bytes: Buffer, layout: FeatureLayout = createLayout()): Packet {
   if (bytes.length !== packetSize(bytes)) throw Error('Payload length mismatch');
   const c = new Cursor(bytes);

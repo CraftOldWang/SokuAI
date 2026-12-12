@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】把通用规划器选出的宏展开为逐帧输入。
+ * 控制器提交宏与延迟，执行器按实战反馈核对动作是否生效。
+ */
+
 import type { BattleState, Side } from '../../battle/types.ts';
 import type { MacroExecutor, MacroPlan, MacroState, DelayBucket } from '../../contracts/index.ts';
 import { downed, inRange, character } from '../mechanics/generic.ts';
@@ -13,6 +18,7 @@ import {
 } from '../planner/generic.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
+/** 为一个席位维护执行进度，持续动作按 holdCadence 重新决策，指令动作到期核对结果。 */
 export function createGenericMacroExecutor(
   options: GenericOptions & { side: Side; holdCadence?: number },
 ): MacroExecutor {
@@ -58,6 +64,7 @@ export function createGenericMacroExecutor(
     previous = null;
   }
   return {
+    /** 用延迟帧数查找当前合法方案，已有宏在执行或对应桶无解时抛错。 */
     startMacro(state, m, delay: DelayBucket = 0) {
       observe(state);
       character(state.players[side], options.charId);
@@ -70,10 +77,12 @@ export function createGenericMacroExecutor(
       elapsed = 0;
       previous = null;
     },
+    /** 先用当前帧结算旧计划，战斗中且已空闲时才需要检查下一决策。 */
     needsDecision(state) {
       observe(state);
       return !active && state.matchState === fighting;
     },
+    /** 等待期间按计划保持方向，等待结束后依次送出指令按键。 */
     nextWord(state) {
       observe(state);
       if (!active) return 0;
@@ -84,6 +93,7 @@ export function createGenericMacroExecutor(
         ? (plan.waitWord ?? 0)
         : plan.words[Math.min(elapsed - plan.wait, plan.words.length - 1)];
     },
+    /** 执行中返回当前宏和已过帧数，空闲时返回最近一次结算状态。 */
     status() {
       return active
         ? {
@@ -95,9 +105,11 @@ export function createGenericMacroExecutor(
           }
         : last;
     },
+    /** 只看上一次已经结束的宏，便于在新宏执行中读取旧结果。 */
     lastOutcome() {
       return last;
     },
+    /** 将执行中、成功、中断或无效映射为契约中的结果编号。 */
     outcomeCode() {
       if (active) return MACRO_OUTCOME.pending;
       if (last.interruptReason === 'round-change') return MACRO_OUTCOME.interrupted;

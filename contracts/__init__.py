@@ -1,3 +1,8 @@
+"""【contracts/ 跨语言契约层】
+集中导出动作、观测和通信协议的类型与读取入口。
+网络和采集器通过这里加载共享 JSON，并与对端核对指纹。
+"""
+
 from .schema import (
     ActionContract,
     BlockSpec,

@@ -1,3 +1,8 @@
+/**
+ * 【ml/train/rewards/ 奖励层】按常规对局奖励配置逐帧记账。
+ * 工作端交入引擎事件与战局，按系数和上限计算增量并保留整局明细。
+ */
+
 import type {
   BattleState,
   BattleData,
@@ -42,6 +47,7 @@ const wireName = (term: string, own: boolean) => {
   return term;
 };
 
+/** 为指定席位创建常规奖励账本，clean_v2 要求本方为妖梦，take 只取走待结算增量。 */
 export function normalMatchReward(
   profile: string,
   side: Side,
@@ -185,10 +191,12 @@ export function normalMatchReward(
   return {
     ledger,
     totals,
+    /** 在引擎推进前检查收招窗口，并清空上一帧命中目标。 */
     before(state: BattleState) {
       for (const i of [0, 1]) witnessTail(i, state.players[i], state.players[1 - i]);
       victimOfHit.fill(null);
     },
+    /** 将本帧原始战斗事件归入对应角色和奖励分项。 */
     event(e: EngineEvent, state: BattleState) {
       spells?.event(e);
       const i = e.side,
@@ -249,6 +257,7 @@ export function normalMatchReward(
         }
       }
     },
+    /** 对比前后状态更新出招与连段记录，在回合边界结算。 */
     frame(before: BattleState, after: BattleState, roundEnd: boolean, terminal = roundEnd) {
       for (const i of [0, 1]) {
         const p = after.players[i],
@@ -299,11 +308,13 @@ export function normalMatchReward(
       }
     },
     // 只有完整对战结束、双方得分不同且从常规开局开始时才计胜负项；快照或截断仍保留逐帧奖励。
+    /** 只为从常规开局完成且分出胜负的比赛结算一次胜负项。 */
     finishMatch(complete: boolean, score: readonly number[]) {
       if (!matchClosed && complete && !snapshot && score[0] !== score[1])
         add('match', Number(score[1] > score[0]));
       matchClosed = true;
     },
+    /** 返回自上次提取以来的奖励并清零待取值，整局明细继续保留。 */
     take() {
       const amount = reward;
       reward = 0;

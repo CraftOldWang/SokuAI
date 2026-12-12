@@ -1,3 +1,8 @@
+/**
+ * 【features/ 观测编码层】按模型指定的块顺序计算各类特征偏移。
+ * 从契约读取规格并绑定写入函数，向推理和通信层提供尺寸与指纹。
+ */
+
 import {
   loadObservationContract,
   computeContractFingerprint,
@@ -17,6 +22,7 @@ export const featureRegistry: ReadonlyMap<string, FeatureBlock> = new Map(
   blocks.map((block) => [block.id, Object.freeze(block)]),
 );
 export const defaultBlockIds = Object.freeze([...featureRegistry.keys()]);
+/** 按 ids 顺序累计三类偏移，拒绝重复块或未知块，可同时校验预期指纹。 */
 export function createLayout(
   ids: readonly string[] = defaultBlockIds,
   expectedFingerprint?: string,
@@ -69,7 +75,9 @@ export function createLayout(
     fingerprint,
   });
 }
+/** 一份不可变的写入计划，包含每块在三组数组中的起点和总容量。 */
 export type FeatureLayout = ReturnType<typeof createLayout>;
+/** 比较布局指纹，防止维度相同但块顺序不同的模型误读输入。 */
 export function assertLayoutCompatible(layout: FeatureLayout, received: string) {
   assertContractCompatible(layout.fingerprint, received);
 }

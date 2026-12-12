@@ -1,3 +1,8 @@
+/**
+ * 【agents/neural/ 神经策略层】将磁盘模型或训练进程发来的参数装配成策略。
+ * 策略加载器和采样进程用这里的权重视图执行前向计算。
+ */
+
 // Published frame and macro checkpoints use separate observation arrays and packed tensors.
 import {
   ENV_DIM,
@@ -170,6 +175,7 @@ function packWeights(weights: Record<string, number[] | number[][]>, shared = fa
 
 // The first weight packet carries the model metadata and ordered tensor shapes.
 // Subsequent packets contain only the Float32 data in the same order.
+/** 拆出可选的 JSON 元数据和权重字节视图，后续更新包可只含权重。 */
 export function readPolicyWeights(packet: Buffer) {
   const metadataEnd = 4 + packet.readUInt32LE(0);
   if (metadataEnd > packet.length) throw Error('Truncated actor weight metadata');
@@ -202,6 +208,7 @@ function flatModelSource({ tensors, ...metadata }: Record<string, any>, buffer: 
   return { ...metadata, packedWeights };
 }
 
+/** 按元数据中张量的顺序切分连续浮点数，长度必须恰好匹配。 */
 export function loadFlatGRUPolicy(model: Record<string, any>, buffer: ArrayBufferLike) {
   return loadGRUPolicy(flatModelSource(model, buffer));
 }
@@ -213,6 +220,7 @@ function normalization(model: Record<string, any>) {
   );
 }
 
+/** 按温度从方向分数中选一个下标，随机源由调用方提供。 */
 export function sampleDir(logits: Float32Array, temp: number, rng: () => number) {
   if (temp <= 0) {
     let best = 0;
@@ -239,6 +247,7 @@ export function sampleDir(logits: Float32Array, temp: number, rng: () => number)
   return probs.length - 1;
 }
 
+/** 从模型参数构建前向计算和延迟预测接口。 */
 export function loadPolicy(modelJson: Record<string, any>) {
   const w = modelJson.packedWeights ?? packWeights(modelJson.weights);
   const linear = linearKernel(w);
@@ -308,6 +317,7 @@ export function loadPolicy(modelJson: Record<string, any>) {
   return { forward, delay, maskPrevInput, version: modelJson.version ?? 'model' };
 }
 
+/** 装配带循环记忆的策略，支持已打包的权重。 */
 export function loadGRUPolicy(modelJson: Record<string, any>) {
   const raw = modelJson.packedWeights ?? modelJson.weights;
   const { hiddenDim, delay, selfDim, envDim, selfVocab, oppVocab } = modelJson;
@@ -493,6 +503,7 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
   };
 }
 
+/** 读取 JSON 或二进制模型，shared 只对二进制权重启用共享内存。 */
 export async function readModelSource(path: string, shared = false) {
   const { readFile } = await import('node:fs/promises');
   if (String(path).endsWith('.bin')) {
@@ -504,6 +515,7 @@ export async function readModelSource(path: string, shared = false) {
   return JSON.parse(await readFile(path, 'utf8'));
 }
 
+/** 将权重放入共享内存，让多个采样线程复用同一份参数。 */
 export async function loadSharedModelSource(path: string) {
   const { weights, ...model } = await readModelSource(path, true);
   if (model.packedWeights) return model;

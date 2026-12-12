@@ -1,3 +1,8 @@
+/**
+ * 【macro/ 宏动作层】将动作契约中的下标、结果码和节拍转成共享常量。
+ * 规划、采样和执行共用同一套宏顺序和延迟桶映射。
+ */
+
 import { loadActionContract } from '../contracts/index.ts';
 import type { DelayBucket } from '../contracts/index.ts';
 
@@ -14,6 +19,7 @@ if (
 export const MACRO_NAMES = Object.freeze(actions.macroNames);
 export const MACRO_COUNT = MACRO_NAMES.length;
 export const MACRO_OUTCOME = Object.freeze(actions.outcomeCodes) as typeof outcomes;
+/** 下标对应掩码位，数组中的值才是执行器接收的有效帧延迟。 */
 export const DELAY_BUCKETS = Object.freeze(actions.delayBuckets) as readonly DelayBucket[];
 export const DELAY_COUNT = DELAY_BUCKETS.length;
 export const DEFAULT_HOLD_CADENCE = actions.defaultHoldCadence;

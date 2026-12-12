@@ -1,9 +1,15 @@
+/**
+ * 【ml/analyzers/ 对局分析层】识别压制中逃脱被抓以及危险招式被反击的机会。
+ * 事件观察器结合动作窗口，把结果交给行为计数和战斗奖励。
+ */
+
 import type { BattleState, PlayerState, EngineEvent, Side } from '../../battle/types.ts';
 import type { BattleObserver, ObserverFrame } from './observer.ts';
 import type { BattleEvent } from '../../battle/events.ts';
 import { chargeNormal } from '../../macro/mechanics/youmu.ts';
 // The crush event names only the victim. The engine emits the causing
 // blockedContact immediately after resolving that collision, including its object.
+/** 跟踪本方压制，用紧随破防的防御接触记录定位攻击来源并上报结果。 */
 export function pressureOutcomes(side: Side, report: (key: string) => void) {
   type Crush = { contact: EngineEvent; spiritDrained: boolean };
   const crushes: Crush[] = [];
@@ -19,6 +25,7 @@ export function pressureOutcomes(side: Side, report: (key: string) => void) {
     traded = false,
     rebound: { reachable: boolean; attempted: boolean; punished: boolean } | undefined;
   return {
+    /** 按到达顺序关联破防标记与造成破防的防御接触。 */
     event(e: EngineEvent) {
       if (e.side !== side) {
         if (e.kind === 'spiritBlocked') spiritDrained = e.amount > 0;
@@ -42,6 +49,7 @@ export function pressureOutcomes(side: Side, report: (key: string) => void) {
       } else if (e.kind === 'hit') victim = e.actionId;
       else if (e.kind === 'comboHit' && e.amount > 0) damage = true;
     },
+    /** 对比双方前后动作，更新压制结果和反击窗口。 */
     frame(before: BattleState, after: BattleState, terminal: boolean) {
       const old = before.players[side],
         p = after.players[side];
@@ -111,6 +119,7 @@ const pressureStats = () => ({
   punished623C: 0,
 });
 const escape = (id: number) => (id >= 208 && id <= 212) || (id >= 220 && id <= 226);
+/** 跟踪对手防御后的逃脱及妖梦 623C 被防后的反击窗口。 */
 export class PressurePunish implements BattleObserver<ReturnType<typeof pressureStats>> {
   readonly side: Side;
   private counts = pressureStats();
@@ -118,9 +127,11 @@ export class PressurePunish implements BattleObserver<ReturnType<typeof pressure
   private escaping = false;
   private unsafe = false;
   private action = -1;
+  /** 选择施压方，另一席位作为逃脱或被反击的一方。 */
   constructor(side: Side = 0) {
     this.side = side;
   }
+  /** 清空计数和跨帧保留的压制、逃脱及收招状态。 */
   reset() {
     this.counts = pressureStats();
     this.clear();
@@ -130,9 +141,11 @@ export class PressurePunish implements BattleObserver<ReturnType<typeof pressure
     this.escaping = this.unsafe = false;
     this.action = -1;
   }
+  /** 返回压制机会和实际抓逃、反击次数的副本。 */
   summary() {
     return { ...this.counts };
   }
+  /** 对手防御后开启 45 帧窗口，处理完接触再关闭失效的反击机会。 */
   observe(events: readonly BattleEvent[], frame?: ObserverFrame) {
     const foe = 1 - this.side;
     if (frame) this.action = frame.before.state.players[foe].actionId;

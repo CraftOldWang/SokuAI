@@ -1,3 +1,8 @@
+"""【ml/networks/ 模型持久化层】
+把权重与网络尺寸、观测布局和契约指纹一起保存。
+训练器写出检查点，加载端据此重建策略，JavaScript 推理端使用精简的 JSON 权重。
+"""
+
 from __future__ import annotations
 
 import json
@@ -19,6 +24,7 @@ from .policy import Policy
 
 
 def fingerprints() -> dict[str, str]:
+    """分别计算动作、观测和工作进程协议的 SHA-256 指纹，供握手和加载检查点时比对。"""
     return {
         "actionsFingerprint": compute_contract_fingerprint(load_action_contract()),
         "observationFingerprint": compute_contract_fingerprint(load_observation_contract()),
@@ -27,6 +33,7 @@ def fingerprints() -> dict[str, str]:
 
 
 def metadata(model: Policy) -> dict[str, Any]:
+    """提取重建编码器所需的尺寸、块顺序、共享嵌入表和循环规则，附上契约指纹。"""
     enc = model.encoder
     return {
         "schemaVersion": 1,
@@ -46,12 +53,17 @@ def metadata(model: Policy) -> dict[str, Any]:
 
 
 def save_checkpoint(model: Policy, path: Path) -> None:
+    """将策略的完整参数和元数据写入 path，文件中不含优化器状态。"""
     torch.save({**metadata(model), "weights": model.state_dict()}, path)
 
 
 def load_checkpoint(
     path: Path, model: Policy | None = None, *, semantics: RecurrentSemantics | None = None
 ) -> Policy:
+    """在 CPU 上读取检查点，核对契约、可选循环约定和模型元数据后严格加载权重。
+
+    传入 model 时就地更新该实例，否则按保存的配方构建默认策略。
+    """
     data = torch.load(path, map_location="cpu", weights_only=True)
     if data.get("fingerprints") != fingerprints():
         raise ValueError("Contract fingerprint mismatch")
@@ -75,7 +87,7 @@ def load_checkpoint(
 
 
 def export_weights(model: Policy, path: Path) -> None:
-    """Export the actor in JsMacroBackend order. GRUCell uses the same gates as GRU layer zero."""
+    """按 JsMacroBackend 的命名导出 JSON，省去价值头和辅助头，将 GRUCell 参数映射到第 0 层。"""
     weights = {}
     for key, tensor in model.state_dict().items():
         if key.startswith(("value_head.", "aux_heads.")):

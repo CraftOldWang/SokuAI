@@ -1,3 +1,8 @@
+/**
+ * 【features/ 观测编码层】给跨角色宏模型组装额外观测。
+ * 通用规划和推理入口用共用特征块编码角色差异及手牌。
+ */
+
 import type { BattleState, Side } from '../battle/types.ts';
 export * from '../macro/vocabulary.ts';
 export {
@@ -16,6 +21,7 @@ export { labelGenericDecision } from '../macro/replay/generic.ts';
 import { MACRO_EXTRA_DIM } from '../macro/vocabulary.ts';
 import { GENERIC_MACRO_V3_SCHEMA, MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './frame.ts';
 import { writeMacroContext } from './blocks/macro-context.ts';
+/** 按指定角色写宏上下文，通用第三版追加手牌特征，可传 out 复用空间。 */
 export function extractGenericMacroExtraFeatures(
   state: BattleState,
   side: Side,

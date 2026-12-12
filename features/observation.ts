@@ -1,6 +1,12 @@
+/**
+ * 【features/ 观测编码层】将战局按布局写进可复用的观测数组。
+ * 宏控制器逐帧调用，特征块只改写预先分给自己的区段。
+ */
+
 import { createLayout, assertLayoutCompatible, type FeatureLayout } from './layout.ts';
 import type { FeatureBuffers, ObservationInput } from './types.ts';
 
+/** 按布局一次分配浮点、整数和有效位数组，供后续多帧复用。 */
 export function allocateObservation(layout: FeatureLayout): FeatureBuffers {
   return {
     dense: new Float32Array(layout.denseDim),
@@ -9,10 +15,12 @@ export function allocateObservation(layout: FeatureLayout): FeatureBuffers {
   };
 }
 // Views are bound once. The returned observation is valid until the next write.
+/** 预先绑定每块的数组视图，避免逐帧重新切片分配。 */
 export class FeatureWriter {
   readonly layout: FeatureLayout;
   readonly buffers: FeatureBuffers;
   readonly #steps: ((input: ObservationInput) => void)[];
+  /** 校验缓冲区类型和长度，可同时核对模型指定的布局指纹。 */
   constructor(
     layout: FeatureLayout = createLayout(),
     buffers = allocateObservation(layout),
@@ -40,6 +48,7 @@ export class FeatureWriter {
       return (input) => e.block.write(input, view);
     });
   }
+  /** 先清零再填入当前帧，返回同一组数组，跨帧保存需在下次写入前复制。 */
   write(input: ObservationInput) {
     this.buffers.dense.fill(0);
     this.buffers.tokens.fill(0);

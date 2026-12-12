@@ -1,19 +1,30 @@
+/**
+ * 【agents/neural/ 神经策略层】用 JavaScript 跑宏动作模型的一步推理。
+ * 接收特征缓冲区，更新 GRU 记忆并给采样器提供两组分数。
+ */
+
 import { layerNorm, siluInPlace, erf, gruStep } from './kernels.ts';
 import type { FeatureBuffers, FeatureLayout } from '../../features/index.ts';
 import type { RecurrentSemantics } from '../../contracts/index.ts';
 import { MACRO_COUNT, DELAY_COUNT } from '../../macro/vocabulary.ts';
 import type { MacroOptions } from './macro-controller.ts';
 
+/** 宏动作分数和延迟分数，后者可在选定宏编号后按需计算。 */
 export interface InferenceResult {
   macroLogits: ArrayLike<number>;
   delayLogits: ArrayLike<number> | ((macroId: number) => ArrayLike<number>);
 }
+/** 控制器负责决定何时观察，后端负责维护跨帧记忆。 */
 export interface InferenceBackend {
   readonly options?: MacroOptions;
+  /** 按本局约定初始化记忆，换回合是否调用由控制器决定。 */
   reset(semantics: RecurrentSemantics): void;
+  /** 消费一次观测并推进一次记忆，返回尚未采样的分数。 */
   infer(input: FeatureBuffers): InferenceResult;
 }
+/** 权重可用普通向量、嵌套矩阵或连续浮点数组表示。 */
 export type Tensor = number[] | number[][] | Float32Array;
+/** 随模型保存的输入顺序、嵌入表、宏模式和记忆规则。 */
 export interface MacroRecipe {
   blockIds: readonly string[];
   layoutFingerprint: string;
@@ -21,8 +32,10 @@ export interface MacroRecipe {
   holdCadence?: number;
   recurrentSemantics: RecurrentSemantics;
   /** In layout token order. Unmapped IDs select row zero. */
+  /** 按布局中的类别顺序查嵌入表，未映射的编号使用第零行。 */
   embeddings: readonly { table: string; vocab?: Record<number, number> }[];
 }
+/** 把网络权重与训练时的特征配方绑定，供加载器检查布局。 */
 export interface MacroModel {
   arch: 'gru_macro';
   recipe: MacroRecipe;
@@ -53,10 +66,12 @@ function matrix(raw: Tensor, rows: number, name: string) {
 }
 // PyTorch GRU gate order is reset, update, candidate. The next step receives
 // the unnormalized hidden state; only the two output heads see layer norm.
+/** 为单个玩家保存 GRU 隐状态，并复用各层计算空间。 */
 export class JsMacroBackend implements InferenceBackend {
   readonly options: MacroOptions;
   readonly #hidden: Float32Array;
   readonly #forward: (input: FeatureBuffers) => InferenceResult;
+  /** 按布局连接稠密特征和嵌入向量，预先准备各层权重与缓冲区。 */
   constructor(model: MacroModel, layout: FeatureLayout) {
     const { weights: w, recipe, hiddenDim: h } = model;
     this.options = {
@@ -145,10 +160,12 @@ export class JsMacroBackend implements InferenceBackend {
       };
     };
   }
+  /** 更新记忆规则并将隐藏向量清零。 */
   reset(semantics: RecurrentSemantics) {
     this.options.semantics = semantics;
     this.#hidden.fill(0);
   }
+  /** 推进 GRU 后先算宏分数，选定宏后应在下次推理前计算延迟。 */
   infer(input: FeatureBuffers) {
     return this.#forward(input);
   }

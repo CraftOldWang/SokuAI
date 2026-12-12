@@ -1,3 +1,8 @@
+"""【ml/networks/ 共享神经网络层】
+按观测契约确定输入宽度，把连续特征和离散编号编码成循环状态。
+策略的各个输出头共享编码结果，采集器保存隐藏状态供下一步使用。
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -17,6 +22,7 @@ from contracts.schema import JsonValue
 
 @dataclass(frozen=True)
 class Layout:
+    """按块顺序保存每块的数值宽度、编号数和实体槽数。槽数为零表示普通块。"""
     block_ids: tuple[str, ...]
     # dense width, token width, entity count (zero for a flat block)
     entries: tuple[tuple[int, int, int], ...]
@@ -24,18 +30,22 @@ class Layout:
 
     @property
     def dense_dim(self) -> int:
+        """将实体块按槽数展开，统计单条观测的数值列数，有效位另计。"""
         return sum(d * (n or 1) for d, _, n in self.entries)
 
     @property
     def token_dim(self) -> int:
+        """统计展开后每条观测需要查询嵌入表的编号数。"""
         return sum(t * (n or 1) for _, t, n in self.entries)
 
     @property
     def capacity(self) -> int:
+        """汇总所有实体槽数，也是数值输入末尾需要追加的有效位数。"""
         return sum(n for _, _, n in self.entries)
 
 
 def create_layout(block_ids: tuple[str, ...]) -> Layout:
+    """按 block_ids 顺序展开契约并计算布局指纹，拒绝空列表、重复块和未知块。"""
     contract = load_observation_contract()
     if (
         not block_ids
@@ -63,6 +73,8 @@ def create_layout(block_ids: tuple[str, ...]) -> Layout:
 
 
 class StateEncoder(nn.Module):
+    """将每行观测与上一决策的记忆送入 GRU，分别提供给输出头和下一次决策。"""
+
     def __init__(
         self,
         block_ids: tuple[str, ...],
@@ -71,6 +83,7 @@ class StateEncoder(nn.Module):
         vocab_size: int = 1024,
         embedding_dim: int = 8,
     ):
+        """按布局和嵌入维度确定输入宽度，未指定循环规则时采用工作进程协议的约定。"""
         super().__init__()
         self.layout = create_layout(block_ids)
         self.hidden_dim = hidden_dim
@@ -86,6 +99,7 @@ class StateEncoder(nn.Module):
         self.out_ln = nn.LayerNorm(hidden_dim)
 
     def initial(self, count: int) -> Tensor:
+        """为 count 个环境建立 [count, hidden_dim] 全零记忆，设备和精度跟随嵌入表。"""
         return self.embedding.weight.new_zeros((count, self.hidden_dim))
 
     def forward(
@@ -97,7 +111,11 @@ class StateEncoder(nn.Module):
         round_start: Tensor | None = None,
         forced: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """One observation per row. Dense features include trailing entity validity bytes."""
+        """每行处理一条观测，dense 末尾为有效位，越界编号映射到 0。
+
+        按 RecurrentSemantics 先清零新回合的记忆，再决定强制动作行是否沿用旧状态。
+        两个 [批量, hidden_dim] 输出依次为归一化特征和供下一步使用的原始状态。
+        """
         if hidden is None:
             hidden = self.initial(len(dense))
         if self.semantics["resetOnRound"] and round_start is not None:

@@ -1,3 +1,8 @@
+/**
+ * 【features/ 观测编码层】为妖梦策略补充半灵、掩护弹和分身状态。
+ * 从场上物件与本方计时器提取信息，写入妖梦专用观测区。
+ */
+
 import type {
   BattleState,
   BattleData,
@@ -18,6 +23,7 @@ import {
 // 15–16 读取 mem[2257] 和偏移 2258 的 i16 标志；17 是掩护弹数，18–21 是距对手最近的掩护弹相对位置与速度。
 // 22 为调用方跟踪的可取消接触经过时间除以 30。
 export const MYON_FEATURES = 23;
+/** 从 at 起写半灵和最近掩护弹的相对运动，cancelContactAge 以帧传入。 */
 export function writeMyonFeatures(
   out: Float32Array,
   at: number,
@@ -70,6 +76,7 @@ export function writeMyonFeatures(
   out[at + 22] = cancelContactAge / 30;
 }
 
+/** 从 offset 起写分身是否开启、剩余时间和相关标志。 */
 export function writeCloneFeatures(out: Float32Array, offset: number, p: PlayerState) {
   const timer = cloneTimer(p),
     active = timer > 0;
@@ -80,6 +87,7 @@ export function writeCloneFeatures(out: Float32Array, offset: number, p: PlayerS
 }
 export const myon: FeatureBlock = {
   id: 'myon',
+  /** 妖梦席位依次写半灵和分身信息，其他角色保留预先清零的槽位。 */
   write({ state, side, data, cancelContactAge = 0 }, { dense }) {
     if (state.players[side].characterId !== 5) return;
     writeMyonFeatures(dense, 0, state, side, data, cancelContactAge);

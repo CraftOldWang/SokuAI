@@ -1,4 +1,7 @@
-"""Deferred readout of sampled CUDA spans in milliseconds."""
+"""【metrics/ GPU 计时层】
+在当前 CUDA 流中插入成对的 torch.cuda.Event，延后读取毫秒数。
+训练和采集循环每步轮询已完成的事件，收尾时可等待余下的样本。
+"""
 
 from __future__ import annotations
 
@@ -14,14 +17,10 @@ if TYPE_CHECKING:
 
 
 class CudaEventTimer:
-    """Time work enqueued on the CUDA stream current at start().
-
-    Call start() and end() for each span. The first span and every sample_every
-    spans after it enqueue events. Poll or flush at batch boundaries to reclaim
-    completed events. When CUDA is unavailable the timer returns no readings.
-    """
+    """按固定间隔采样 GPU 工作区间，让调用方在后续批次回收耗时。"""
 
     def __init__(self, *, enabled: bool = True, sample_every: int = 1) -> None:
+        """从首段开始每 sample_every 段采一次。间隔至少为 1，缺少 CUDA 时自动停用。"""
         if sample_every < 1:
             raise ValueError("sample_every must be positive")
         self._backend: tuple[Callable[[], Event], Callable[[], Stream]] | None = None
@@ -43,11 +42,12 @@ class CudaEventTimer:
 
     @property
     def enabled(self) -> bool:
+        """指示计时器是否已取得可用的 CUDA 事件和流接口。"""
         return self._backend is not None
 
     @contextmanager
     def record(self) -> Iterator[None]:
-        """Enqueue a sampled span. Read completed timings at a later boundary."""
+        """用上下文包住待测操作，退出时即使发生异常也会结束本次记录。"""
         self.start()
         try:
             yield
@@ -55,7 +55,7 @@ class CudaEventTimer:
             self.end()
 
     def start(self) -> bool:
-        """Enqueue the start event when this span is sampled."""
+        """命中采样时在当前流记录起点并给出 True。已开始的采样区间不能嵌套。"""
         if self._backend is None:
             return False
         if self._active is not None:
@@ -72,7 +72,7 @@ class CudaEventTimer:
         return True
 
     def end(self) -> None:
-        """Enqueue the end event on the start stream without waiting."""
+        """在起点所在流排入终点事件，把事件对交给待回收队列，立即交还控制权。"""
         if self._backend is None or self._active is None:
             return
         start, stream = self._active
@@ -82,11 +82,11 @@ class CudaEventTimer:
         self._active = None
 
     def poll_ready(self) -> list[float]:
-        """Return completed measurements without waiting for pending events."""
+        """无阻塞地取走已完成区间的毫秒数，未完成的事件留到下次轮询。"""
         return self.flush()
 
     def flush(self, *, synchronize: bool = False) -> list[float]:
-        """Collect completed spans. Wait for queued end events only when requested."""
+        """扫描一轮待回收队列并收集毫秒数。仅 synchronize=True 时逐个等待终点事件。"""
         readings: list[float] = []
         for _ in range(len(self._pending)):
             start, end = self._pending[0]

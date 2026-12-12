@@ -1,1 +1,4 @@
-"""Local HTML views of offline training reports."""
+"""【dashboard/ 独立看板应用】
+将本地训练报告和评估结果整理成可浏览的图表。
+静态导出和实时服务共用报告读取与页面渲染逻辑。
+"""

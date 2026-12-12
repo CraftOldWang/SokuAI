@@ -1,3 +1,8 @@
+/**
+ * 【scenarios/ 场景层】判定抓受身、挥空反击和蕾米莉亚反弹后的反击。
+ * 工作端输入引擎事件及前后帧，练习器按机会窗口统计结果和奖励。
+ */
+
 import type { BattleState, Side } from '../../battle/types.ts';
 // 链路 4 · 专项快照练习。提供受身和蕾米莉亚 22B 陪练输入，结合引擎事件与前后帧判定抓受身、挥空反击和反弹后的反击。
 import { rewardIndex } from '../../contracts/rewards.ts';
@@ -10,6 +15,7 @@ export { inAirTech, techCandidate };
 export { remilia22bOpponent, responses, techDefense } from '../../battle/queries/tech.ts';
 // One bonus per actual tech, or per original whiff. Trading, blocking or
 // leaving the original recovery closes the clean punish opportunity.
+/** 按练习类别建立跟踪器，每次实际受身或原始挥空机会最多奖励一次。 */
 export function specialistDrill(
   initial: BattleState,
   side: Side,
@@ -37,6 +43,7 @@ export function specialistDrill(
   };
   return {
     stats,
+    /** 记录本帧命中、被打和防御情况，供练习结算使用。 */
     event(e: import('../../battle/types.ts').EngineEvent) {
       if (e.kind === 'comboHit' && e.amount > 0) {
         if (e.side === side) hit = true;
@@ -46,6 +53,7 @@ export function specialistDrill(
       if (e.kind === 'spiritBlocked' || e.kind === 'wrongblock') blocked = true;
       if (e.kind === 'blockedContact' && e.side === side && e.actionId === 560) blocked22b = true;
     },
+    /** 对比前后状态结算本次机会并返回奖励，随后清空帧内事件。 */
     tick(before: BattleState, after: BattleState) {
       const p = before.players[1 - side],
         q = after.players[1 - side];

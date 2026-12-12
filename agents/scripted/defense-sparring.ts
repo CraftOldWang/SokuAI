@@ -1,3 +1,8 @@
+/**
+ * 【agents/scripted/ 陪练层】模拟陪练对手在防守、受身和反击时的习惯。
+ * 环境指定风格与种子，控制器根据帧状态和事件调整按键。
+ */
+
 import { advance, startMatch } from '../../battle/engine.ts';
 import {
   isFighting,
@@ -38,6 +43,7 @@ type Tuning = Record<
   number
 > & { wakeupMix?: boolean; whiffPunish?: boolean };
 type NormalProfile = (typeof normalDefenseProfiles)[number];
+/** 选择陪练的防守习惯或切换风格的方式。 */
 export type SparringProfile =
   | NormalProfile
   | 'always-tech'
@@ -553,6 +559,7 @@ function normalSparringAgent({
   };
 }
 
+/** 按风格创建带局内记忆的陪练，可接入常规策略和风格切换回调。 */
 export function createDefenseSparringAgent({
   side,
   charId,
@@ -1034,14 +1041,17 @@ export function createDefenseSparringAgent({
   };
 }
 
+/** 让防守陪练使用与模型玩家一致的逐帧接口。 */
 export class ScriptedFrameAgent implements FrameAgent {
   readonly id: string;
   readonly #profile: SparringProfile;
   #controller?: Controller;
+  /** 固定本玩家的陪练风格，默认尝试抢招。 */
   constructor(profile: SparringProfile = 'masher') {
     this.#profile = profile;
     this.id = typeof profile === 'string' ? profile : 'defense-sparring';
   }
+  /** 用本局种子重建随机源和防守控制器。 */
   reset({ side, data, charId, seed }: AgentContext) {
     this.#controller = createDefenseSparringAgent({
       side,
@@ -1051,11 +1061,13 @@ export class ScriptedFrameAgent implements FrameAgent {
       profile: this.#profile,
     });
   }
+  /** 战斗中按当前局面回应，其他阶段松开全部按键。 */
   step({ state }: FrameView) {
     if (!isFighting(state)) return 0;
     if (!this.#controller) throw Error('Sparring agent needs reset');
     return this.#controller.word(state);
   }
+  /** 将引擎事件交给支持事件反馈的防守控制器。 */
   event(e: EngineEvent) {
     this.#controller?.event?.(e);
   }

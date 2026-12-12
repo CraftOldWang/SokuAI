@@ -1,4 +1,10 @@
+/**
+ * 【battle/ 仿真防腐层】给引擎的动作区间、按键位和比赛状态等编号命名。
+ * 查询函数和宏规划据此解释帧状态并组合输入。
+ */
+
 /** Action IDs shared across characters. */
+/** 各角色共用的动作编号，用于识别移动和攻防状态。 */
 export const ACTION_ID = {
   STAND: 0,
   CROUCH_START: 1,
@@ -90,6 +96,7 @@ export const ACTION_ID = {
 } as const;
 
 /** Inclusive intervals. The broad hit reaction range includes grabs and reserved IDs. */
+/** 动作区间包含首尾，宽泛的受击反应区间还包括投技和预留编号。 */
 export const ACTION_RANGE = {
   CROUCH: [ACTION_ID.CROUCH_START, ACTION_ID.STAND_UP],
   WALK: [ACTION_ID.WALK_FORWARD, ACTION_ID.WALK_BACKWARD],
@@ -110,6 +117,7 @@ export const ACTION_RANGE = {
 } as const;
 
 /** World input uses LEFT/RIGHT. Facing-relative input uses BACK/FORWARD. */
+/** 世界输入的左右位在相对朝向下解释为后和前。 */
 export const INPUT_BITS = {
   UP: 1 << 0,
   DOWN: 1 << 1,

@@ -1,3 +1,8 @@
+/**
+ * 【env/ 对局编排层】把连续多帧合并成一次宏动作训练样本。
+ * 宏控制器寻找决策点，Episode 逐帧计算奖励和结束条件。
+ */
+
 import { createLayout, type FeatureLayout, type FeatureBuffers } from '../features/index.ts';
 import type { SemiMdpTransition, RecurrentSemantics } from '../contracts/index.ts';
 import {
@@ -12,20 +17,27 @@ import { Episode, type EpisodeOptions } from './episode.ts';
 import { contextFor } from './match.ts';
 import type { ResetSpec } from './reset/index.ts';
 export type { Decision, MacroAction };
+/** next 是下次交互的决策，跨局时它属于新局，旧局末帧在 finalObservation。 */
 export interface DecisionTransition extends SemiMdpTransition<FeatureBuffers> {
+  /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
   readonly next: Decision;
 }
+/** 策略只在可选宏动作时交互，两次决策间隔可变。 */
 export interface DecisionEnv {
   readonly layout?: FeatureLayout;
   readonly semantics?: RecurrentSemantics;
+  /** 从指定场景推进到首个可决策帧。 */
   reset(spec: ResetSpec): Decision;
+  /** 执行一个合法的宏和延迟组合，返回这段时间的奖励及下一决策。 */
   step(action: MacroAction): DecisionTransition;
 }
+/** gamma 是每帧折现率，recurrent 可在强制帧更新策略记忆。 */
 export interface MacroEnvOptions extends Omit<EpisodeOptions, 'autoReset'>, MacroOptions {
   gamma: number;
   recurrent?: RecurrentObserver;
 }
 
+/** 按决策推进的半马尔可夫环境，内部保留每帧奖励的时间顺序。 */
 export class MacroEnv implements DecisionEnv {
   readonly layout: FeatureLayout;
   readonly semantics: RecurrentSemantics;
@@ -33,6 +45,7 @@ export class MacroEnv implements DecisionEnv {
   readonly #episode: Episode;
   #spec!: ResetSpec;
   #controller!: MacroController;
+  /** 校验折现率在零到一之间，并统一控制器和环境的观测布局。 */
   constructor(options: MacroEnvOptions) {
     if (!(options.gamma >= 0 && options.gamma <= 1)) throw RangeError('Invalid gamma');
     this.layout = options.layout ?? createLayout();
@@ -40,6 +53,7 @@ export class MacroEnv implements DecisionEnv {
     this.#options = { ...options, layout: this.layout, semantics: this.semantics };
     this.#episode = new Episode({ ...options, autoReset: false });
   }
+  /** 跳过开局硬直等无人决策的帧，首个决策前就结束会报错。 */
   reset(spec: ResetSpec): Decision {
     const episode = this.#episode;
     const initial = episode.reset(spec);
@@ -54,6 +68,7 @@ export class MacroEnv implements DecisionEnv {
         throw Error('Episode ended before first decision');
     }
   }
+  /** 逐帧折现累加奖励，经过 dt 帧后折现为 gamma^dt，终止置零，截断保留重置前的 finalObservation。 */
   step(action: MacroAction): DecisionTransition {
     if (!this.#controller) throw Error('Decision environment needs reset');
     const { gamma } = this.#options;
@@ -69,6 +84,7 @@ export class MacroEnv implements DecisionEnv {
       const finalObservation = tick.finalObservation
         ? this.#controller.observation(tick.finalObservation)
         : null;
+      /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
       const next = finalObservation
         ? this.reset(this.#spec)
         : this.#controller.inspect(tick.observation);

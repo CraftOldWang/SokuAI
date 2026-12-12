@@ -1,3 +1,8 @@
+/**
+ * 【env/ 对局编排层】提供无需画面的双人逐帧对局入口。
+ * 调用方提交两份按键，环境借助本地仿真保留近期观测和存档。
+ */
+
 import type { BattleState } from '../battle/types.ts';
 // 链路 1｜无界面对战入口。reset 建立对局，step 接收双方各一个 16 位输入字，observe 可读取最近的观测。
 import { loadMatchData, startMatch } from '../battle/engine.ts';
@@ -33,6 +38,7 @@ function project(
   };
 }
 
+/** 按双方角色加载资源，historyFrames 限制可回看的帧数，存档句柄仅在本环境有效。 */
 export async function createHeadlessEnv({
   historyFrames = 120,
   character1 = 0,
@@ -49,12 +55,14 @@ export async function createHeadlessEnv({
     if (!state) throw new Error('Call reset() before using the environment');
   }
 
+  /** 回看指定帧数之前的观测副本，零为当前帧，超出历史返回 null。 */
   function observe(framesAgo = 0) {
     requireState();
     nonNegativeInteger(framesAgo, 'framesAgo');
     return structuredClone(history.at(-1 - framesAgo) ?? null);
   }
 
+  /** 按种子和场地重新开局，用初始观测替换历史。 */
   function reset({ seed = 7, stageId = 14 } = {}) {
     nonNegativeInteger(seed, 'seed');
     nonNegativeInteger(stageId, 'stageId');
@@ -64,6 +72,7 @@ export async function createHeadlessEnv({
     return observe();
   }
 
+  /** 按 P1、P2 顺序推进一帧，省略的输入按松开全部按键处理。 */
   function step(p1Input = 0, p2Input = 0) {
     requireState();
     const { view } = runtime.step(p1Input, p2Input);
@@ -73,6 +82,7 @@ export async function createHeadlessEnv({
   }
 
   // Opaque in-memory handle, reusable within this environment.
+  /** 保存战局和可回看的历史，返回仅本环境可复用的句柄。 */
   function saveState() {
     requireState();
     const handle = Object.freeze({});
@@ -80,6 +90,7 @@ export async function createHeadlessEnv({
     return handle;
   }
 
+  /** 恢复句柄对应的战局和历史，读档后须重建有内部状态的脚本对手。 */
   function loadState(handle: object) {
     const saved = checkpoints.get(handle);
     if (!saved) throw new TypeError('Expected a saveState() handle from this environment');
@@ -89,6 +100,7 @@ export async function createHeadlessEnv({
     return observe();
   }
 
+  /** 为妖梦席位创建逐帧取键函数，同帧复用结果，重置或读档后失效。 */
   async function createYoumuOpponent({
     seed = 7,
     difficulty = 'normal',
