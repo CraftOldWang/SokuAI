@@ -94,7 +94,7 @@ export type WireEncoding =
   | 'observation'
   | 'bool[55]'
   | 'uint8[55]:bits0-5'
-  | 'optional-observation';
+  | 'optional-observation-with-roundReset';
 
 /** 把字段名称与编解码方式和业务含义绑定。 */
 export type WireField = {
@@ -111,7 +111,7 @@ export type PacketSpec = {
 
 /** 规定采样端和工作进程之间的字节序、握手、记忆规则与决策记录。 */
 export type WorkerProtocolContract = {
-  readonly schemaVersion: 2;
+  readonly schemaVersion: 3;
   readonly decisionPayload: readonly WireField[];
   readonly byteOrder: 'little-endian';
   readonly header: readonly WireField[];
@@ -148,7 +148,7 @@ export function loadObservationContract(): ObservationContract {
 
 /** 读取工作进程协议，提供握手与循环记忆的共同约定。 */
 export function loadWorkerProtocolContract(): WorkerProtocolContract {
-  return readContract<WorkerProtocolContract>('worker-protocol.json', 2);
+  return readContract<WorkerProtocolContract>('worker-protocol.json', 3);
 }
 
 function isJsonArray(value: JsonValue): value is readonly JsonValue[] {
@@ -201,11 +201,17 @@ export type {
   MacroState,
 } from '../types/soku.d.ts';
 
-/** 按本地三份契约分别计算摘要，供握手和模型存档使用。 */
-export function contractFingerprints() {
+/** 模型只依赖动作和观测契约。 */
+export function modelFingerprints() {
   return {
     actionsFingerprint: computeContractFingerprint(loadActionContract()),
     observationFingerprint: computeContractFingerprint(loadObservationContract()),
+  };
+}
+export type ModelFingerprints = ReturnType<typeof modelFingerprints>;
+export function contractFingerprints() {
+  return {
+    ...modelFingerprints(),
     workerProtocolFingerprint: computeContractFingerprint(loadWorkerProtocolContract()),
   };
 }

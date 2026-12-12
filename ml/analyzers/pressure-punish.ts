@@ -4,7 +4,7 @@
  */
 
 import type { BattleState, PlayerState, EngineEvent, Side } from '../../battle/types.ts';
-import type { BattleObserver, ObserverFrame } from './observer.ts';
+import type { BattleObserver, RewardFrame } from './observer.ts';
 import type { BattleEvent } from '../../battle/events.ts';
 import { chargeNormal } from '../../macro/mechanics/youmu.ts';
 // The crush event names only the victim. The engine emits the causing
@@ -146,7 +146,7 @@ export class PressurePunish implements BattleObserver<ReturnType<typeof pressure
     return { ...this.counts };
   }
   /** 对手防御后开启 45 帧窗口，处理完接触再关闭失效的反击机会。 */
-  observe(events: readonly BattleEvent[], frame?: ObserverFrame) {
+  observe(events: readonly BattleEvent[], frame?: RewardFrame) {
     const foe = 1 - this.side;
     if (frame) this.action = frame.before.state.players[foe].actionId;
     // Action changes precede the hit receipt, so expire recovery only after processing contacts.

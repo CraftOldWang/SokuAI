@@ -48,11 +48,11 @@ def test_optimizer_and_dashboard_end_to_end(tmp_path, optimizer):
     net = ppo.train(recipe, path, shard)
     assert json.loads((path / "recipe.snapshot.json").read_text())["optimizer"] == optimizer
     rows = [json.loads(row) for row in (path / "updates.jsonl").read_text().splitlines()]
-    assert [row["step"] for row in rows] == [1, 2]
+    assert [row["step"] for row in rows] == [1]
     assert all(row["schemaVersion"] == 1 for row in rows)
     html = render_dashboard("smoke", path, path / "updates.jsonl")
     assert "Loss" in html and str(rows[-1]["metrics"]["loss"]) in html
-    assert discover_runs(tmp_path, "smoke")[0][0]["updatesCount"] == 2
+    assert discover_runs(tmp_path, "smoke")[0][0]["updatesCount"] == 1
     repeat = ppo.train(recipe, tmp_path / "again", shard)
     for a, b in zip(net.parameters(), repeat.parameters()):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
@@ -62,3 +62,16 @@ def test_optimizer_and_dashboard_end_to_end(tmp_path, optimizer):
 def test_throttle_rejects_bad_gpu_fractions(value):
     with pytest.raises(argparse.ArgumentTypeError):
         throttle.fraction(value)
+
+
+def test_snapshot_order_and_seeded_sequence_survive_reload(tmp_path):
+    from ml.train.recipes import load_recipe, write_snapshot
+
+    recipe = replace(
+        starter("ppo"), opponentMix={"lua": 1}, luaDifficulties={"super": 1, "easy": 2}
+    )
+    saved = load_recipe(write_snapshot(recipe, tmp_path))
+    assert list(saved.luaDifficulties) == ["super", "easy"]
+    assert BalancedCurriculum(saved).schedule(64).take(64) == BalancedCurriculum(recipe).schedule(
+        64
+    ).take(64)

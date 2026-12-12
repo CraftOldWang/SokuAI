@@ -175,10 +175,13 @@ class RolloutCollector:
             state = torch.cat(history.pop("state"))
             # Bootstrap cutoffs from the last live world, never from the autoreset state.
             bootstrap = [
-                r.final_obs if r.truncated and r.final_obs else r.observation for r in rows
+                r.final_obs if r.truncated and r.final_obs is not None else r.observation
+                for r in rows
             ]
             staged = stage(bootstrap, device, include_masks=False)
-            resets = torch.tensor([o.round_start for o in bootstrap], device=device)
+            resets = torch.tensor(
+                [o.round_start for o in bootstrap], dtype=torch.bool, device=device
+            )
             x, _ = self.model.encoder(staged.dense, staged.tokens, state, round_start=resets)
             terminated = history["terminated"][-1]
             add("next_value", self.model.value_head(x).squeeze(-1).masked_fill(terminated, 0))

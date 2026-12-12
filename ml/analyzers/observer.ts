@@ -7,7 +7,12 @@ import type { BattleEvent } from '../../battle/events.ts';
 import type { BattleState } from '../../battle/types.ts';
 
 /** 一帧的前后完整状态与事件，便于把数值变化归到具体动作。 */
-export interface ObserverFrame {
+export interface RewardFrame {
+  before: { state: { players: readonly { hp: number; actionId: number }[] } };
+  after: { state: BattleState };
+  events: readonly BattleEvent[];
+}
+export interface ObserverFrame extends RewardFrame {
   before: { state: BattleState };
   after: { state: BattleState };
   events: readonly BattleEvent[];

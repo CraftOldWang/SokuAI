@@ -104,6 +104,9 @@ export async function simulate(
 
   const useEvalMusic = !fullMatch && !replay.player1.deck.length && !replay.player2.deck.length;
   let p1: PlayerDriver, baseOpponent: InputDriver;
+  const keepPlayer = fullMatch && !!policy.source;
+  const keepOpponent = fullMatch && !!opponentPolicy?.source;
+  let playerAgent: ReturnType<typeof adapt>, otherAgent: ReturnType<typeof adapt>;
   const result = await simulateMatch({
     runtime: new LocalSimulatorRuntime(state, data, undefined, options.stats, !args.ownedPlayback),
     data,
@@ -112,41 +115,49 @@ export async function simulate(
     matchFrameLimit: args.matchFrameLimit,
     singleRound: !fullMatch,
     postRoundFrames: 180,
+    keepAcrossRounds: fullMatch ? [keepPlayer, keepOpponent] : undefined,
     async makeRound(seed) {
-      const basePlayer = createAgent(policy, {
-        side: 0,
-        rng: makeRng(seed * 9973),
-        actionRepeat: args.actionRepeat ?? (policy.arch === 'gru_macro' ? 1 : policy.actionRepeat),
-        temp: args.temp,
-        btnTemp: args.btnTemp,
-        delayTemp: args.delayTemp,
-        data,
-        onMacro: args.onMacro,
-      });
-      p1 = args.decoratePlayer?.(basePlayer, seed) ?? basePlayer;
-      baseOpponent = opponentPolicy
-        ? createAgent(opponentPolicy, {
-            side: 1,
-            rng: makeRng(seed * 1315423911),
-            temp: args.oppTemp,
-            btnTemp: args.oppBtnTemp,
-            data,
-            onMacro: args.onMacro,
-          })
-        : args.scriptId
-          ? await loadGodDriver(data, args.scriptId, { seed, side: 1 })
-          : await loadYoumuDriver(data, { seed, difficulty: args.difficulty, side: 1 });
-      opponentDriver = args.decorateOpponent?.(baseOpponent, seed);
-      const p2 = opponentDriver ?? baseOpponent;
+      if (!keepPlayer || !playerAgent) {
+        const basePlayer = createAgent(policy, {
+          side: 0,
+          rng: makeRng(seed * 9973),
+          actionRepeat:
+            args.actionRepeat ?? (policy.arch === 'gru_macro' ? 1 : policy.actionRepeat),
+          temp: args.temp,
+          btnTemp: args.btnTemp,
+          delayTemp: args.delayTemp,
+          data,
+          onMacro: args.onMacro,
+        });
+        p1 = args.decoratePlayer?.(basePlayer, seed) ?? basePlayer;
+        playerAgent = adapt(p1);
+      }
+      if (!keepOpponent || !otherAgent) {
+        baseOpponent = opponentPolicy
+          ? createAgent(opponentPolicy, {
+              side: 1,
+              rng: makeRng(seed * 1315423911),
+              temp: args.oppTemp,
+              btnTemp: args.oppBtnTemp,
+              data,
+              onMacro: args.onMacro,
+            })
+          : args.scriptId
+            ? await loadGodDriver(data, args.scriptId, { seed, side: 1 })
+            : await loadYoumuDriver(data, { seed, difficulty: args.difficulty, side: 1 });
+        opponentDriver = args.decorateOpponent?.(baseOpponent, seed);
+        const p2 = opponentDriver ?? baseOpponent;
 
-      return [adapt(p1), adapt(p2, !opponentPolicy && useEvalMusic)];
+        otherAgent = adapt(p2, !opponentPolicy && useEvalMusic);
+      }
+      return [playerAgent, otherAgent];
     },
     onRoundEnd() {
       if (economy && p1.macroCounts) {
         p1.macroCounts.forEach((n, i) => {
-          macroCounts[i] += n;
+          macroCounts[i] = (keepPlayer ? 0 : macroCounts[i]) + n;
         });
-        attackCards += p1.attackCardChoices;
+        attackCards = (keepPlayer ? 0 : attackCards) + p1.attackCardChoices;
       }
       if (baseOpponent.errors?.length) throw new Error(baseOpponent.errors.join('\n'));
     },

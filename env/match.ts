@@ -6,27 +6,29 @@
 import { matchFinished } from '../battle/engine.ts';
 import { isFighting } from '../battle/queries/index.ts';
 import { deserializeBattleState } from '../battle/state.ts';
-import type { GameRuntime } from '../battle/runtime.ts';
+import type { BattleView } from '../battle/view.ts';
+import type { GameRuntime, LocalSimulatorRuntime } from '../battle/runtime.ts';
 import type { BattleData, Side } from '../battle/types.ts';
 import type { BattleEvent } from '../battle/events.ts';
 import type { FrameAgent, FrameView } from '../agents/frame-agent.ts';
 import type { MetricSink } from '../metrics/index.ts';
 
 /** 同一仿真步的前后视图、双人输入与事件，供奖励和分析共用。 */
-export interface FrameStep {
-  before: FrameView;
+export type CompactView = BattleView & { readonly state: BattleView };
+export interface FrameStep<B extends BattleView = FrameView> {
+  before: B;
   after: FrameView;
   inputs: readonly [number, number];
   events: readonly BattleEvent[];
 }
 /** 跟随对局生命周期监听战斗事件或完整帧。 */
-export interface BattleObserver {
+export interface BattleObserver<B extends BattleView = FrameView> {
   /** 以开局视图初始化本场统计。 */
   reset?(view: FrameView): void;
   /** 对本帧每个战斗事件调用一次，附带前后视图。 */
-  onEvent?(event: BattleEvent, frame: FrameStep): void;
+  onEvent?(event: BattleEvent, frame: FrameStep<B>): void;
   /** 本帧所有事件分发后调用一次，无事件的帧也会收到。 */
-  onFrame?(frame: FrameStep): void;
+  onFrame?(frame: FrameStep<B>): void;
 }
 /** 固定按 P1、P2 排列的玩家组合。 */
 export type Pair = readonly [FrameAgent, FrameAgent];
@@ -41,17 +43,23 @@ export function frameView(runtime: GameRuntime, view = runtime.getView()): Frame
 export function contextFor(view: FrameView, side: Side, data: BattleData, seed: number) {
   return { data, side, seed, charId: view.players[side].characterId };
 }
+/** 完整状态只在本帧有效，投影字段仍可跨帧读取。 */
+export function borrowedFrame(runtime: LocalSimulatorRuntime, view = runtime.getView()): FrameView {
+  return { ...view, state: runtime.borrowFrameState() };
+}
+
 /** 推进后先向玩家回传原始事件，再按事件和整帧的顺序通知观察器。 */
-export function advanceFrame(
+export function advanceFrame<B extends BattleView>(
   runtime: GameRuntime,
-  before: FrameView,
+  before: B,
   inputs: FrameStep['inputs'],
   agents: readonly FrameAgent[],
-  observers: readonly BattleObserver[] = [],
+  observers: readonly BattleObserver<B>[] = [],
   metrics?: MetricSink,
+  readView: (view: BattleView) => FrameView = (view) => frameView(runtime, view),
 ) {
   const result = runtime.step(...inputs);
-  const after = frameView(runtime, result.view);
+  const after = readView(result.view);
   const frame = { before, after, inputs, events: result.events };
   for (const e of result.engineEvents ?? []) for (const agent of agents) agent.event?.(e);
   for (const e of result.events) for (const observer of observers) observer.onEvent?.(e, frame);
@@ -75,6 +83,8 @@ export type MatchOptions = {
   maxFrames?: number;
   matchFrameLimit?: number;
   singleRound?: boolean;
+  /** 工厂返回的常驻玩家在回合间继续观察，仅在开局 reset 一次。 */
+  keepAcrossRounds?: readonly [boolean, boolean];
   postRoundFrames?: number;
   observers?: readonly BattleObserver[];
   metrics?: MetricSink;
@@ -103,14 +113,18 @@ export async function runMatch(options: MatchOptions) {
   let stop = 'safety-cap';
   let agents = options.agents;
   function reset(pair: Pair, roundSeed: number) {
-    pair[0].reset(contextFor(view, 0, data, roundSeed));
-    pair[1].reset(contextFor(view, 1, data, roundSeed));
+    for (const side of [0, 1] as const) {
+      if (!rounds.length || !options.keepAcrossRounds?.[side])
+        pair[side].reset(contextFor(view, side, data, roundSeed));
+    }
   }
   if (agents) reset(agents, seed);
   for (const observer of observers) observer.reset?.(view);
-  function tick() {
-    const a = agents?.[0].step(view) ?? 0,
-      b = agents?.[1].step(view) ?? 0;
+  function tick(intermission = false) {
+    const active = (side: Side) =>
+      !options.makeRound || !intermission || options.keepAcrossRounds?.[side];
+    const a = active(0) ? (agents?.[0].step(view) ?? 0) : 0,
+      b = active(1) ? (agents?.[1].step(view) ?? 0) : 0;
     const inputs: [number, number] = isFighting(view) ? [a, b] : [0, 0];
     options.beforeFrame?.(view);
     const { after } = advanceFrame(runtime, view, inputs, agents ?? [], observers, metrics);
@@ -142,7 +156,7 @@ export async function runMatch(options: MatchOptions) {
     rounds.push(round);
     options.onRoundEnd?.(round);
     metrics?.observe('env.round_frames', frames);
-    if (options.makeRound) agents = undefined;
+    if (options.makeRound && !options.keepAcrossRounds) agents = undefined;
     if (!ko) {
       if (frames === maxFrames) stop = 'round-frame-limit';
       break;
@@ -153,7 +167,8 @@ export async function runMatch(options: MatchOptions) {
       stop = 'single-round-ko';
       break;
     }
-    while (!isFighting(view) && !matchFinished(view.state) && view.frame < matchFrameLimit) tick();
+    while (!isFighting(view) && !matchFinished(view.state) && view.frame < matchFrameLimit)
+      tick(true);
     if (matchFinished(view.state)) stop = 'match-complete';
   }
   return { inputPairs, finalFrame: view.frame, rounds, stop };

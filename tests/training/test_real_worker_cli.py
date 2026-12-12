@@ -17,6 +17,7 @@ from ml.rollout import SubprocessWorkerPool
 from ml.rollout.transport import PROTOCOL
 from ml.sampling import EpisodeSpec
 from ml.train.cli import main
+from ml.train.online import WORKER_SCRIPT
 from ml.train.recipes import starter
 
 
@@ -39,11 +40,18 @@ def cli(algorithm: str, out: Path, *options: str) -> list[str]:
 
 
 def test_two_persistent_workers(tmp_path: Path) -> None:
-    assert PROTOCOL.schemaVersion == 2
+    assert PROTOCOL.schemaVersion == 3
     layout = create_layout(("self", "actions", "projectiles"))
     path = tmp_path / "对手.json"
     export_weights(Policy(StateEncoder(layout.block_ids, 8)), path)
-    with SubprocessWorkerPool(2, layout, horizon=2, gamma=0.9) as pool:
+    with SubprocessWorkerPool(
+        2,
+        layout,
+        worker_script=WORKER_SCRIPT,
+        worker_args=["--deck-policy", "mainstream"],
+        horizon=2,
+        gamma=0.9,
+    ) as pool:
         processes = [t.process for t in pool.transports]
         assert processes[0].pid != processes[1].pid
         for i, client in enumerate(pool.clients):
@@ -62,6 +70,7 @@ def test_two_persistent_workers(tmp_path: Path) -> None:
             for r in rows:
                 assert r.duration_frames == 2 and r.discount == pytest.approx(0.81)
                 assert r.truncated and r.final_obs and r.observation.round_start
+                assert not r.final_obs.round_start
                 assert len(r.observation.macro_mask) == 55
             stats = pool.clients[i].telemetry
             assert stats and stats.episodes_completed == 2 and stats.sim_ms > 0
@@ -96,11 +105,22 @@ def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
     # 单独测量已加载 PyTorch 的入口，包括创建、握手与回收两个真实进程。
     torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], foreach=False)
     start = perf_counter()
-    main([*args, "--resume", str(checkpoint), "--override", "updates=2"])
+    main(
+        [
+            *args,
+            "--resume",
+            str(checkpoint),
+            "--override",
+            "updates=2",
+            "--override",
+            "learningRate=0.0001",
+        ]
+    )
     elapsed = perf_counter() - start
     print(f"Two PPO updates including worker lifecycle: {elapsed:.3f}s")
     assert elapsed < 5
     resumed = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    assert all(group["lr"] == 0.0001 for group in resumed["optimizer"]["param_groups"])
     assert resumed["step"] == 4 and all(
         state["step"] == 4 for state in resumed["optimizer"]["state"].values()
     )
@@ -175,7 +195,7 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
             "--schema",
             "v2",
             "--blocks",
-            "self,actions,projectiles,environment",
+            "self,actions,projectiles,environment,myon,cards,macro-context",
         ],
         check=True,
         timeout=45,
@@ -185,7 +205,9 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
     val = BCDataset.load(dataset, split="val")
     assert len(all_rows) == len(train) + len(val)
     assert train.weights.sum() and val.weights.sum()
-    assert train.dense.shape[1] == 66 and train.tokens.shape[1] == 2
+    layout = create_layout(starter("bc").blockIds)
+    assert train.dense.shape[1] == layout.dense_dim + layout.capacity
+    assert train.tokens.shape[1] == layout.token_dim
     assert train.round_index is not None and train.frame_index is not None
     assert train.frame_index.max() > train.frame_index.min()
     assert train.macro_mask is not None and train.delay_mask is not None
@@ -235,3 +257,62 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
     policy = load_checkpoint(grouped / "checkpoint.pt")
     torch.testing.assert_close(bc.value_head.weight, policy.value_head.weight)
     assert not torch.equal(bc.macro_head.weight, policy.macro_head.weight)
+
+
+def test_online_sources_and_non_mirror_resets(tmp_path: Path) -> None:
+    import hashlib
+    from dataclasses import replace
+    from ml.train.online import online_curriculum
+
+    path = tmp_path / "mixed.json"
+    subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            """
+        import {loadMatchData,startMatch} from './battle/engine.ts';
+        import {packSnapshot,poolFormat,sourceTypes} from './scenarios/snapshots/index.ts';
+        import {writeFileSync} from 'node:fs';
+        const data = await loadMatchData(5,6);
+        const snapshots = [0,1].flatMap(side=>sourceTypes.map((sourceType,i)=>{
+          const state=startMatch(data,side?6:5,31,14,side?5:6);
+          state.players[side].hp=1000*(i+1);
+          return packSnapshot({side,opponent:6,sourceType,replay:'sample',set:1,category:'mid_guard',
+            frame:state.frame,round:state.currentRound},state);
+        }));
+        writeFileSync(process.argv[1],JSON.stringify({format:poolFormat,snapshots}));
+    """,
+            str(path),
+        ],
+        check=True,
+    )
+    sequences = []
+    for i, source in enumerate(("human_replay", "synthetic_drill", "self_play")):
+        recipe = replace(
+            starter("ppo"),
+            snapshotPoolPath=str(path),
+            sourceType=source,
+            snapshotPoolSha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            opponentMix={"scripted": 1},
+        )
+        curriculum, args = online_curriculum(recipe)
+        episodes = curriculum.schedule(32).take(32)
+        assert episodes == online_curriculum(recipe)[0].schedule(32).take(32)
+        anchors = tuple(e.anchor for e in episodes)
+        assert set(anchors) == {str(i), str(i + 3)}
+        sequences.append(anchors)
+        with SubprocessWorkerPool(
+            1,
+            create_layout(recipe.blockIds),
+            worker_script=WORKER_SCRIPT,
+            worker_args=args,
+            horizon=2,
+        ) as pool:
+            for side in (0, 1, 0):
+                spec = next(e for e in episodes if e.anchor == str(i + 3 * side))
+                obs = pool.reset([spec])[0].observations[0]
+                assert obs.dense[6] == pytest.approx((i + 1) / 10)
+                assert obs.dense[29 + 17 + 6] == 1
+                assert pool.clients[0].step([(0, 1, 0)])[0].truncated
+    assert len(set(sequences)) == 3

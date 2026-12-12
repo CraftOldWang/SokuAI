@@ -72,6 +72,11 @@ type FramePlans = {
   lockedCycles: (Command | null)[];
 };
 type Entry = Pick<PlayerState, 'actionId' | 'currentFrame' | 'poseFrame' | 'sequenceId'>;
+type PreviousPlayer = Entry & {
+  hand: { cards: readonly { id: number }[]; used: { length: number } };
+  inputData: { keyInput: { changeCard: number } };
+  mem: { [offset: number]: number };
+};
 type Receipt = PlayerState | FighterReceipt | Entry;
 const normalWords = [16, 20, 18, 26, 24, 17, 32, 34, 40, 64, 66, 72];
 const motion = [
@@ -315,7 +320,7 @@ function cardWords(m: number, p: PlayerState) {
 }
 
 /** 根据前后手牌和动作识别用卡或升级，避免把延后扣费重复计入。 */
-export function cardEvent(old: PlayerState, p: PlayerState | FighterReceipt) {
+export function cardEvent(old: PreviousPlayer, p: PlayerState | FighterReceipt) {
   const card = old.hand.cards[0]?.id,
     id = p.actionId;
   if (card === undefined) return null;
@@ -334,7 +339,7 @@ export function cardEvent(old: PlayerState, p: PlayerState | FighterReceipt) {
 /** 比较输入前后角色状态，核实指定宏对应的动作或牌序变化是否发生。 */
 export function receipt(
   m: number,
-  old: PlayerState,
+  old: PreviousPlayer,
   p: Receipt,
   ids?: ReadonlySet<number>,
 ): boolean {

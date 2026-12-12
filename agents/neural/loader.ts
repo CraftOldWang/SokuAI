@@ -4,17 +4,25 @@
  */
 
 import { readFile } from 'node:fs/promises';
-import { verifyFingerprints, type ContractFingerprints } from '../../contracts/index.ts';
+import {
+  computeContractFingerprint,
+  assertContractCompatible,
+  type ModelFingerprints,
+} from '../../contracts/index.ts';
+import { verifyModelContracts } from './checkpoint.ts';
 import { createLayout } from '../../features/index.ts';
 import { JsMacroBackend, type MacroModel } from './backend.ts';
 
-/** 磁盘模型还须携带动作、观测和工作进程协议的指纹。 */
-export type ModelSource = MacroModel & { fingerprints: ContractFingerprints };
+/** 磁盘模型还须携带动作和观测的指纹。 */
+export type ModelSource = MacroModel & {
+  fingerprints: ModelFingerprints;
+  modelFingerprint?: string;
+};
 /** 检查指纹、记忆规则和布局后构造可直接推理的后端。 */
 export function decodeMacroModel(source: ModelSource) {
   if (source?.arch !== 'gru_macro' || !source.recipe || !source.weights)
     throw Error('Expected a gru_macro recipe');
-  verifyFingerprints(source.fingerprints);
+  verifyModelContracts(source.fingerprints);
   const {
     blockIds,
     layoutFingerprint,
@@ -32,6 +40,20 @@ export function decodeMacroModel(source: ModelSource) {
     typeof s.observeForcedSpan !== 'boolean'
   )
     throw Error('Invalid macro recipe');
+  if (source.modelFingerprint !== undefined) {
+    const { actionsFingerprint, observationFingerprint } = source.fingerprints;
+    assertContractCompatible(
+      computeContractFingerprint({
+        arch: source.arch,
+        hiddenDim: source.hiddenDim,
+        macroMode,
+        layoutFingerprint,
+        actionsFingerprint,
+        observationFingerprint,
+      }),
+      source.modelFingerprint,
+    );
+  }
   return new JsMacroBackend(source, createLayout(blockIds, layoutFingerprint));
 }
 /** 读取 JSON 模型并执行与内存加载相同的兼容性检查。 */

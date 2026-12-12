@@ -27,7 +27,7 @@ npm ci
 node ml/datasets/export-macro-dataset.ts --feature-version 4 --workers 1 --replays output/tutorial/replays --out output/tutorial/data
 ```
 
-默认观测块为 `self,environment,actions`。导出时可追加 `--blocks self,environment,actions,projectiles`，配方 `blockIds` 可按任意顺序选取已导出的块。BC 按录像组划分训练和验证样本，同一组的回合和视角始终在一起。仅一个组时全用于训练。用 `BCDataset.load(path, split="val", seed=7)` 读取验证组。
+默认观测块为 `self,environment,actions,cards,projectiles,myon,macro-context`。导出时可用 `--blocks` 选择子集，配方 `blockIds` 可按任意顺序选取已导出的块。BC 按录像组划分训练和验证样本，同一组的回合和视角始终在一起。仅一个组时全用于训练。用 `BCDataset.load(path, split="val", seed=7)` 读取验证组。
 
 ```sh
 python -m ml.train.cli --recipe ml/train/recipes/youmu_bc_v1.json --out output/tutorial/bc --override datasetPath=output/tutorial/data --override device=cpu --override updates=100
@@ -35,6 +35,10 @@ python -m ml.train.cli --recipe ml/train/recipes/youmu_ppo_v1.json --out output/
 python -m ml.train.cli --recipe output/tutorial/ppo/recipe.snapshot.json --out output/tutorial/ppo --resume output/tutorial/ppo/checkpoint.pt --override updates=50 --quiet
 python -m ml.train.cli --recipe ml/train/recipes/youmu_grpo_v1.json --out output/tutorial/grpo --init-weights output/tutorial/bc/checkpoint.pt --override updates=20 --override workers=2 --override envsPerWorker=2 --override groupSize=4
 ```
+
+默认妖梦配方用 `mainstream`，训练与自动评估使用相同的 20 张牌。旧版 BC 数据缺少动作指纹时，请用新版导出器重新生成。原有模型继续使用原训练时的 `blockIds` 顺序和网络尺寸。
+
+指定 `snapshotPoolPath` 后，`sourceType` 只抽取对应来源。含自对弈记录的池需提供独立审计的 `snapshotPoolSha256`。
 
 每次调用新增 `updates` 次更新。BC 每次抽取一个最多 `batchSize` 条有效标签的窗口，在线算法每个环境采集 `stepsPerUpdate` 次决策。每批训练 `epochs` 轮。GRPO 的环境总数须为 `groupSize` 的整数倍。默认 `device=auto` 优先使用 CUDA，可指定 `cpu` 或 `cuda`。`--quiet` 降低进程优先级，最多使用 2 个计算线程、4 个工作进程和 65% 显存，每次更新后默认休息 150 毫秒，可用 `quietCooldownMs` 调整。
 

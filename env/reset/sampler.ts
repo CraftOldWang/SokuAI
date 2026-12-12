@@ -11,6 +11,8 @@ import { loadTrainingPool, poolFormat } from '../../scenarios/snapshots/index.ts
 import { makeRng } from '../../agents/random.ts';
 import { specialistProfiles } from '../../scenarios/drills/index.ts';
 
+import { youmuMatchScenario, type DeckPolicy } from '../../scenarios/decks/index.ts';
+import type { SourceType } from '../../scenarios/snapshots/types.ts';
 import type { SnapshotPool, PoolOptions } from '../../scenarios/snapshots/index.ts';
 interface OpponentConfig {
   type?: string;
@@ -200,5 +202,42 @@ export function createEpisodeSampler(
       Object.assign(opp, { wakeupMix: config.wakeupMix, whiffPunish: config.whiffPunish });
     }
     return { opponent: { ...opp, oppCharId: char }, snapshot };
+  };
+}
+
+/** 课程传递原池索引。恢复时 codec 再核对实际角色、席位和来源。 */
+export function createTrainingSampler(
+  deckPolicy: Exclude<DeckPolicy, 'empty'>,
+  pool?: Pick<SnapshotPool, 'rows' | 'at' | 'sample' | 'targetChar'>,
+  sourceType?: SourceType,
+) {
+  const indices = pool?.rows.flatMap((row, i) => (row.sourceType === sourceType ? [i] : []));
+  if (indices && !indices.length) throw Error('No matching sourceType');
+  return (seed: number, anchor?: string | null, neural = false) => {
+    if (!pool || !indices) {
+      if (anchor != null) throw Error('Snapshot anchor requires a pool');
+      const scenario = youmuMatchScenario(deckPolicy, neural);
+      return {
+        characters: scenario.characters,
+        side: 0 as const,
+        reset: { kind: 'match' as const, seed, scenario },
+      };
+    }
+    const index =
+      anchor == null
+        ? indices[Math.floor(episodeRng(seed, 'snapshot')() * indices.length)]
+        : Number(anchor);
+    const row = pool.rows[index];
+    if (!row || !Number.isSafeInteger(index) || (anchor != null && String(index) !== anchor))
+      throw Error('Invalid snapshot index');
+    if (row.sourceType !== sourceType) throw Error('Snapshot sourceType mismatch');
+    const target = pool.targetChar ?? row.targetChar ?? 5;
+    const characters: [number, number] =
+      row.side === 0 ? [target, row.opponent] : [row.opponent, target];
+    return {
+      characters,
+      side: row.side,
+      reset: { kind: 'snapshot' as const, seed, pool, index, side: row.side },
+    };
   };
 }

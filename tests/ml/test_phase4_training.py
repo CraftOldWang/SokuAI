@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import json
 import subprocess
-from training_fixtures import OBS, Stub, shard
+from training_fixtures import OBS, Stub, shard, WIDTH, TOKENS
 from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
@@ -20,6 +20,7 @@ from ml.networks import (
     StateEncoder,
     create_layout,
     export_weights,
+    fingerprints,
     load_checkpoint,
     save_checkpoint,
 )
@@ -176,8 +177,8 @@ def test_cpu_training_smoke(tmp_path: Path) -> None:
     start = perf_counter()
     torch.manual_seed(7)
     demo = BCDataset(
-        torch.ones(4, 66),
-        torch.zeros(4, 2, dtype=torch.long),
+        torch.ones(4, WIDTH),
+        torch.zeros(4, TOKENS, dtype=torch.long),
         torch.arange(4),
         torch.zeros(4, dtype=torch.long),
         torch.ones(4),
@@ -208,6 +209,12 @@ def test_cpu_training_smoke(tmp_path: Path) -> None:
         )
         report = json.loads((path / "report.json").read_text())
         assert report["schemaVersion"] == 1 and report["algorithm"] == name
+        assert report["step"] == recipe.updates
+        saved = torch.load(path / "checkpoint.pt", map_location="cpu", weights_only=True)
+        assert all(
+            state["step"] == recipe.updates * recipe.epochs
+            for state in saved["optimizer"]["state"].values()
+        )
         assert json.loads((path / "updates.jsonl").read_text().splitlines()[-1]) == report
         keys = {
             json.loads(line)["name"] for line in (path / "metrics.jsonl").read_text().splitlines()
@@ -225,6 +232,8 @@ def test_dataset_roundtrip(tmp_path: Path) -> None:
         json.dumps(
             dict(
                 blockIds=ids,
+                macroMode="youmu",
+                actionsFingerprint=fingerprints()["actionsFingerprint"],
                 layoutFingerprint=layout.fingerprint,
                 totalMacroSteps=2,
                 macroCount=MACROS,
@@ -233,8 +242,8 @@ def test_dataset_roundtrip(tmp_path: Path) -> None:
         )
     )
     for name, n in {
-        "dense.f32": 66 * 4,
-        "tokens.i32": 8,
+        "dense.f32": (layout.dense_dim + layout.capacity) * 4,
+        "tokens.i32": layout.token_dim * 4,
         "targets.u16": 2,
         "flags.u8": 1,
         "macro_masks.u8": MACROS,
@@ -261,3 +270,66 @@ def test_imports() -> None:
                     if isinstance(node, ast.ImportFrom):
                         names.append(node.module or "")
                     assert not any("bc" in n.split(".") for n in names)
+
+
+def test_worker_protocol_is_not_model_identity(tmp_path: Path) -> None:
+    net = Policy(StateEncoder(("self", "actions"), 8))
+    path = tmp_path / "checkpoint.pt"
+    actor = tmp_path / "actor.json"
+    save_checkpoint(net, path)
+    export_weights(net, actor)
+    data = torch.load(path, weights_only=True)
+    assert set(data["fingerprints"]) == {"actionsFingerprint", "observationFingerprint"}
+    assert data["fingerprints"] == json.loads(actor.read_text())["fingerprints"]
+    assert data["modelFingerprint"] == json.loads(actor.read_text())["modelFingerprint"]
+    del data["modelFingerprint"]
+    data["fingerprints"]["workerProtocolFingerprint"] = "0" * 64
+    torch.save(data, path)
+    load_checkpoint(path)
+    data["recipe"]["macroMode"] = "generic"
+    torch.save(data, path)
+    with pytest.raises(ValueError, match="metadata"):
+        load_checkpoint(path)
+
+
+def test_wire_cutoff_on_ko_round_boundary() -> None:
+    with subprocess.Popen(
+        ["node", str(HELPER), "cutoff"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as p:
+        assert p.stdout and p.stdin
+        try:
+            worker = WorkerClient(
+                BinaryTransport(p.stdout, p.stdin, 3), create_layout(("self", "actions"))
+            )
+            macro = 28
+            for _ in range(7):
+                (row,) = worker.step([(7, macro, 0)])
+                if row.truncated:
+                    break
+                macro = row.observation.macro_mask.index(1)
+            assert row.truncated and row.final_obs and row.final_obs.round_start
+            assert worker.telemetry and worker.telemetry.mean_damage_dealt == 100
+        finally:
+            p.stdin.close()
+            p.wait(timeout=10)
+        assert p.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("macroMode", "generic"),
+        ("actionsFingerprint", "f" * 64),
+        ("macroMode", None),
+        ("delayBuckets", [0, 1]),
+        ("macroNames", ["WAIT"]),
+    ],
+)
+def test_bc_rejects_wrong_action_semantics_before_columns(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    meta = {"macroMode": "youmu", "actionsFingerprint": fingerprints()["actionsFingerprint"]}
+    meta[field] = value
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match=field):
+        BCDataset.load(tmp_path)

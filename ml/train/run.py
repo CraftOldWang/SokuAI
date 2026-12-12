@@ -74,6 +74,8 @@ class TrainingRun:
                 raise ValueError("Resume algorithm or optimizer mismatch")
             restore_model(data, self.model)
             self.optimizer.load_state_dict(data["optimizer"])
+            for group in self.optimizer.param_groups:
+                group["lr"] = recipe.learningRate
             self.step = int(data["step"])
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
@@ -94,6 +96,8 @@ class TrainingRun:
         rollout: dict[str, float] | None = None,
     ) -> float:
         """记录各轮均值和整批耗时，更新编号只在该批全部完成后递增。"""
+        if epochs < 1:
+            raise ValueError("Expected at least one epoch")
         started = perf_counter()
         self.model.train()
         totals: dict[str, Tensor] = {}

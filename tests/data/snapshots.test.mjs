@@ -563,7 +563,7 @@ from ml.datasets import BCDataset, grouped_split
 import json
 for folder in sys.argv[1:]:
     root = Path(folder)
-    dataset = BCDataset.load(root)
+    dataset = BCDataset.load(root, macro_mode='youmu' if root.name == '5' else 'generic')
     meta = json.loads((root / 'meta.json').read_text())
     assert dataset.weights.sum() == meta['valid'] > 0
     assert len(dataset) == meta['totalMacroSteps']

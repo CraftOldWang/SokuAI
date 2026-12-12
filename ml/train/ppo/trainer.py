@@ -72,7 +72,7 @@ def train(
     curriculum: Curriculum | None = None,
     steps: int = 4,
     episodes: int = 1,
-    epochs: int = 2,
+    epochs: int | None = None,
     model: Policy | None = None,
     sink: MetricSink | None = None,
     timer: CudaEventTimer | None = None,
@@ -86,6 +86,5 @@ def train(
     )
     for _ in range(recipe.updates):
         batch = collector.collect(steps)
-        for _ in range(epochs):
-            optimize(run, batch, 1)
+        optimize(run, batch, recipe.epochs if epochs is None else epochs)
     return run.finish()

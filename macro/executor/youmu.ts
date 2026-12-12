@@ -51,6 +51,30 @@ import {
 } from '../planner/youmu.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
+// Scalar receipts survive in-place ticks, including time stop, hand cycling and Penny.
+function capture(state: BattleState, side: Side) {
+  const p = state.players[side],
+    opp = state.players[1 - side];
+  return {
+    state,
+    frame: state.frame,
+    currentRound: state.currentRound,
+    inputIndex: state.inputIndex,
+    frozen: freeze(p, opp) > 0,
+    opponentAction: opp.actionId,
+    actionId: p.actionId,
+    currentFrame: p.currentFrame,
+    sequenceId: p.sequenceId,
+    hitstop: p.hitstop,
+    direction: p.direction,
+    collisionType: p.collisionType,
+    poseCancellable: p.poseCancellable,
+    poseHighJumpCancellable: p.poseHighJumpCancellable,
+    penny: byte(p, PENNY_LATCH),
+    hand: { cards: { length: p.hand.cards.length } },
+    inputData: { keyInput: { changeCard: p.inputData.keyInput.changeCard } },
+  };
+}
 interface ActivePlan {
   macro: number;
   delay: DelayBucket;
@@ -103,7 +127,8 @@ export function createYoumuMacroExecutor({
   let plan: ActivePlan | null = null;
   let outcome = EMPTY_OUTCOME;
   let observed: BattleState | undefined;
-  let emitted: BattleState | undefined;
+  let observedFrame: number | undefined;
+  let emitted: ReturnType<typeof capture> | undefined;
   let word = 0;
 
   function finish(reason: string | null = null) {
@@ -122,15 +147,16 @@ export function createYoumuMacroExecutor({
 
   // 每个观察只结算一次。elapsed 计经过的帧，activeTicks 只计未冻结的输入判定；发出按键后仍须核对动作或卡牌反馈。
   function sync(state: BattleState) {
-    if (state === observed) return;
+    if (state === observed && state.frame === observedFrame) return;
+    observedFrame = state.frame;
     observed = state;
     if (!plan || !emitted) return;
     if (state.frame < emitted.frame || state.inputIndex < emitted.inputIndex)
       return finish('timeline-reset');
     const p = state.players[side],
-      old = emitted.players[side];
+      old = emitted;
     const opp = state.players[1 - side];
-    const wasFrozen = freeze(old, emitted.players[1 - side]) > 0;
+    const wasFrozen = emitted.frozen;
     plan.elapsed += Math.max(1, state.frame - emitted.frame);
     if (!wasFrozen) plan.activeTicks++;
     const hold = plan.hold;
@@ -142,7 +168,7 @@ export function createYoumuMacroExecutor({
     const cardAccepted =
       (plan.expected === -52 &&
         (v4 ? didCycleHand(old, p) : p.inputData.keyInput.changeCard === 4)) ||
-      (plan.expected === -12 && byte(p, PENNY_LATCH) && !byte(old, PENNY_LATCH));
+      (plan.expected === -12 && byte(p, PENNY_LATCH) && !old.penny);
     const sameNormal =
       (plan.macro === 28 &&
         (p.actionId === 300 || p.actionId === 301) &&
@@ -210,7 +236,7 @@ export function createYoumuMacroExecutor({
           (p.collisionType !== old.collisionType || (wasFrozen && !freeze(p, opp))))
       )
         return finish();
-      const oldOpponentAction = emitted.players[1 - side].actionId;
+      const oldOpponentAction = emitted.opponentAction;
       if (
         actionable &&
         !wasFrozen &&
@@ -301,8 +327,8 @@ export function createYoumuMacroExecutor({
   /** 按实际朝向和动作进度输出下一帧按键，临近触发时重新检查指令。 */
   function nextWord(state: BattleState) {
     sync(state);
-    if (state === emitted) return word;
-    emitted = state;
+    if (state === emitted?.state && state.frame === emitted.frame) return word;
+    emitted = capture(state, side);
     const p = state.players[side],
       opp = state.players[1 - side];
     word = fallback(p, opp);

@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from training_fixtures import WIDTH, TOKENS
 
 from ml.datasets import BCDataset, grouped_split, mixed_batch
 from ml.networks import Policy, StateEncoder, export_weights
@@ -17,8 +18,8 @@ def demo():
     mask = torch.zeros(4, MACROS, dtype=torch.uint8)
     mask[:, :3] = 1
     return BCDataset(
-        torch.randn(4, 66),
-        torch.ones(4, 2, dtype=torch.long),
+        torch.randn(4, WIDTH),
+        torch.ones(4, TOKENS, dtype=torch.long),
         torch.tensor([0, 1, 2, 1]),
         torch.tensor([1, 0, 1, 0]),
         torch.tensor([1.0, 2.0, 1.0, 1.0]),
@@ -38,6 +39,8 @@ def test_mixed_source_weights_and_episode_isolation():
     torch.testing.assert_close(bc.bc_loss(net, batch), expected)
     with pytest.raises(ValueError):
         mixed_batch([a, replace(b, block_ids=("other",))])
+    with pytest.raises(ValueError):
+        mixed_batch([a, replace(b, macro_mode="generic")])
 
 
 def test_illegal_logits_have_zero_gradient_and_delay_is_conditional():
@@ -65,7 +68,7 @@ def test_bc_report_renders_without_a_snapshot(tmp_path):
     assert "Training loss" in render_dashboard("bc", tmp_path, snapshot)
     snapshot.unlink()
     html = render_dashboard("bc", tmp_path, tmp_path / "updates.jsonl")
-    assert "BC" in html and '"update": 2' in html
+    assert "BC" in html and '"update": 1' in html
 
 
 def test_group_split_has_no_leakage():

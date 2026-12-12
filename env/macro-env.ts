@@ -14,11 +14,13 @@ import {
   type MacroAction,
 } from '../agents/neural/macro-controller.ts';
 import { Episode, type EpisodeOptions } from './episode.ts';
-import { contextFor } from './match.ts';
+import { contextFor, type CompactView } from './match.ts';
 import type { ResetSpec } from './reset/index.ts';
 export type { Decision, MacroAction };
 /** next 是下次交互的决策，跨局时它属于新局，旧局末帧在 finalObservation。 */
-export interface DecisionTransition extends SemiMdpTransition<FeatureBuffers> {
+export interface DecisionTransition extends SemiMdpTransition<
+  FeatureBuffers & { roundReset: boolean }
+> {
   /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
   readonly next: Decision;
   readonly summary?: { score: number; dealt: number; taken: number };
@@ -33,11 +35,15 @@ export interface DecisionEnv {
   step(action: MacroAction): DecisionTransition;
 }
 /** gamma 是每帧折现率，recurrent 可在强制帧更新策略记忆。 */
-export interface MacroEnvOptions extends Omit<EpisodeOptions, 'autoReset'>, MacroOptions {
-  gamma: number;
-  recurrent?: RecurrentObserver;
-  emitForced?: boolean;
-}
+export type MacroEnvOptions = (
+  | (Omit<EpisodeOptions, 'autoReset'> & { retainFrames?: true })
+  | (Omit<EpisodeOptions<CompactView>, 'autoReset'> & { retainFrames: false })
+) &
+  MacroOptions & {
+    gamma: number;
+    recurrent?: RecurrentObserver;
+    emitForced?: boolean;
+  };
 
 /** 按决策推进的半马尔可夫环境，内部保留每帧奖励的时间顺序。 */
 export class MacroEnv implements DecisionEnv {
@@ -94,16 +100,14 @@ export class MacroEnv implements DecisionEnv {
       const side = this.#episode.side;
       const tick = this.#episode.step(word);
       const after = tick.observation;
-      if (before.currentRound === after.currentRound) {
-        this.#taken += Math.max(0, before.players[side].hp - after.players[side].hp);
-        this.#dealt += Math.max(0, before.players[1 - side].hp - after.players[1 - side].hp);
-      }
+      this.#taken += Math.max(0, before.players[side].hp - after.players[side].hp);
+      this.#dealt += Math.max(0, before.players[1 - side].hp - after.players[1 - side].hp);
       reward += gamma ** durationFrames * tick.reward;
       durationFrames++;
       const { terminated, truncated } = tick;
       // Encode before resetting either the world or the cancel clock.
       const finalObservation = tick.finalObservation
-        ? this.#controller.observation(tick.finalObservation)
+        ? this.#controller.finalObservation(tick.finalObservation)
         : null;
       /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
       const summary = finalObservation

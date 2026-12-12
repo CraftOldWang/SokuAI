@@ -283,7 +283,13 @@ export function createCancelClock() {
 // The dispatcher changes a fresh dedicated AB press or physical A+B chord
 // from 1 to 4 on receipt. An uneven A/B hold can carry a stale 4 forward.
 /** 用前后输入变化识别一次新换牌，避免把持续按住的组合键重复计数。 */
-export function didCycleHand(old: PlayerState, p: PlayerState) {
+export function didCycleHand(
+  old: {
+    hand: { cards: { length: number } };
+    inputData: { keyInput: { changeCard: number } };
+  },
+  p: PlayerState,
+) {
   if (old.hand.cards.length < 2 || p.inputData.keyInput.changeCard !== 4) return false;
   const { a, b, changeCard } = p.inputManager;
   const chord =

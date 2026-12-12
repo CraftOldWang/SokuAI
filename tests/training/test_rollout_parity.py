@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 import torch
-from training_fixtures import OBS, Stub
+from training_fixtures import OBS, Stub, WIDTH, TOKENS
 from ml.networks import Policy, StateEncoder
 from ml.rollout import Observation, RolloutCollector, Shard, Transition
 from ml.train.recipes import starter
@@ -14,7 +14,7 @@ class RefillWorker(Stub):
         if self.tick != 2:
             return rows
         return [
-            replace(rows[0], observation=Observation((0.8,) * 66, (5, 6))),
+            replace(rows[0], observation=Observation((0.8,) * WIDTH, (5,) * TOKENS)),
             Transition(1, OBS, 1, 2, 0, True, False, OBS),
             replace(rows[2], truncated=False, final_obs=None),
         ]
@@ -38,7 +38,7 @@ def test_weight_sync_carries_live_hidden_and_refills_only_finished_lanes(micro):
     torch.testing.assert_close(batch.value[0], expected.value)
     end = batch.final_obs[0]
     bootstrap = fresh.infer(
-        torch.tensor([end.dense]), torch.tensor([end.tokens]), expected.hidden[:1]
+        torch.tensor([end.dense + end.validity]), torch.tensor([end.tokens]), expected.hidden[:1]
     )
     torch.testing.assert_close(batch.next_value[0, :1], bootstrap.value)
     assert batch.next_value[0, 1] == 0
@@ -46,7 +46,7 @@ def test_weight_sync_carries_live_hidden_and_refills_only_finished_lanes(micro):
     torch.testing.assert_close(collector.hidden[2], expected.hidden[2])
     following = collector.collect(1)
     assert not following.hidden[:2].any()
-    torch.testing.assert_close(following.dense[0], torch.full((66,), 0.8))
+    torch.testing.assert_close(following.dense[0], torch.full((WIDTH,), 0.8))
     torch.testing.assert_close(following.hidden[2], expected.hidden[2])
 
 
@@ -56,7 +56,7 @@ def test_batched_recurrence_matches_independent_sequences():
     carry = torch.zeros(2, 8)
     singles = [None, None]
     for _ in range(4):
-        dense, tokens = torch.randn(2, 66), torch.randint(0, 8, (2, 2))
+        dense, tokens = torch.randn(2, WIDTH), torch.randint(0, 8, (2, TOKENS))
         output = net.infer(dense, tokens, carry)
         for i in range(2):
             result = net.infer(dense[i : i + 1], tokens[i : i + 1], singles[i])
@@ -64,3 +64,22 @@ def test_batched_recurrence_matches_independent_sequences():
                 torch.testing.assert_close(getattr(output, field)[i], getattr(result, field)[0])
             singles[i] = result.hidden
         carry = output.hidden
+
+
+@pytest.mark.parametrize("reset", [True, False])
+def test_truncation_bootstrap_obeys_final_round_start(reset):
+    class Boundary(Stub):
+        def receive(self):
+            return [Transition(0, OBS, 0, 1, 1, False, True, replace(OBS, round_start=True))]
+
+    torch.manual_seed(17)
+    model = Policy(
+        StateEncoder(
+            starter("ppo").blockIds, 8, {"resetOnRound": reset, "observeForcedSpan": False}
+        )
+    )
+    batch = RolloutCollector(model, [Shard(Boundary(0), {0: OBS})], 1).collect(1)
+    first = model.infer(batch.dense, batch.tokens)
+    continued = model.infer(batch.dense, batch.tokens, first.hidden)
+    assert not torch.allclose(first.value, continued.value)
+    torch.testing.assert_close(batch.next_value[0], first.value if reset else continued.value)

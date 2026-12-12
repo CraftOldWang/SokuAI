@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { contractFingerprints } from '../../contracts/index.ts';
+import { modelFingerprints } from '../../contracts/index.ts';
 import { createLayout } from '../../features/index.ts';
 import type { ModelSource } from '../../agents/neural/loader.ts';
 import { matrix, recurrentFixture } from '../helpers/policy-fixtures.mjs';
@@ -30,7 +30,7 @@ test('recipe actor plays both seats, exports a verified replay and reproduces it
     arch: 'gru_macro',
     weights: { ...fixture.weights, 'enc.0.weight': matrix(7, layout.denseDim + 48) },
     hiddenDim: fixture.hiddenDim,
-    fingerprints: contractFingerprints(),
+    fingerprints: modelFingerprints(),
     recipe: {
       blockIds: layout.blockIds,
       layoutFingerprint: layout.fingerprint,

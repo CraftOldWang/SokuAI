@@ -5,7 +5,7 @@
 
 import type { BattleEvent } from '../../../battle/events.ts';
 import type { Side } from '../../../battle/types.ts';
-import { PressurePunish, type BattleObserver, type ObserverFrame } from '../../analyzers/index.ts';
+import { PressurePunish, type BattleObserver, type RewardFrame } from '../../analyzers/index.ts';
 
 export const rewardTerms = ['winLoss', 'damage', 'spiritGuard', 'combat'] as const;
 /** 配方可以引用的注册名称，决定报表中的分项键。 */
@@ -13,6 +13,7 @@ export type TermName = (typeof rewardTerms)[number];
 /** 每个计分项绑定一个席位，summary 返回从重置起的累计值。 */
 export interface RewardTerm extends BattleObserver<number> {
   readonly name: TermName;
+  observe(events: readonly BattleEvent[], frame?: RewardFrame): void;
 }
 abstract class Term implements RewardTerm {
   abstract readonly name: TermName;
@@ -27,7 +28,7 @@ abstract class Term implements RewardTerm {
   summary() {
     return this.total;
   }
-  abstract observe(events: readonly BattleEvent[], frame?: ObserverFrame): void;
+  abstract observe(events: readonly BattleEvent[], frame?: RewardFrame): void;
 }
 /** 按本方每回合胜负计分，平局等无明确胜者的结果跳过。 */
 export class WinLoss extends Term {
@@ -42,13 +43,12 @@ export class WinLoss extends Term {
 /** 将对方失血减去本方失血后按千分之一计分。 */
 export class DamageDelta extends Term {
   readonly name = 'damage';
-  /** 优先对比同回合前后体力，缺少帧状态时改按命中事件计分。 */
-  observe(events: readonly BattleEvent[], frame?: ObserverFrame) {
+  /** 只统计失血，保留击倒帧并忽略回合间补血，缺少帧状态时改按命中事件计分。 */
+  observe(events: readonly BattleEvent[], frame?: RewardFrame) {
     if (frame) {
       const lost = (side: number) =>
-        frame.before.state.players[side].hp - frame.after.state.players[side].hp;
-      if (frame.before.state.currentRound === frame.after.state.currentRound)
-        this.total += (lost(1 - this.side) - lost(this.side)) * 0.001;
+        Math.max(0, frame.before.state.players[side].hp - frame.after.state.players[side].hp);
+      this.total += (lost(1 - this.side) - lost(this.side)) * 0.001;
     } else
       for (const e of events)
         if (e.kind === 'hit_landed')
@@ -82,7 +82,7 @@ export class CombatShaping extends Term {
     this.tracker.reset();
   }
   /** 按抓逃次数乘 0.1、反击 623C 次数乘 0.15 重算累计分。 */
-  observe(events: readonly BattleEvent[], frame?: ObserverFrame) {
+  observe(events: readonly BattleEvent[], frame?: RewardFrame) {
     this.tracker.observe(events, frame);
     const { escapeCatches, punished623C } = this.tracker.summary();
     this.total = 0.1 * escapeCatches + 0.15 * punished623C;

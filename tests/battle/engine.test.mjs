@@ -208,7 +208,7 @@ import {
     for (let index = 0; index < 8; index++)
       assert.deepEqual(mainstreamDeck(data, 1, index), godDeck(data, 1, index % 4));
     const auto = { deck: 'auto', mode: 'full-match' };
-    const v4 = { arch: 'gru_macro', envDim: 190, charId: 5 };
+    const v4 = { arch: 'gru_macro', featureVersion: 4, envDim: 190, charId: 5 };
     assert.deepEqual(
       evaluationDecks(data, v4, auto, null, { charId: 5 }),
       Array(2).fill(MAINSTREAM_YOUMU_DECKS[0]),

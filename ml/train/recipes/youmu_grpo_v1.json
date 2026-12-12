@@ -4,8 +4,13 @@
   "blockIds": [
     "self",
     "environment",
-    "actions"
+    "actions",
+    "cards",
+    "projectiles",
+    "myon",
+    "macro-context"
   ],
+  "deckPolicy": "mainstream",
   "rewardTerms": [
     "winLoss",
     "damage",

@@ -8,7 +8,20 @@ import { readdir, readFile } from 'node:fs/promises';
 import { createDriver, LuaFrameAgent, type ScriptBundle } from './driver.ts';
 import type { BattleData, Side, YoumuOptions, YoumuDifficulty } from '../../battle/types.ts';
 
-async function loadScripts(scripts = new URL('./scripts/youmu/', import.meta.url)): Promise<ScriptBundle> {
+const bundles = new Map<string, Promise<ScriptBundle>>();
+function loadScripts(scripts = new URL('./scripts/youmu/', import.meta.url)) {
+  const key = scripts.href;
+  if (!bundles.has(key))
+    bundles.set(
+      key,
+      readScripts(scripts).catch((error) => {
+        bundles.delete(key);
+        throw error;
+      }),
+    );
+  return bundles.get(key)!;
+}
+async function readScripts(scripts: URL): Promise<ScriptBundle> {
   const manifest = JSON.parse(await readFile(new URL('manifest.json', scripts), 'utf8'));
   // 入口配置来自 manifest，脚本正文按原文件名放入 files，供运行时解析依赖。
   const names = (await readdir(scripts, { withFileTypes: true }))

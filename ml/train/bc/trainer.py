@@ -4,6 +4,7 @@
 """
 
 from pathlib import Path
+from dataclasses import replace
 from collections.abc import Iterator
 
 import torch
@@ -70,6 +71,8 @@ def bc_loss(model: Policy, batch: BCDataset) -> Tensor:
 def windows(dataset: BCDataset, run: TrainingRun) -> Iterator[BCDataset]:
     """打乱窗口，保留窗口内的示范顺序。按轮次派生排列，支持断点续训。"""
     r = run.recipe
+    if dataset.macro_mode != "youmu":
+        raise ValueError("Expected youmu BC macroMode")
     if dataset.block_ids is not None and dataset.block_ids != r.blockIds:
         raise ValueError("Dataset layout mismatch")
     valid = torch.where(dataset.weights > 0)[0]
@@ -102,14 +105,13 @@ def train(
     run_dir: Path,
     dataset: BCDataset,
     *,
-    epochs: int = 1,
+    epochs: int | None = None,
     model: Policy | None = None,
     sink: MetricSink | None = None,
     timer: CudaEventTimer | None = None,
 ) -> Policy:
-    """校验数据布局并筛选正权重标签，按 epochs 轮打乱窗口但保留窗口内顺序，保存并交回策略。"""
+    """与命令行共用更新计数，每个窗口复用 epochs 轮。"""
+    if epochs is not None:
+        recipe = replace(recipe, epochs=epochs)
     run = TrainingRun("bc", recipe, run_dir, model, sink, timer)
-    for _ in range(epochs):
-        for batch in windows(dataset, run):
-            run.update(lambda: bc_loss(run.model, batch))
-    return run.finish()
+    return train_updates(run, dataset)

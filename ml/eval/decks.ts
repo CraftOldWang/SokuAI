@@ -1,35 +1,52 @@
 import type { BattleData } from '../../battle/types.ts';
-import { evaluationDecks as evaluate } from '../../scenarios/decks/index.ts';
+import {
+  evaluationDecks as evaluate,
+  selectDecks,
+  youmuMatchScenario,
+} from '../../scenarios/decks/index.ts';
 import {
   GENERIC_MACRO_V3_SCHEMA,
-  MACRO_V3_ENV_DIM,
-  MACRO_V4_ENV_DIM,
-  MACRO_V5_ENV_DIM,
+  MACRO_V3_SCHEMA,
+  MACRO_V4_SCHEMA,
+  MACRO_V5_SCHEMA,
 } from '../../features/frame.ts';
+import type { DeckPolicy, ScenarioSpec } from '../../scenarios/decks/index.ts';
 
-function legacyPolicy(width: number) {
-  return [MACRO_V3_ENV_DIM, MACRO_V4_ENV_DIM, MACRO_V5_ENV_DIM].includes(width)
-    ? 'mainstream'
-    : width === 71
-      ? 'default'
-      : 'god';
-}
 export function evaluationDecks(
   data: BattleData,
   policy: {
     charId?: number;
     featureVersion?: number;
     arch?: string;
-    envDim?: number;
+    deckPolicy?: DeckPolicy;
     macroSchema?: string;
     source?: unknown;
   },
-  config: Parameters<typeof evaluate>[2] & { mode?: string },
+  config: Parameters<typeof evaluate>[2] & { mode?: string; deckPolicy?: DeckPolicy },
   ...args: Parameters<typeof evaluate> extends [unknown, unknown, unknown, ...infer Rest]
     ? Rest
     : never
 ) {
   const { deck, mode } = config;
+  const explicit = config.deckPolicy ?? policy.deckPolicy;
+  if (
+    (explicit || policy.source) &&
+    deck === 'auto' &&
+    !args[0] &&
+    (policy.charId ?? 5) === 5 &&
+    (args[1]?.charId ?? 5) === 5
+  ) {
+    const chosen = explicit ?? 'mainstream';
+    const scenario: ScenarioSpec =
+      chosen === 'empty'
+        ? { characters: [5, 5] as const, deckPolicy: chosen }
+        : youmuMatchScenario(chosen, !!args[1]);
+    return selectDecks(data, {
+      ...scenario,
+      p1Deck: config.p1Deck ?? scenario.p1Deck,
+      p2Deck: config.p2Deck ?? scenario.p2Deck,
+    });
+  }
   const useDefaults =
     deck === 'default' ||
     (deck === 'auto' &&
@@ -39,7 +56,13 @@ export function evaluationDecks(
     {
       charId: policy.charId,
       useDefaults,
-      deckPolicy: policy.source ? 'mainstream' : legacyPolicy(policy.envDim ?? 0),
+      deckPolicy:
+        explicit ??
+        (policy.source ||
+        (policy.featureVersion ?? 0) >= 3 ||
+        [MACRO_V3_SCHEMA, MACRO_V4_SCHEMA, MACRO_V5_SCHEMA].includes(policy.macroSchema ?? '')
+          ? 'mainstream'
+          : 'default'),
       generic: policy.macroSchema === GENERIC_MACRO_V3_SCHEMA,
     },
     config,

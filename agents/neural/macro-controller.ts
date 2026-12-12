@@ -116,6 +116,13 @@ export class MacroController {
     });
     return { dense: dense.slice(), tokens: tokens.slice(), validityMask: validityMask.slice() };
   }
+  /** 截断可能落在换回合后的强制帧，首次决策尚未消费回合标记。 */
+  finalObservation(view: FrameView) {
+    return {
+      ...this.observation(view),
+      roundReset: this.#roundChanged || view.currentRound !== this.#round,
+    };
+  }
   /** 同一视图只处理一次，强制帧返回 undefined，按 observeForcedSpan 决定是否仍观察。 */
   inspect(view: FrameView): Decision | undefined {
     if (this.#view === view) return this.#decision;

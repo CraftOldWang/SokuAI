@@ -388,7 +388,7 @@ test('Gumbel-Max matches masked softmax on real Sakuya states', async (t) => {
 
 const data = await loadMatchData(5, 0);
 const script = { charId: 0, defaultDeck: 2 };
-const v3 = { arch: 'gru_macro', envDim: 102 };
+const v3 = { arch: 'gru_macro', featureVersion: 3, envDim: 102 };
 const auto = { deck: 'auto' };
 
 test('Iku evaluation uses mainstream slot zero and audits 4A at close and far range', async () => {

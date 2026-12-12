@@ -16,7 +16,8 @@ type EpisodeRow = {
 };
 type Stats = ReturnType<typeof stats>;
 import { createLayout, FeatureWriter } from '../../features/index.ts';
-const defaultBlocks = 'self,environment,actions';
+import { modelFingerprints } from '../../contracts/index.ts';
+const defaultBlocks = 'self,environment,actions,cards,projectiles,myon,macro-context';
 type Column = Int32Array | Float32Array | Int16Array | Uint8Array | Uint16Array | Uint32Array;
 type Columns = Record<string, [new (n: number) => Column, number]>;
 type Options = ReplayArgs & { outDir: string; schema: string; concurrency: number };
@@ -853,6 +854,8 @@ export async function main(argv: string[]) {
           : `youmu-mirror-macro-${args.schema}`;
     const meta = {
       blockIds: obsLayout.blockIds,
+      macroMode: genericMode ? 'generic' : 'youmu',
+      actionsFingerprint: modelFingerprints().actionsFingerprint,
       layoutFingerprint: obsLayout.fingerprint,
       coordinates: { roundIndex: 'round_index.u32', frameIndex: 'frame_index.u32' },
       schema,
@@ -884,7 +887,7 @@ export async function main(argv: string[]) {
       validCancelLabelRate: total.validCancels / Math.max(1, total.cancels),
       ...total,
     };
-    if (genericMode) Object.assign(meta, { macroMode: 'generic', charId: args.targetChar });
+    if (genericMode) Object.assign(meta, { charId: args.targetChar });
     if (heldSets) Object.assign(meta, { minElo: args.minElo });
     if (args.verifiedManifest)
       Object.assign(meta, { selectionManifestSha256: args.verifiedManifest });

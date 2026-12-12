@@ -1,6 +1,7 @@
 import type { BattleState, Side, BattleData, PlayerState } from '../../../battle/types.ts';
 // 链路六 · 把 Cleista 路线映射成可回放的宏决策，再将决策及监督标签导出为演示数据。
 import { mkdir, open, unlink } from 'node:fs/promises';
+import { modelFingerprints } from '../../../contracts/index.ts';
 import { endianness } from 'node:os';
 import { resolve } from 'node:path';
 import { fighting } from '../../../battle/queries/replay.ts';
@@ -696,6 +697,7 @@ export async function exportCleistaDemos(
   }
   const meta = {
     layoutFingerprint: layout.fingerprint,
+    actionsFingerprint: modelFingerprints().actionsFingerprint,
     blockIds: layout.blockIds,
     schema,
     macroSchema: schema,

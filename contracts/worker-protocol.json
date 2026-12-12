@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "byteOrder": "little-endian",
   "header": [
     { "name": "schemaVersion", "encoding": "uint16" },
@@ -77,6 +77,6 @@
     { "name": "discount", "encoding": "float32" },
     { "name": "terminated", "encoding": "bool" },
     { "name": "truncated", "encoding": "bool" },
-    { "name": "finalObservation", "encoding": "optional-observation" }
+    { "name": "finalObservation", "encoding": "optional-observation-with-roundReset" }
   ]
 }

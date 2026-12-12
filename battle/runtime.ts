@@ -128,6 +128,11 @@ export class LocalSimulatorRuntime implements GameRuntime {
     return createBattleView(this.#state);
   }
 
+  /** 仅供当前 tick 读取，下一步会原地修改。需保留的字段用稳定的 BattleView。 */
+  borrowFrameState(): BattleState {
+    return this.#state;
+  }
+
   /** 默认复制完整状态，保留帧模式下直接返回当前帧，调用方应只读使用。 */
   getFrameState(): BattleState {
     return this.#retainFrames ? this.#state : cloneBattleState(this.#state);

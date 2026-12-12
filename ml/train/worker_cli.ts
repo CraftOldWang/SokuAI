@@ -1,12 +1,14 @@
 /**
- * 【ml/train/ 采样入口】把训练奖励、观察器和对手注入常驻决策环境。
- * 标准输入输出只传协议包，诊断信息统一写到标准错误。
+ * 【ml/train/ 采样入口】把训练奖励、场景和对手注入常驻决策环境。
+ * 常驻模式只传协议包，清单模式单独输出快照来源与行号。
  */
 import { once } from 'node:events';
 import { parseArgs } from 'node:util';
+import { NeuralFrameAgent } from '../../agents/neural/index.ts';
 import { loadMatchData } from '../../battle/engine.ts';
 import { createLayout } from '../../features/index.ts';
-import { inputPath } from '../../scenarios/snapshots/provenance.ts';
+import { inputPath, readJson, snapshotSource } from '../../scenarios/snapshots/provenance.ts';
+import { sourceTypes, type LegacyRow } from '../../scenarios/snapshots/types.ts';
 import { loadTrainingPool } from '../../scenarios/snapshots/pool.ts';
 import {
   MacroEnv,
@@ -14,9 +16,8 @@ import {
   buildOpponent,
   serveWorker,
   type EpisodeSpec,
-  type ResetSpec,
+  createTrainingSampler,
 } from '../../env/index.ts';
-import { ObserverHub } from '../analyzers/observer.ts';
 import { rewardFromRecipe } from './rewards/index.ts';
 
 /** 从对局配置解析对手，神经对手使用独立的推理状态。 */
@@ -54,8 +55,33 @@ async function main() {
       'reset-on-round': { type: 'string' },
       'observe-forced': { type: 'string' },
       snapshots: { type: 'string' },
+      'snapshot-metadata': { type: 'boolean' },
+      'snapshot-sha256': { type: 'string' },
+      'source-type': { type: 'string' },
+      'deck-policy': { type: 'string' },
     },
   });
+  if (values['snapshot-metadata']) {
+    if (!values.snapshots) throw Error('Missing snapshot path');
+    const { snapshots } = await readJson<{ snapshots: LegacyRow[] }>(values.snapshots);
+    process.stdout.write(
+      JSON.stringify(
+        snapshots.map((row, i) => ({
+          id: String(i),
+          sourceType: snapshotSource(row),
+        })),
+      ),
+    );
+    return;
+  }
+  const deckPolicy = values['deck-policy'];
+  if (
+    deckPolicy !== 'default' &&
+    deckPolicy !== 'mainstream' &&
+    deckPolicy !== 'modern' &&
+    deckPolicy !== 'god'
+  )
+    throw Error('Invalid deck policy');
   function flag(value?: string) {
     if (value !== '0' && value !== '1') throw Error('Expected 0 or 1');
     return value === '1';
@@ -78,24 +104,27 @@ async function main() {
     resetOnRound: flag(values['reset-on-round']),
     observeForcedSpan: flag(values['observe-forced']),
   };
-  const data = await loadMatchData();
-  const pool = values.snapshots ? await loadTrainingPool(values.snapshots) : undefined;
+  const pool = values.snapshots
+    ? await loadTrainingPool(values.snapshots, {
+        verifiedSha256: values['snapshot-sha256'],
+      })
+    : undefined;
+  const sample = createTrainingSampler(
+    deckPolicy,
+    pool,
+    sourceTypes.find((s) => s === values['source-type']),
+  );
+  const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
-    const { seed, anchor } = spec;
-    if (anchor != null && !pool) throw Error('Snapshot anchor requires a pool');
-    const reset: ResetSpec = pool
-      ? {
-          kind: 'snapshot',
-          seed,
-          pool,
-          index: anchor == null ? seed % pool.rows.length : Number(anchor),
-        }
-      : { kind: 'match', seed };
-    const side = reset.kind === 'snapshot' ? pool!.rows[reset.index]?.side : 0;
-    if (side === undefined) throw Error('Invalid snapshot index');
-    const reward = rewardFromRecipe({ rewardTerms }, side);
-    const hub = new ObserverHub([reward]);
-    let previous = 0;
+    const opponent = await opponentFor(spec);
+    const { reset, characters, side } = sample(
+      spec.seed,
+      spec.anchor,
+      opponent instanceof NeuralFrameAgent,
+    );
+    const key = characters.join(',');
+    if (!matches.has(key)) matches.set(key, loadMatchData(characters));
+    const data = await matches.get(key)!;
     const env = new MacroEnv({
       data,
       layout,
@@ -103,21 +132,9 @@ async function main() {
       gamma,
       horizon,
       emitForced: true,
-      opponent: await opponentFor(spec),
-      observers: [hub],
-      rewards: [
-        {
-          reset() {
-            previous = 0;
-          },
-          reward() {
-            const { total } = reward.summary();
-            const delta = total - previous;
-            previous = total;
-            return delta;
-          },
-        },
-      ],
+      opponent,
+      retainFrames: false,
+      rewards: [rewardFromRecipe({ rewardTerms }, side)],
     });
     return { env, initial: env.reset(reset) };
   });

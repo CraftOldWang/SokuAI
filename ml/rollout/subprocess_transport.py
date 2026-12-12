@@ -18,15 +18,15 @@ from .transitions import Transition
 from .transport import PROTOCOL, Action, BinaryTransport
 from .workers import WorkerClient
 
-ENTRY = Path(__file__).resolve().parents[1] / "train" / "worker_cli.ts"
-
 
 class SubprocessBinaryTransport(BinaryTransport):
     """一个无缓冲双向管道，错误诊断继承父进程的标准错误流。"""
 
-    def __init__(self, worker_id: int, args: Sequence[str], *, creationflags: int = 0):
+    def __init__(
+        self, worker_id: int, args: Sequence[str], *, worker_script: Path, creationflags: int = 0
+    ):
         self.process = subprocess.Popen(
-            ["node", str(ENTRY), "--worker-id", str(worker_id), *args],
+            ["node", str(worker_script), "--worker-id", str(worker_id), *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
@@ -66,11 +66,12 @@ class SubprocessWorkerPool:
         workers: int,
         layout: Layout,
         *,
+        worker_script: Path,
+        worker_args: Sequence[str] = (),
         rewards: Sequence[str] = ("winLoss", "damage"),
         gamma: float = 0.997,
         horizon: int = 3600,
         semantics: RecurrentSemantics | None = None,
-        snapshots: str | Path = "",
         creationflags: int = 0,
     ):
         if workers < 1:
@@ -90,11 +91,14 @@ class SubprocessWorkerPool:
             "--observe-forced",
             str(int(semantics["observeForcedSpan"])),
         ]
-        if snapshots:
-            args.extend(["--snapshots", str(snapshots)])
+        args.extend(worker_args)
         with ExitStack() as stack:
             self.transports = [
-                stack.enter_context(SubprocessBinaryTransport(i, args, creationflags=creationflags))
+                stack.enter_context(
+                    SubprocessBinaryTransport(
+                        i, args, worker_script=worker_script, creationflags=creationflags
+                    )
+                )
                 for i in range(workers)
             ]
             self.clients = [WorkerClient(t, layout, semantics) for t in self.transports]

@@ -49,7 +49,7 @@ export function resetBattle(data: BattleData, spec: ResetSpec) {
   if (spec.scenario) {
     const decks = selectDecks(data, spec.scenario, episodeRng(seed, 'decks'));
     const [a, b] = spec.scenario.characters;
-    return { side, state: startYoumuDeckMatch(data, seed, {}, b, decks, a) };
+    return { side, state: startYoumuDeckMatch(data, seed, { owned: true }, b, decks, a) };
   }
   const [a, b] = spec.characters ?? [5, 5];
   return { side, state: startMatch(data, a, seed, spec.stageId, b) };

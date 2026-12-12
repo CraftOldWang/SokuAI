@@ -26,7 +26,21 @@ import {
   GENERIC_MACRO_V3_SELF_DIM,
   GENERIC_MACRO_ENV_DIM,
 } from '../../features/frame.ts';
+import {
+  modelFingerprints,
+  assertContractCompatible,
+  type ModelFingerprints,
+} from '../../contracts/index.ts';
+
 import { layerNorm, siluInPlace, erf, gruStep } from './kernels.ts';
+
+export function verifyModelContracts(peer: ModelFingerprints) {
+  const expected = modelFingerprints();
+  for (const key of Object.keys(expected) as (keyof ModelFingerprints)[]) {
+    if (typeof peer?.[key] !== 'string') throw Error('Missing contract fingerprint ' + key);
+    assertContractCompatible(expected[key], peer[key]);
+  }
+}
 function linearFlat(
   x: ArrayLike<number>,
   flatW: Float32Array,
@@ -319,6 +333,7 @@ export function loadPolicy(modelJson: Record<string, any>) {
 
 /** 装配带循环记忆的策略，支持已打包的权重。 */
 export function loadGRUPolicy(modelJson: Record<string, any>) {
+  if (modelJson.fingerprints) verifyModelContracts(modelJson.fingerprints);
   const raw = modelJson.packedWeights ?? modelJson.weights;
   const { hiddenDim, delay, selfDim, envDim, selfVocab, oppVocab } = modelJson;
   const macro = modelJson.arch === 'gru_macro';

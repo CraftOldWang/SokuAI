@@ -7,7 +7,18 @@ import { createLayout } from '../../features/index.ts';
 
 const data = await loadMatchData(),
   opponent = await buildOpponent({ type: 'noop' });
-if (process.argv[2] === 'worker') {
+if (process.argv[2] === 'cutoff') {
+  const layout = createLayout(['self', 'actions']);
+  const initial = startMatch(data);
+  initial.players[0].positionX = 600;
+  initial.players[1].positionX = 635;
+  initial.players[1].hp = 100;
+  const env = new MacroEnv({ data, opponent, layout, horizon: 7, gamma: 1, retainFrames: false });
+  env.reset({ kind: 'drill', seed: 11, initial });
+  await serveWorker(new WorkerRuntime(3, new Map([[7, env]]), layout), process.stdin, (packet) =>
+    process.stdout.write(packet),
+  );
+} else if (process.argv[2] === 'worker') {
   const layout = createLayout(['self', 'actions', 'projectiles']);
   const env = new MacroEnv({
     data,

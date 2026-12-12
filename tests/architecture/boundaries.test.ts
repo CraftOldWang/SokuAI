@@ -6,13 +6,14 @@ import assert from 'node:assert/strict';
 import ts from 'typescript';
 
 const root = resolve(import.meta.dirname, '../..');
-const excluded = new Set(['.git', 'node_modules', 'output', 'vendor', '.archive']);
+const excluded = new Set(['tmp', 'node_modules', 'output', 'vendor', '__pycache__']);
 function* sources(folder = ''): Generator<string> {
   for (const item of readdirSync(resolve(root, folder), { withFileTypes: true })) {
     const path = folder ? folder + '/' + item.name : item.name;
     if (item.isDirectory()) {
       if (
-        !excluded.has(item.name) &&
+        !item.name.startsWith('.') &&
+        !excluded.has(item.name.toLowerCase()) &&
         !['battle/core', 'benchmarks/held-out'].includes(path.toLowerCase())
       )
         yield* sources(path);

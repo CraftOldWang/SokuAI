@@ -49,7 +49,8 @@ export type Telemetry = {
   meanDamageDealt: number;
   meanDamageTaken: number;
 };
-export type TransitionRecord = SemiMdpTransition<FeatureBuffers> & DecisionPayload;
+export type TransitionRecord = SemiMdpTransition<FeatureBuffers & { roundReset: boolean }> &
+  DecisionPayload;
 const MACROS = 55;
 const FLAGS = MACROS * 2 + 2;
 const TELEMETRY = 24;
@@ -308,7 +309,10 @@ class Cursor {
     )
       throw Error('Invalid semi-MDP transition');
     const finalObservation = present
-      ? this.observation(layout, v?.finalObservation ?? undefined)
+      ? {
+          ...this.observation(layout, v?.finalObservation ?? undefined),
+          roundReset: this.bool(v?.finalObservation?.roundReset),
+        }
       : null;
     return {
       ...decision,
@@ -340,7 +344,7 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
             : 4 +
               TELEMETRY +
               packet.transitions.reduce(
-                (n, t) => n + 19 + FLAGS + size * (t.finalObservation ? 2 : 1),
+                (n, t) => n + 19 + FLAGS + size + (t.finalObservation ? size + 1 : 0),
                 0,
               );
   const c = new Cursor(Buffer.alloc(HEADER + payload));

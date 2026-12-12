@@ -17,6 +17,28 @@ import {
   plansFor,
 } from '../planner/generic.ts';
 
+// Keep only values read by entered/receipt; the underlying engine state may be reused.
+function capture(state: BattleState, side: Side) {
+  const p = state.players[side];
+  return {
+    state,
+    frame: state.frame,
+    currentRound: state.currentRound,
+    actionId: p.actionId,
+    sequenceId: p.sequenceId,
+    currentFrame: p.currentFrame,
+    poseFrame: p.poseFrame,
+    poseCancellable: p.poseCancellable,
+    direction: p.direction,
+    hand: {
+      cards: p.hand.cards.length ? [{ id: p.hand.cards[0].id }] : [],
+      used: { length: p.hand.used.length },
+    },
+    inputData: { keyInput: { changeCard: p.inputData.keyInput.changeCard } },
+    mem: { 2108: p.mem[2108] },
+  };
+}
+
 const fighting = MATCH_PHASE.FIGHTING;
 /** 为一个席位维护执行进度，持续动作按 holdCadence 重新决策，指令动作到期核对结果。 */
 export function createGenericMacroExecutor(
@@ -26,12 +48,13 @@ export function createGenericMacroExecutor(
   if (![0, 1].includes(side) || !Number.isInteger(holdCadence) || holdCadence < 1)
     throw RangeError('Invalid macro executor options');
   let active: { m: number; delay: DelayBucket; plan: MacroPlan } | null = null,
-    previous: BattleState | null = null,
+    previous: ReturnType<typeof capture> | null = null,
     elapsed = 0,
     last: MacroState = { active: false, committed: false, interrupted: false, elapsedFrames: 0 };
   function observe(state: BattleState) {
-    if (!active || !previous || state === previous) return;
-    const old = previous.players[side],
+    if (!active || !previous || (state === previous.state && state.frame === previous.frame))
+      return;
+    const old = previous,
       p = state.players[side],
       { m, plan } = active;
     elapsed++;
@@ -86,7 +109,7 @@ export function createGenericMacroExecutor(
     nextWord(state) {
       observe(state);
       if (!active) return 0;
-      previous = state;
+      previous = capture(state, side);
       const { plan, m } = active;
       if (plan.hold) return holdWord(m, state.players[side], state.players[1 - side]);
       return elapsed < plan.wait

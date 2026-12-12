@@ -3,6 +3,7 @@
  * 环境提交对手描述，工厂调用相应玩家模块返回统一逐帧接口。
  */
 
+import { stat } from 'node:fs/promises';
 import type { FrameAgent } from '../agents/frame-agent.ts';
 import { createGodAgent, createYoumuAgent } from '../agents/lua/index.ts';
 import { ScriptedFrameAgent, type SparringProfile } from '../agents/scripted/index.ts';
@@ -24,6 +25,25 @@ export type OpponentSpec =
   | ({ type: 'neural'; options?: NeuralOptions } & (
       { backend: InferenceBackend } | { modelPath: string | URL }
     ));
+// Actor JSON is atomically replaced during self-play. Refresh only when the file changes.
+const models = new Map<string, { version: string; backend: ReturnType<typeof loadMacroModel> }>();
+async function cachedOpponent(path: string | URL) {
+  const file = await stat(path, { bigint: true });
+  const key = String(path);
+  const version = [file.ino, file.mtimeNs, file.size].join('/');
+  let entry = models.get(key);
+  if (entry?.version !== version) {
+    entry = { version, backend: loadMacroModel(path) };
+    models.set(key, entry);
+  }
+  try {
+    return (await entry.backend).fork();
+  } catch (error) {
+    if (models.get(key) === entry) models.delete(key);
+    throw error;
+  }
+}
+
 /** 按配置装配对手，席位与本局种子在玩家 reset 时注入。 */
 export async function buildOpponent(spec: OpponentSpec): Promise<FrameAgent> {
   switch (spec.type) {
@@ -40,7 +60,7 @@ export async function buildOpponent(spec: OpponentSpec): Promise<FrameAgent> {
       return new ScriptedFrameAgent(spec.profile);
     case 'neural':
       return new NeuralFrameAgent(
-        'backend' in spec ? spec.backend : await loadMacroModel(spec.modelPath),
+        'backend' in spec ? spec.backend : await cachedOpponent(spec.modelPath),
         spec.options,
       );
     case 'defense-sparring':

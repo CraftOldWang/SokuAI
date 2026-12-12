@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadMatchData, startMatch } from '../../battle/engine.ts';
 import { LocalSimulatorRuntime } from '../../battle/runtime.ts';
-import { contractFingerprints } from '../../contracts/index.ts';
+import { modelFingerprints, computeContractFingerprint } from '../../contracts/index.ts';
 import { createLayout, allocateObservation } from '../../features/index.ts';
 import { MACRO_COUNT, DELAY_COUNT } from '../../macro/vocabulary.ts';
 import {
@@ -27,7 +27,7 @@ function model(): ModelSource {
     arch: 'gru_macro',
     weights,
     hiddenDim: fixture.hiddenDim,
-    fingerprints: contractFingerprints(),
+    fingerprints: modelFingerprints(),
     recipe: {
       blockIds: layout.blockIds,
       layoutFingerprint: layout.fingerprint,
@@ -160,3 +160,121 @@ test('real KO, intermission and forced macro ticks have identical recurrence and
 });
 test('agents use only lower layers', () =>
   checkImports('agents', ['battle', 'features', 'macro', 'contracts', 'metrics']));
+
+test('legacy transport fingerprints are ignored and cached opponents have independent GRUs', () => {
+  const source = model();
+  const fingerprints = { ...source.fingerprints, workerProtocolFingerprint: '0'.repeat(64) };
+  const backend = decodeMacroModel({ ...source, fingerprints });
+  const modelFingerprint = computeContractFingerprint({
+    arch: source.arch,
+    hiddenDim: source.hiddenDim,
+    macroMode: source.recipe.macroMode,
+    layoutFingerprint: source.recipe.layoutFingerprint,
+    ...source.fingerprints,
+  });
+  assert.throws(
+    () =>
+      decodeMacroModel({
+        ...source,
+        modelFingerprint,
+        recipe: { ...source.recipe, macroMode: 'generic' },
+      }),
+    /fingerprint/,
+  );
+  const first = backend.fork(),
+    second = backend.fork();
+  const obs = allocateObservation(layout);
+  const initial = first.infer(obs).macroLogits;
+  assert.notDeepEqual(first.infer(obs).macroLogits, initial);
+  assert.deepEqual(second.infer(obs).macroLogits, initial);
+});
+
+test('opponent factory parses an unchanged actor once and refreshes replaced weights', async (t) => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'actor-cache-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const modelPath = join(dir, 'model.json');
+  const raw = JSON.stringify(model());
+  await writeFile(modelPath, raw);
+  const parse = t.mock.method(JSON, 'parse');
+  const build = () => buildOpponent({ type: 'neural', modelPath });
+  assert.notEqual(await build(), await build());
+  assert.equal(parse.mock.calls.filter((c) => c.arguments[0] === raw).length, 1);
+  await writeFile(modelPath, '{}');
+  await assert.rejects(build(), /gru_macro/);
+});
+
+test('full-match evaluation preserves each GRU and applies resetOnRound at the second round', async (t) => {
+  const { simulate, playerMetadata } = await import('../../ml/eval/match.ts');
+  const { decodeModel } = await import('../../agents/neural/policy.ts');
+  const { JsMacroBackend } = await import('../../agents/neural/backend.ts');
+  const infer = JsMacroBackend.prototype.infer;
+  const fresh = decodeMacroModel(model());
+  const seen = new Set<InstanceType<typeof JsMacroBackend>>();
+  let round = 0;
+  const secondRound = new Map<InstanceType<typeof JsMacroBackend>, boolean>();
+  t.mock.method(
+    JsMacroBackend.prototype,
+    'infer',
+    function (
+      this: InstanceType<typeof JsMacroBackend>,
+      obs: ReturnType<typeof allocateObservation>,
+    ) {
+      const result = infer.call(this, obs);
+      seen.add(this);
+      if (round === 1 && !secondRound.has(this)) {
+        fresh.reset(model().recipe.recurrentSemantics);
+        const expected = infer.call(fresh, obs);
+        secondRound.set(
+          this,
+          Array.from(expected.macroLogits).every((v, i) => v === result.macroLogits[i]),
+        );
+      }
+      const macroLogits = new Float32Array(MACRO_COUNT);
+      macroLogits[28] = 1;
+      return { macroLogits, delayLogits: new Float32Array(DELAY_COUNT) };
+    },
+  );
+  for (const resetOnRound of [false, true]) {
+    seen.clear();
+    secondRound.clear();
+    round = 0;
+    const source = model();
+    source.recipe.recurrentSemantics = { resetOnRound, observeForcedSpan: false };
+    const policy = await decodeModel(source);
+    const result = await simulate(
+      {
+        seed: 7,
+        mode: 'full-match',
+        maxFrames: 20,
+        matchFrameLimit: 1600,
+        temp: 0,
+        oppTemp: 0,
+        onFrame(_, state) {
+          round = state.currentRound;
+          if (round === 0) {
+            state.players[0].positionX = 600;
+            state.players[1].positionX = 635;
+            state.players[1].hp = 100;
+          }
+        },
+      },
+      {
+        player1: playerMetadata([], 0),
+        player2: playerMetadata([], 1),
+        randomSeed: 7,
+        postPlayer: 1,
+        stageId: 14,
+        musicId: 43,
+      },
+      data,
+      policy,
+      policy,
+    );
+    assert.equal(result.rounds.length, 2);
+    assert.equal(seen.size, 2);
+    assert.deepEqual([...secondRound.values()], [resetOnRound, resetOnRound]);
+  }
+});

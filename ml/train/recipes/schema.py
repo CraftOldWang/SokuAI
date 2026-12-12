@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Literal
@@ -48,6 +49,8 @@ class Recipe:
     device: Literal["auto", "cpu", "cuda"] = "auto"
     datasetPath: str = ""
     snapshotPoolPath: str = ""
+    snapshotPoolSha256: str = ""
+    deckPolicy: Literal["default", "mainstream", "modern", "god"] = "mainstream"
     initWeights: str = ""
     frozenOpponents: tuple[str, ...] = ()
     horizonFrames: int = 3600
@@ -76,9 +79,15 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Unknown algorithm")
     if data["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("Invalid device")
-    for key in ("datasetPath", "snapshotPoolPath", "initWeights"):
+    if data["deckPolicy"] not in ("default", "mainstream", "modern", "god"):
+        raise ValueError("Invalid deckPolicy")
+    for key in ("datasetPath", "snapshotPoolPath", "snapshotPoolSha256", "initWeights"):
         if not isinstance(data[key], str):
             raise ValueError("Invalid " + key)
+    if data["snapshotPoolSha256"] and (
+        not data["snapshotPoolPath"] or not re.fullmatch("[a-f0-9]{64}", data["snapshotPoolSha256"])
+    ):
+        raise ValueError("Invalid snapshotPoolSha256")
     for key in ("blockIds", "rewardTerms", "frozenOpponents"):
         seq = data[key]
         if (

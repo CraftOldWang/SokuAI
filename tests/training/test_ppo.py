@@ -47,10 +47,13 @@ def test_grouped_rollout_excludes_reset_tail_and_critic(tmp_path):
     grpo.train(recipe, tmp_path / "groups", shard, model=model)
     torch.testing.assert_close(before, model.value_head.weight, rtol=0, atol=0)
     ppo.train(
-        replace(starter("ppo"), hiddenDim=8, device="cpu"), tmp_path / "ordinary", shard, model=model
+        replace(starter("ppo"), hiddenDim=8, device="cpu"),
+        tmp_path / "ordinary",
+        shard,
+        model=model,
     )
     assert not torch.equal(before, model.value_head.weight)
-    assert len((tmp_path / "ordinary/updates.jsonl").read_text().splitlines()) == 2
+    assert len((tmp_path / "ordinary/updates.jsonl").read_text().splitlines()) == 1
 
 
 def test_group_rejects_mismatched_anchors():

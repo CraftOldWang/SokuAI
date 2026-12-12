@@ -16,7 +16,6 @@ from contracts import (
     compute_contract_fingerprint,
     load_action_contract,
     load_observation_contract,
-    load_worker_protocol_contract,
 )
 
 from .encoder import StateEncoder
@@ -24,22 +23,32 @@ from .policy import Policy
 
 
 def fingerprints() -> dict[str, str]:
-    """分别计算动作、观测和工作进程协议的 SHA-256 指纹，供握手和加载检查点时比对。"""
+    """分别计算动作和观测契约的 SHA-256 指纹。"""
     return {
         "actionsFingerprint": compute_contract_fingerprint(load_action_contract()),
         "observationFingerprint": compute_contract_fingerprint(load_observation_contract()),
-        "workerProtocolFingerprint": compute_contract_fingerprint(load_worker_protocol_contract()),
     }
 
 
 def metadata(model: Policy) -> dict[str, Any]:
     """提取重建编码器所需的尺寸、块顺序、共享嵌入表和循环规则，附上契约指纹。"""
     enc = model.encoder
+    contracts = fingerprints()
+    identity = compute_contract_fingerprint(
+        {
+            "arch": "gru_macro",
+            "hiddenDim": enc.hidden_dim,
+            "macroMode": "youmu",
+            "layoutFingerprint": enc.layout.fingerprint,
+            **contracts,
+        }
+    )
     return {
         "schemaVersion": 1,
         "arch": "gru_macro",
         "hiddenDim": enc.hidden_dim,
-        "fingerprints": fingerprints(),
+        "fingerprints": contracts,
+        "modelFingerprint": identity,
         "vocabSize": enc.embedding.num_embeddings,
         "embeddingDim": enc.embedding.embedding_dim,
         "recipe": {
@@ -73,6 +82,13 @@ def restore_model(
     data: dict[str, Any], model: Policy | None = None, semantics: RecurrentSemantics | None = None
 ) -> Policy:
     """校验并恢复已经读入内存的模型，续训时复用同一份检查点。"""
+    # Older checkpoints also carried a transport digest. Ignore only that legacy field.
+    saved = data.get("fingerprints")
+    if isinstance(saved, dict) and "workerProtocolFingerprint" in saved:
+        data = {
+            **data,
+            "fingerprints": {k: v for k, v in saved.items() if k != "workerProtocolFingerprint"},
+        }
     if data.get("fingerprints") != fingerprints():
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]
@@ -88,7 +104,11 @@ def restore_model(
                 data["embeddingDim"],
             )
         )
-    if any(data.get(k) != v for k, v in metadata(model).items()):
+    expected = metadata(model)
+    if "modelFingerprint" not in data:
+        # Pre-v3 checkpoints are still fully checked field by field.
+        del expected["modelFingerprint"]
+    if any(data.get(k) != v for k, v in expected.items()):
         raise ValueError("Checkpoint metadata mismatch")
     model.load_state_dict(data["weights"], strict=True)
     return model

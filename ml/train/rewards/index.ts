@@ -5,7 +5,7 @@
 
 import type { BattleEvent } from '../../../battle/events.ts';
 import type { Side } from '../../../battle/types.ts';
-import type { BattleObserver, ObserverFrame } from '../../analyzers/observer.ts';
+import type { BattleObserver, RewardFrame } from '../../analyzers/observer.ts';
 import { assertRewardAccounting } from '../../reporting/accounting.ts';
 import {
   WinLoss,
@@ -42,7 +42,7 @@ export class CompositeReward implements BattleObserver<{
     for (const term of this.terms) term.reset();
   }
   /** 用各项更新前后的差值累计总分，每次更新后核对明细。 */
-  observe(events: readonly BattleEvent[], frame?: ObserverFrame) {
+  observe(events: readonly BattleEvent[], frame?: RewardFrame) {
     for (const term of this.terms) {
       const start = term.summary();
       term.observe(events, frame);
@@ -51,7 +51,7 @@ export class CompositeReward implements BattleObserver<{
     this.summary();
   }
   /** 处理这一帧并只返回新增分值，同一帧只需提交一次。 */
-  reward(frame: ObserverFrame) {
+  reward(frame: RewardFrame) {
     const before = this.total;
     this.observe(frame.events, frame);
     return this.total - before;

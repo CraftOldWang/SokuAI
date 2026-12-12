@@ -3,7 +3,13 @@ from ml.rollout import Observation, Shard, Transition
 from ml.rollout.transport import Action
 from ml.sampling import EpisodeSpec
 
-OBS = Observation((0.2,) * 66, (1, 2))
+from ml.networks import create_layout
+from ml.train.recipes import starter
+
+LAYOUT = create_layout(starter("ppo").blockIds)
+WIDTH = LAYOUT.dense_dim + LAYOUT.capacity
+TOKENS = LAYOUT.token_dim
+OBS = Observation((0.2,) * LAYOUT.dense_dim, (1, 2) + (0,) * (TOKENS - 2), (0,) * LAYOUT.capacity)
 
 
 class Stub:
@@ -26,7 +32,9 @@ class Stub:
                 0.997**2,
                 False,
                 end,
-                Observation((0.1,) * 66, (2, 3)) if end else None,
+                Observation((0.1,) * LAYOUT.dense_dim, (2,) * TOKENS, OBS.validity)
+                if end
+                else None,
             )
             for i in self.ids
         ]

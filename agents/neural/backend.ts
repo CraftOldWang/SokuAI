@@ -70,7 +70,7 @@ function matrix(raw: Tensor, rows: number, name: string) {
 export class JsMacroBackend implements InferenceBackend {
   readonly options: MacroOptions;
   readonly #hidden: Float32Array;
-  readonly #forward: (input: FeatureBuffers) => InferenceResult;
+  readonly #forward: (input: FeatureBuffers, hidden: Float32Array) => InferenceResult;
   /** 按布局连接稠密特征和嵌入向量，预先准备各层权重与缓冲区。 */
   constructor(model: MacroModel, layout: FeatureLayout) {
     const { weights: w, recipe, hiddenDim: h } = model;
@@ -131,8 +131,8 @@ export class JsMacroBackend implements InferenceBackend {
     const delayInput = new Float32Array(h + macroEmbedding[0].length);
     const delay = layer('delay_head.0', delayInput.length);
     const delayOut = layer('delay_head.2', w['delay_head.0.bias'].length, DELAY_COUNT);
-    const hidden = (this.#hidden = new Float32Array(h));
-    this.#forward = ({ dense, tokens, validityMask }) => {
+    this.#hidden = new Float32Array(h);
+    this.#forward = ({ dense, tokens, validityMask }, hidden) => {
       if (dense.length !== d || tokens.length !== tokenDim || validityMask.length !== capacity)
         throw Error('Inference layout mismatch');
       for (let i = 0; i < d; i++) input[i] = Math.fround(dense[i] - mean[i]) / std[i];
@@ -167,6 +167,20 @@ export class JsMacroBackend implements InferenceBackend {
   }
   /** 推进 GRU 后先算宏分数，选定宏后应在下次推理前计算延迟。 */
   infer(input: FeatureBuffers) {
-    return this.#forward(input);
+    return this.#forward(input, this.#hidden);
+  }
+
+  /** 同步推理共享只读权重和临时工作区，每个对手独立保留 GRU 记忆。 */
+  fork(): InferenceBackend {
+    const hidden = new Float32Array(this.#hidden.length);
+    const options = { ...this.options };
+    return {
+      options,
+      reset(semantics) {
+        options.semantics = semantics;
+        hidden.fill(0);
+      },
+      infer: (input) => this.#forward(input, hidden),
+    };
   }
 }

@@ -12,7 +12,11 @@ from collections.abc import Mapping, Sequence
 from struct import Struct, pack, unpack
 from typing import IO
 
-from contracts import RecurrentSemantics, load_worker_protocol_contract
+from contracts import (
+    RecurrentSemantics,
+    compute_contract_fingerprint,
+    load_worker_protocol_contract,
+)
 from ml.sampling import EpisodeSpec
 from ml.networks import Layout, fingerprints
 from ml.networks.policy import DELAYS, MACROS
@@ -26,7 +30,9 @@ Action = tuple[int, int, int]
 
 def hello_payload(layout: Layout, semantics: RecurrentSemantics) -> bytes:
     """依次打包三份契约指纹、带长度的观测块名和两个循环状态开关，供对端逐字节确认。"""
-    hashes = b"".join(bytes.fromhex(d) for d in fingerprints().values())
+    hashes = b"".join(
+        bytes.fromhex(d) for d in (*fingerprints().values(), compute_contract_fingerprint(PROTOCOL))
+    )
     names = [key.encode("utf8") for key in layout.block_ids]
     return (
         hashes
@@ -144,7 +150,7 @@ class Decoder:
             raise ValueError("Invalid boolean")
         return bool(b)
 
-    def observation(self) -> Observation:
+    def observation(self, *, final: bool = False) -> Observation:
         """实体块逐槽交错存放，按模型输入拆成三组。"""
         dense: list[float] = []
         tokens: list[int] = []
@@ -157,7 +163,12 @@ class Decoder:
                     validity.append(int(self.boolean()))
         if not all(map(math.isfinite, dense)):
             raise ValueError("Nonfinite observation")
-        return Observation(tuple(dense), tuple(tokens), tuple(validity))
+        return Observation(
+            tuple(dense),
+            tuple(tokens),
+            tuple(validity),
+            round_start=self.boolean() if final else False,
+        )
 
     def decision(self, env_id: int) -> Observation:
         if unpack("<I", self.take(4))[0] != env_id:
@@ -207,7 +218,7 @@ def decode_result(
             discount,
             reader.boolean(),
             reader.boolean(),
-            reader.observation() if reader.boolean() else None,
+            reader.observation(final=True) if reader.boolean() else None,
         )
         row.validate()
         rows.append(row)

@@ -83,7 +83,7 @@ class WorkerClient:
         """按布局限制回包大小并核对环境顺序，解码成功后仅为下一步观测补充决策信息。"""
         if self.pending is None:
             raise RuntimeError("No worker request")
-        size = 4 + SUMMARY.size + len(self.pending) * (19 + DECISION_EXTRA + 2 * self.size)
+        size = 4 + SUMMARY.size + len(self.pending) * (20 + DECISION_EXTRA + 2 * self.size)
         data = self.transport.receive("stepResult", size)
         rows, self.telemetry = decode_result(data, self.layout, self.pending)
         self.pending = None

@@ -11,7 +11,8 @@ from .replay_split import grouped_split
 import torch
 from torch import Tensor
 
-from ml.networks import create_layout
+from contracts import load_action_contract
+from ml.networks import create_layout, fingerprints
 from ml.networks.policy import DELAYS, MACROS
 
 
@@ -28,6 +29,7 @@ class BCDataset:
     delay_mask: Tensor | None = None
     block_ids: tuple[str, ...] | None = None
     episode_start: Tensor | None = None
+    macro_mode: Literal["youmu", "generic"] = "youmu"
 
     def __len__(self) -> int:
         return len(self.macro)
@@ -68,6 +70,7 @@ class BCDataset:
             optional(self.delay_mask),
             self.block_ids,
             optional(self.episode_start),
+            self.macro_mode,
         )
 
     @classmethod
@@ -75,6 +78,7 @@ class BCDataset:
         cls,
         path: Path,
         *,
+        macro_mode: Literal["youmu", "generic"] = "youmu",
         repeat_weight: float = 1.0,
         demo_weight: float = 1.0,
         block_ids: Sequence[str] | None = None,
@@ -83,6 +87,19 @@ class BCDataset:
     ) -> BCDataset:
         """按导出布局映射列，支持按块重排和按录像组划分训练集、验证集。"""
         meta = json.loads((path / "meta.json").read_text(encoding="utf8"))
+        if macro_mode not in ("generic", "youmu") or meta.get("macroMode") != macro_mode:
+            raise ValueError(f"Expected {macro_mode} BC macroMode")
+        if meta.get("actionsFingerprint") != fingerprints()["actionsFingerprint"]:
+            raise ValueError("Incompatible BC actionsFingerprint")
+        actions = load_action_contract()
+        for key, expected in (
+            ("macroNames", list(actions.macroNames)),
+            ("delayBuckets", list(actions.delayBuckets)),
+            ("holdCadence", actions.defaultHoldCadence),
+            ("cardOnlyCadence", actions.cardOnlyCadence),
+        ):
+            if key in meta and meta[key] != expected:
+                raise ValueError("Incompatible BC " + key)
         layout = create_layout(tuple(meta["blockIds"]))
         if meta["layoutFingerprint"] != layout.fingerprint or meta["macroCount"] != MACROS:
             raise ValueError("Incompatible BC layout")
@@ -161,6 +178,7 @@ class BCDataset:
             delay_mask,
             requested.block_ids,
             starts,
+            macro_mode,
         )
         if split == "all":
             return dataset
@@ -177,7 +195,7 @@ class BCDataset:
 
 
 def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = None) -> BCDataset:
-    if not sources or len({s.block_ids for s in sources}) != 1:
+    if not sources or len({(s.block_ids, s.macro_mode) for s in sources}) != 1:
         raise ValueError("Expected compatible BC sources")
     scales = [1.0] * len(sources) if weights is None else weights
     if len(scales) != len(sources):
@@ -185,7 +203,7 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
     merged: dict[str, Tensor | None] = {}
     for field in fields(BCDataset):
         key = field.name
-        if key == "block_ids":
+        if key in ("block_ids", "macro_mode"):
             continue
         values = [getattr(s, key) for s in sources]
         if key == "episode_start":
@@ -233,4 +251,5 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         merged["delay_mask"],
         sources[0].block_ids,
         merged["episode_start"],
+        sources[0].macro_mode,
     )

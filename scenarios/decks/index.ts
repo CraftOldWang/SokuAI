@@ -49,6 +49,21 @@ export interface ScenarioSpec extends DeckConfig {
   deckPolicy: DeckPolicy;
   characters: readonly [number, number];
 }
+/** 妖梦常规对战沿用评估的首套主流牌，Lua 陪练使用默认二号席牌组。 */
+export function youmuMatchScenario(
+  deckPolicy: Exclude<DeckPolicy, 'empty'>,
+  neural: boolean,
+): ScenarioSpec {
+  const characters = [5, 5] as const;
+  if (deckPolicy !== 'mainstream') return { characters, deckPolicy };
+  return {
+    characters,
+    deckPolicy,
+    p1Deck: getMainstreamOpponentDeck(5),
+    p2Deck: neural ? getMainstreamOpponentDeck(5) : [...DEFAULT_DECKS[1]],
+  };
+}
+
 /** 按席位先应用显式配置，再按场景策略选牌，随机源用于挑选候选。 */
 export function selectDecks(data: BattleData, spec: ScenarioSpec, rng: () => number = () => 0) {
   return spec.characters.map((char, i) => {

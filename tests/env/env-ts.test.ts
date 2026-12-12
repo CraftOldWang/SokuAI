@@ -186,7 +186,7 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
     discount: 0.125,
     terminated: false,
     truncated: true,
-    finalObservation: allocateObservation(layout),
+    finalObservation: { ...allocateObservation(layout), roundReset: true },
   };
   const reset: Packet = {
     ...route,
