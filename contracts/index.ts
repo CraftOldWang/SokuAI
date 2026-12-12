@@ -8,6 +8,8 @@ export type ActionContract = {
   readonly schemaVersion: 1;
   readonly macroNames: readonly string[];
   readonly outcomeCodes: Readonly<Record<string, number>>;
+  readonly defaultHoldCadence: number;
+  readonly cardOnlyCadence: number;
   readonly delayBuckets: readonly number[];
 };
 
@@ -15,6 +17,7 @@ export type DenseBlockSpec = {
   readonly kind: 'dense';
   readonly dtype: 'float32';
   readonly width: number;
+  readonly tokens?: readonly string[];
 };
 
 export type TokenBlockSpec = {
@@ -158,3 +161,11 @@ export function assertContractCompatible(
     );
   }
 }
+
+export type {
+  DelayBucket,
+  MacroExecutor,
+  MacroMasks,
+  MacroPlan,
+  MacroState,
+} from '../types/soku.d.ts';

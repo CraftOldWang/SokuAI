@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Generic, Literal, TypeAlias, TypedDict, TypeVar, cast
+from typing import Generic, Literal, NotRequired, TypeAlias, TypedDict, TypeVar, cast
 
 JsonValue: TypeAlias = (
     str | int | float | bool | None | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
@@ -21,6 +21,8 @@ class ActionContract:
     schemaVersion: Literal[1]
     macroNames: tuple[str, ...]
     outcomeCodes: Mapping[str, int]
+    defaultHoldCadence: int
+    cardOnlyCadence: int
     delayBuckets: tuple[int, ...]
 
 
@@ -28,6 +30,7 @@ class DenseBlockSpec(TypedDict):
     kind: Literal["dense"]
     dtype: Literal["float32"]
     width: int
+    tokens: NotRequired[list[str]]
 
 
 class TokenBlockSpec(TypedDict):
@@ -139,6 +142,8 @@ def load_action_contract() -> ActionContract:
         schemaVersion=1,
         macroNames=tuple(cast(list[str], document["macroNames"])),
         outcomeCodes=cast(dict[str, int], document["outcomeCodes"]),
+        defaultHoldCadence=cast(int, document["defaultHoldCadence"]),
+        cardOnlyCadence=cast(int, document["cardOnlyCadence"]),
         delayBuckets=tuple(cast(list[int], document["delayBuckets"])),
     )
 

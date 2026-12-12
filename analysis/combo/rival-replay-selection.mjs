@@ -21,12 +21,16 @@ export function eligibleSides(row, charId) {
   });
 }
 
-export async function readRivalHoldouts() {
-  const pressure = await readSplit();
+export async function readRivalHoldouts(exclusionPath) {
+  const pressure = await readSplit(exclusionPath);
   assert.equal(pressure.sets.size, 14);
   assert.equal(pressure.ids.size, 27);
-  const combo = await readJson(resolve(output, '../../benchmarks/held-out/combo-benchmark-baseline.json')).catch((error) => {
-    if (error.code !== 'ENOENT') throw error;
+  const combo = await readJson(
+    exclusionPath
+      ? exclusionPath('combo-benchmark-baseline.json')
+      : resolve(output, '../../benchmarks/held-out/combo-benchmark-baseline.json'),
+  ).catch((error) => {
+    if (exclusionPath || error.code !== 'ENOENT') throw error;
     return { heldSets: [], heldReplays: [], snapshots: [] };
   });
   const sets = new Set(combo.heldSets.map(String)),
@@ -100,10 +104,10 @@ export async function buildRivalManifest(path = rivalManifest, characters = [7, 
   }
 }
 
-export async function readRivalSelection(path, charId) {
+export async function readRivalSelection(path, charId, exclusionPath) {
   const rivalSources = charId === 13 ? [...sources, 'soku-iku-high'] : sources;
   const [{ pressure, combo, overlaps }, manifest, rivals] = await Promise.all([
-    readRivalHoldouts(),
+    readRivalHoldouts(exclusionPath),
     readJson(path),
     Promise.all(
       rivalSources.slice(1).map(async (source) => {

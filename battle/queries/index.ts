@@ -247,3 +247,11 @@ export function getMoveRecoveryFrames(data: MoveData, player: PosePosition, rele
   const poses = moveSequence(data, player.characterId, player.actionId, player.sequenceId)?.poses;
   return recoveryLeft(poses, player.poseId, player.poseFrame, released);
 }
+
+export { kb as skillSlots } from '../core/game-rules.mjs';
+export function moveSequences(data: MoveData, character: CharacterId, action: number) {
+  const group = data.actionSequences(character, action);
+  return group.kind === 'ok' ? group.sequences : undefined;
+}
+
+export {inAirTech,techCandidate} from './tech.ts';

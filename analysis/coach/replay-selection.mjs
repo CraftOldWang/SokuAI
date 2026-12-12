@@ -12,12 +12,12 @@ export const json = async (p) => JSON.parse(await readFile(p, 'utf8'));
 export const sha = (b) => createHash('sha256').update(b).digest('hex');
 export const tutorial = (p) => /(?:^|[/\\])其他[/\\]04 wiki攻略心得(?:[/\\]|$)/iu.test(p);
 const rel = (p) => relative(root, p).replaceAll('\\', '/');
-export async function loadFence() {
+export async function loadFence(exclusionPath = (name) => join(root, 'benchmarks/held-out', name)) {
   const dir = join(root, 'data/web-collect-rep');
   const [pins, pressure, combo, dirs] = await Promise.all([
-    json(join(root, 'benchmarks/held-out/held-out-replays.json')),
-    json(join(root, 'benchmarks/held-out/pressure-benchmark-baseline.json')),
-    json(join(root, 'benchmarks/held-out/combo-benchmark-baseline.json')),
+    json(exclusionPath('held-out-replays.json')),
+    json(exclusionPath('pressure-benchmark-baseline.json')),
+    json(exclusionPath('combo-benchmark-baseline.json')),
     readdir(dir),
   ]);
   const sources = await Promise.all(

@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { godOpponent } from '../battle/god-ai.mjs';
-import { loadTrainingPool } from '../analysis/pressure/training-snapshot-pool.mjs';
+import { loadTrainingPool, poolFormat } from '../analysis/pressure/training-snapshot-pool.mjs';
 import { makeRng } from './policy-runtime.mjs';
 import { specialistProfiles } from './specialist-drill.mjs';
 
@@ -55,7 +55,7 @@ export function createEpisodeSampler(mirrorOnly, generic = false, loadPool = loa
       const verifiedSha256 = config.grpoPoolSha256;
       if (!pools.has(key)) pools.set(key, await loadPool(path, { grpo: true, verifiedSha256 }));
       const pool = pools.get(key),
-        snapshot = pool.at?.(config.grpoIndex);
+        snapshot = pool.format === poolFormat ? undefined : pool.at?.(config.grpoIndex);
       if (!snapshot || snapshot.key.targetChar !== config.grpoChar)
         throw Error('GRPO anchor character mismatch');
       const { category, opponent: oppCharId } = snapshot.key;
@@ -132,7 +132,11 @@ export function createEpisodeSampler(mirrorOnly, generic = false, loadPool = loa
     )
       throw Error('Opponent outside configured pool');
     const snapshot = pool?.sample(char, rng);
-    if (pool?.at && !(config.snapshotPool && snapshot.key.tag === 'okizeme')) {
+    if (
+      pool?.at &&
+      pool.format !== poolFormat &&
+      !(config.snapshotPool && snapshot.key.tag === 'okizeme')
+    ) {
       throw Error('Use --grpo-pool for tagged grouped snapshots');
     }
     if (config.specialistPool) opp.type = specialistProfiles[snapshot.key.category];

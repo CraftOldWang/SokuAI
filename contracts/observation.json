@@ -5,6 +5,25 @@
     "self": { "kind": "dense", "dtype": "float32", "width": 29 },
     "environment": { "kind": "dense", "dtype": "float32", "width": 37 },
     "actions": { "kind": "tokens", "dtype": "int32", "tokens": ["selfAct", "oppAct"] },
+    "cards": {
+      "kind": "dense",
+      "width": 38,
+      "dtype": "float32",
+      "tokens": [
+        "self0",
+        "self1",
+        "self2",
+        "self3",
+        "self4",
+        "opp0",
+        "opp1",
+        "opp2",
+        "opp3",
+        "opp4"
+      ]
+    },
+    "myon": { "kind": "dense", "width": 27, "dtype": "float32" },
+    "macro-context": { "kind": "dense", "width": 16, "dtype": "float32" },
     "projectiles": {
       "kind": "entities",
       "capacity": 16,

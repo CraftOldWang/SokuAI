@@ -1,0 +1,66 @@
+import type {
+  BattleState,
+  BattleData,
+  PlayerState,
+  Side,
+  ActionSequence,
+} from '../../battle/types.ts';
+import type { FeatureBlock } from '../types.ts';
+import { moveSequences, skillSlots } from '../../battle/queries/index.ts';
+import { charge, character, variant, downed } from '../../macro/mechanics/generic.ts';
+import {
+  chargeButton,
+  meaningfulCharge,
+  moveWeather,
+  short,
+  byte,
+  freeze,
+} from '../../macro/mechanics/youmu.ts';
+
+function flagAge(
+  ring: ActionSequence[] | undefined,
+  p: PlayerState,
+  flag: 'cancellable' | 'highJumpCancellable',
+) {
+  const poses = ring?.[p.sequenceId % ring.length]?.poses;
+  if (!poses?.[p.poseId]?.[flag]) return 0;
+  let age = p.poseFrame + 1;
+  for (let i = p.poseId - 1; i >= 0 && poses[i][flag]; i--) age += poses[i].duration;
+  return Math.min(age, 60) / 60;
+}
+
+export function writeMacroContext(
+  result: Float32Array,
+  state: BattleState,
+  side: Side,
+  data: BattleData | undefined,
+  generic: boolean,
+  actionable = true,
+  charId?: number,
+) {
+  const p = state.players[side],
+    id = character(p, charId);
+  const stride = generic ? skillSlots(id) : 4;
+  for (let slot = 0; slot < 4; slot++) {
+    const v = variant(p, slot, stride);
+    result[slot] = v / 2;
+    result[slot + 4] = Math.min(4, byte(p, 1700 + stride * v + slot)) / 4;
+  }
+  const airLimit = moveWeather(p) === 10 ? 3 : 2;
+  result[8] = Math.max(0, airLimit - p.airDashCount) / 3;
+  result[9] = p.actionId === 214 ? Math.min(p.sequenceId + 1, 7) / 7 : 0;
+  result[10] = +!!(generic ? charge(p) : actionable ? meaningfulCharge(p) : chargeButton(p));
+  const ring =
+    p.actionId >= 300 && data ? moveSequences(data, generic ? id : 5, p.actionId) : undefined;
+  result[11] = flagAge(ring, p, 'cancellable');
+  result[12] = flagAge(ring, p, 'highJumpCancellable');
+  result[13] = Math.min(1, freeze(p, state.players[1 - side]) / 60);
+  result[14] = Math.min(1, (p.inputData?.bufferTimer ?? 0) / 10);
+  result[15] = downed(p.actionId) ? short(p, 2000) / 2 : 0;
+}
+export const macroContext: FeatureBlock = {
+  id: 'macro-context',
+  write({ state, side, data }, { dense }) {
+    writeMacroContext(dense, state, side, data, state.players[side].characterId !== 5);
+  },
+};

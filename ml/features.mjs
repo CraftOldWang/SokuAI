@@ -1,21 +1,36 @@
 // 链路 3｜把对局状态编码为训练和 JS 推理共用的己方、环境特征。以下索引从 0 起，区间含两端。
 // 妖梦宏 v2 的 self 为 77 维，env 在镜像模式为 71 维、全角色模式为 91 维；v3 为 100+102，v4 为 138+190，v5 为 142+215。
 import {
-  Ca as onGround,
-  _K as managedObjects,
-  rK as nextMatchPhase,
-  y as readPlayerI16,
-  z as readPlayerI32,
-  W as timeStopOffset,
-  Z as meleeInvulOffset,
-  _ as projectileInvulOffset,
-  $ as grazeOffset,
-  ba as playerWeatherOffset,
-  Ha as fighting,
-  Ip as objectAnimation,
-  eB as remainingCollisions,
-  $Z as collisionHurtBoxes,
-} from '../battle/game-rules.mjs';
+  isOnGround as onGround,
+  listActiveObjects as managedObjects,
+  getNextMatchPhase as nextMatchPhase,
+  readActorInt16 as readPlayerI16,
+  readActorInt32 as readPlayerI32,
+  getCollisionAnimation as objectAnimation,
+  getRemainingCollisions as remainingCollisions,
+  getCollisionHurtBoxes as collisionHurtBoxes,
+} from '../battle/queries/index.ts';
+import { MATCH_PHASE } from '../battle/constants/common.ts';
+import {
+  writeSelfFeatures as writeSelfCore,
+  sequenceProgress,
+} from '../features/blocks/self-core.ts';
+import { writeOpponent } from '../features/blocks/opp-core.ts';
+export { canScheduleCardCycle, canCycleCardNow } from '../macro/mechanics/cards.ts';
+import { HAND_SLOTS, MACRO_V4_CARD_DIM } from '../features/blocks/cards.ts';
+export {
+  HAND_SLOTS,
+  MACRO_V4_CARD_DIM,
+  CARD_EMBED_VOCAB,
+  extractHandCardTokens,
+  writeMacroV4CardFeatures,
+} from '../features/blocks/cards.ts';
+const fighting = MATCH_PHASE.FIGHTING,
+  timeStopOffset = 1192,
+  meleeInvulOffset = 1308,
+  projectileInvulOffset = 1312,
+  grazeOffset = 1314,
+  playerWeatherOffset = 1324;
 import { MACRO_EXTRA_DIM } from './macro-vocabulary.mjs';
 import { fromEgoWord, toEgoWord } from '../battle/queries/input.ts';
 
@@ -91,6 +106,13 @@ export function decodeEgoAction(dir9, buttons6, direction) {
   return fromEgoWord(egoWord, direction);
 }
 
+function writeSelfFeatures(self, out) {
+  writeSelfCore(self, out);
+  const cards = self.hand?.cards ?? [];
+  out[17] = cards.length / 5;
+  out[18] = (cards[0]?.cost ?? 0) / 5;
+}
+
 export function extractSelfFeatures(state, side, prevEgoWord = 0) {
   const out = new Float32Array(SELF_DIM);
   writeSelfFeatures(state.players[side], out);
@@ -100,59 +122,14 @@ export function extractSelfFeatures(state, side, prevEgoWord = 0) {
   return out;
 }
 
-function writeSelfFeatures(self, out) {
-  const dir = self.direction === -1 ? -1 : 1;
-  const distFrontWall = dir === 1 ? STAGE_MAX_X - self.positionX : self.positionX - STAGE_MIN_X;
-  const distBackWall = dir === 1 ? self.positionX - STAGE_MIN_X : STAGE_MAX_X - self.positionX;
-  const handCards = self.hand?.cards ?? [];
-
-  out[0] = self.positionY / 600;
-  out[1] = (self.speedX * dir) / 20;
-  out[2] = self.speedY / 20;
-  out[3] = self.airborne ? 1 : 0;
-  out[4] = distFrontWall / 1280;
-  out[5] = distBackWall / 1280;
-  out[6] = self.hp / 10000;
-  out[7] = self.spirit / 1000;
-  out[8] = (self.maxSpirit || 1000) / 1000;
-  out[9] = self.hitstop / 20;
-  out[10] = self.airDashCount / 3;
-  out[11] = self.groundDashCount / 3;
-  out[12] = self.comboCount / 20;
-  out[13] = self.comboLimit / 100;
-  out[14] = self.untech / 60;
-  out[15] = self.poseFrame / 30;
-  out[16] = self.currentFrame / 60;
-  out[17] = handCards.length / 5;
-  out[18] = (handCards[0]?.cost ?? 0) / 5;
-}
-
 export function extractEnvFeatures(state, side) {
   const self = state.players[side];
   const opp = state.players[1 - side];
   const dir = self.direction === -1 ? -1 : 1;
-  const oppDir = opp.direction === -1 ? -1 : 1;
-  const oppCards = opp.hand?.cards ?? [];
 
   const out = new Float32Array(ENV_DIM);
-  out[0] = ((opp.positionX - self.positionX) * dir) / 1280;
-  out[1] = (opp.positionY - self.positionY) / 600;
-  out[2] = (opp.speedX * dir) / 20;
-  out[3] = opp.speedY / 20;
-  out[4] = opp.airborne ? 1 : 0;
-  out[5] = oppDir * dir;
-  out[6] = opp.hp / 10000;
-  out[7] = opp.spirit / 1000;
-  out[8] = opp.hitstop / 20;
-  out[9] = opp.comboCount / 20;
-  out[10] = opp.untech / 60;
-  out[11] = opp.poseFrame / 30;
-  out[12] = opp.currentFrame / 60;
-  out[13] = oppCards.length / 5;
-
-  out[14] = (state.weather?.active ?? 21) / 21;
-  out[15] = (state.weather?.displayed ?? 21) / 21;
-  out[16] = (state.weather?.timer ?? 0) / 999;
+  writeOpponent(state, side, out);
+  out[13] = (opp.hand?.cards?.length ?? 0) / 5;
 
   const projectiles = [];
   const oppMgr = state.objectManagers?.[1 - side];
@@ -281,13 +258,6 @@ function finiteFeatures(out) {
   return out;
 }
 
-function sequenceProgress(player) {
-  // The engine stores sequenceLength in poses and currentFrame in frames.
-  if (!(player.sequenceLength > 0)) return 0;
-  const poseProgress = player.poseDuration > 0 ? player.poseFrame / player.poseDuration : 0;
-  return Math.max(0, Math.min(1, (player.poseId + poseProgress) / player.sequenceLength));
-}
-
 function writeHandAndCombat(out, offset, player) {
   const cards = player.hand?.cards ?? [];
   for (let slot = 0; slot < 5; slot++) {
@@ -380,9 +350,6 @@ export const MACRO_V3_SCHEMA = 'youmu-allchar-macro-v3';
 export const MACRO_V3_SELF_DIM = 100,
   MACRO_V3_ENV_DIM = 102;
 export const MACRO_V4_SCHEMA = 'youmu-allchar-macro-v4';
-export const HAND_SLOTS = 5;
-export const CARD_EMBED_VOCAB = 257;
-export const MACRO_V4_CARD_DIM = HAND_SLOTS * 7 + 3;
 export const MACRO_V4_SELF_DIM = MACRO_V3_SELF_DIM + MACRO_V4_CARD_DIM;
 export const GENERIC_MACRO_V2_SCHEMA = 'generic-macro-v2';
 export const GENERIC_MACRO_V3_SCHEMA = 'generic-macro-v3';
@@ -417,94 +384,9 @@ export const YOUMU_MACRO_LAYOUTS = Object.freeze({
 // The round-loss branch (99) has no combat wakeup choice.
 const KNOCKDOWN_OR_WAKEUP = new Set([88, 89, 96, 97, 98, 197, 198, 199]);
 
-// 以下为角色 mem 的字节偏移。2102 是轮牌锁，1228 是天气 11 的洗牌标志；天气从 1324 读取。
-const CARD_LOCK_OFFSET = 2102;
-const VAPOR_SHUFFLED_OFFSET = 1228;
 const MAX_CLUSTER_LOG_COUNT = Math.log1p(24);
 const GRAZABLE = 0x400000,
   GRAZE_DISABLED = 0x800000;
-
-// 双方手牌各五槽独立编码：合法原始 ID 0–255 加一得 1–256，空槽或无效 ID 为 0，供嵌入层填充。
-function cardToken(card) {
-  const id = card?.id;
-  return Number.isInteger(id) && id >= 0 && id <= 255 ? id + 1 : 0;
-}
-
-export function extractHandCardTokens(state, side) {
-  const selfCards = new Uint16Array(HAND_SLOTS);
-  const oppCards = new Uint16Array(HAND_SLOTS);
-  const selfHand = state.players[side].hand?.cards;
-  const oppHand = state.players[1 - side].hand?.cards;
-  for (let slot = 0; slot < HAND_SLOTS; slot++) {
-    selfCards[slot] = cardToken(selfHand?.[slot]);
-    oppCards[slot] = cardToken(oppHand?.[slot]);
-  }
-  return { selfCards, oppCards };
-}
-
-function cardWeather(state, player) {
-  return player.mem ? playerTimer(player, playerWeatherOffset) : state.weather?.active;
-}
-
-export function canScheduleCardCycle(state, side) {
-  const player = state.players[side];
-  return (
-    state.matchState === fighting &&
-    player.hp > 0 &&
-    player.actionId <= 599 &&
-    (player.hand?.cards?.length ?? 0) >= 2 &&
-    !player.mem?.[CARD_LOCK_OFFSET] &&
-    (cardWeather(state, player) !== 11 || !!player.mem?.[VAPOR_SHUFFLED_OFFSET])
-  );
-}
-
-export function canCycleCardNow(state, side) {
-  const player = state.players[side];
-  return (
-    canScheduleCardCycle(state, side) &&
-    !player.hitstop &&
-    !playerTimer(state.players[1 - side], timeStopOffset) &&
-    !player.inputManager?.changeCard
-  );
-}
-
-export function writeMacroV4CardFeatures(out, offset, state, side) {
-  const player = state.players[side];
-  const cards = player.hand?.cards ?? [];
-  const weather = cardWeather(state, player);
-  let firstAffordableSpell = HAND_SLOTS;
-  for (let slot = 0; slot < HAND_SLOTS; slot++) {
-    const card = cards[slot];
-    const token = cardToken(card);
-    const id = token - 1;
-    const cost = Number.isFinite(card?.cost) ? card.cost : 0;
-    const affordable =
-      token > 0 && (weather === 11 || cards.length >= Math.max(1, cost - (weather === 2 ? 1 : 0)));
-    const spell = id >= 200;
-    if (affordable && spell && firstAffordableSpell === HAND_SLOTS) firstAffordableSpell = slot;
-    out.set(
-      [
-        +!!card,
-        cost / 5,
-        +affordable,
-        +spell,
-        +(id >= 100 && id < 200),
-        +(id >= 0 && id < 100),
-        slot / (HAND_SLOTS - 1),
-      ],
-      offset + slot * 7,
-    );
-  }
-  // A full rotation is the sentinel when no slot can pay for a spell.
-  out.set(
-    [
-      +(firstAffordableSpell === 0),
-      firstAffordableSpell / HAND_SLOTS,
-      +canCycleCardNow(state, side),
-    ],
-    offset + HAND_SLOTS * 7,
-  );
-}
 
 function projectileClusters(state, side, data, own, v5) {
   const owner = own ? side : 1 - side;

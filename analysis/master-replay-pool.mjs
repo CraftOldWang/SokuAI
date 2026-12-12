@@ -51,10 +51,10 @@ export async function masterSources(char, fence, includeReserve = false) {
   }));
   return { classic, modern };
 }
-export async function verifyMasterPoolRows(rows) {
-  const { restoreSnapshot } = await import('./pressure/training-snapshot-pool.mjs');
+export async function verifyMasterPoolRows(rows, exclusionPath) {
+  const { restoreSnapshot } = await import('../scenarios/snapshots/codec.ts');
   const { ba: weatherOffset } = await import('../battle/game-rules.mjs');
-  const fence = await loadFence(),
+  const fence = await loadFence(exclusionPath),
     maps = new Map(),
     hashes = new Map(),
     seen = new Set();

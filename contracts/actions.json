@@ -64,5 +64,7 @@
     "invalid": 3,
     "pending": 4
   },
+  "defaultHoldCadence": 4,
+  "cardOnlyCadence": 16,
   "delayBuckets": [0, 1, 2, 4, 8, 14]
 }

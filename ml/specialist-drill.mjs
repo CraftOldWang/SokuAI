@@ -1,17 +1,14 @@
 // 链路 4 · 专项快照练习。提供受身和蕾米莉亚 22B 陪练输入，结合引擎事件与前后帧判定抓受身、挥空反击和反弹后的反击。
 import { rewardIndex } from './behavior-telemetry.mjs';
 
-export const remiliaCategories = Object.freeze(['remilia_22b_defense', 'remilia_564_punish']);
-export const replaySpecialistProfiles = Object.freeze({
-  tech_catch: 'tech_reactive',
-  guard_crush: 'iron_turtle',
-  whiff_punish: 'defense-sparring',
-});
-export const specialistProfiles = Object.freeze({
-  ...replaySpecialistProfiles,
-  [remiliaCategories[0]]: 'remilia_22b',
-  [remiliaCategories[1]]: 'remilia_22b',
-});
+import { remiliaCategories } from '../scenarios/drills/index.ts';
+export {
+  remiliaCategories,
+  replaySpecialistProfiles,
+  specialistProfiles,
+} from '../scenarios/drills/index.ts';
+import { inAirTech, techCandidate } from '../battle/queries/tech.ts';
+export { inAirTech, techCandidate };
 
 export function remilia22bOpponent(state, side) {
   const p = state.players[side],
@@ -20,14 +17,6 @@ export function remilia22bOpponent(state, side) {
   if (p.actionId === 564) return 0;
   return (p.positionX === q.positionX ? p.direction < 0 : p.positionX > q.positionX) ? 8 : 4;
 }
-export const inAirTech = (p) => p.actionId === 180 || p.actionId === 181;
-export const techCandidate = (p) =>
-  p.positionY > 0 &&
-  p.actionId >= 50 &&
-  p.actionId < 143 &&
-  p.hp > 0 &&
-  p.realLimit < 100 &&
-  p.untech <= 8;
 export const responses = ['tech_mash_ja', 'tech_bullet', 'tech_guard'];
 
 export function techDefense({ rng, response, forward }) {

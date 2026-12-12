@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { baselinePath, manifestPath } from '../pressure/training-snapshot-pool.mjs';
+import { baselinePath, manifestPath } from '../../scenarios/snapshots/provenance.ts';
 
 export const highRoot = dirname(fileURLToPath(manifestPath));
 export const output = fileURLToPath(new URL('../../output/analysis/', import.meta.url));
@@ -13,11 +13,15 @@ export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex'
 
 // Read one manifest generation. Pin replay bytes as well as the sets, so later
 // additions to a held set never enlarge the benchmark or enter the training pool.
-export async function readSplit() {
+export async function readSplit(exclusionPath) {
   const [manifest, baseline, pins] = await Promise.all([
     readJson(manifestPath),
     readJson(baselinePath),
-    readJson(new URL('../../benchmarks/held-out/held-out-replays.json', import.meta.url)),
+    readJson(
+      exclusionPath
+        ? exclusionPath('held-out-replays.json')
+        : new URL('../../benchmarks/held-out/held-out-replays.json', import.meta.url),
+    ),
   ]);
   const sets = new Set(baseline.snapshots.map((s) => String(s.set)));
   assert.equal(sets.size, 14);

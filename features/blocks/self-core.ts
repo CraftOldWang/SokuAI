@@ -1,0 +1,62 @@
+import type { FeatureBlock } from '../types.ts';
+import type { PlayerState } from '../../battle/types.ts';
+
+const STAGE_MIN_X = 40;
+const STAGE_MAX_X = 1240;
+export function writeSelfFeatures(self: PlayerState, out: Float32Array) {
+  const dir = self.direction === -1 ? -1 : 1;
+  const distFrontWall = dir === 1 ? STAGE_MAX_X - self.positionX : self.positionX - STAGE_MIN_X;
+  const distBackWall = dir === 1 ? self.positionX - STAGE_MIN_X : STAGE_MAX_X - self.positionX;
+
+  out[0] = self.positionY / 600;
+  out[1] = (self.speedX * dir) / 20;
+  out[2] = self.speedY / 20;
+  out[3] = self.airborne ? 1 : 0;
+  out[4] = distFrontWall / 1280;
+  out[5] = distBackWall / 1280;
+  out[6] = self.hp / 10000;
+  out[7] = self.spirit / 1000;
+  out[8] = (self.maxSpirit || 1000) / 1000;
+  out[9] = self.hitstop / 20;
+  out[10] = self.airDashCount / 3;
+  out[11] = self.groundDashCount / 3;
+  out[12] = self.comboCount / 20;
+  out[13] = self.comboLimit / 100;
+  out[14] = self.untech / 60;
+  out[15] = self.poseFrame / 30;
+  out[16] = self.currentFrame / 60;
+}
+
+export function sequenceProgress(player: PlayerState) {
+  // The engine stores sequenceLength in poses and currentFrame in frames.
+  if (!(player.sequenceLength > 0)) return 0;
+  const poseProgress = player.poseDuration > 0 ? player.poseFrame / player.poseDuration : 0;
+  return Math.max(0, Math.min(1, (player.poseId + poseProgress) / player.sequenceLength));
+}
+
+export const selfCore: FeatureBlock = {
+  id: 'self',
+  write({ state, side }, { dense: out }) {
+    const self = state.players[side];
+    writeSelfFeatures(self, out);
+    out[17] = self.sequenceId / 10;
+    out[18] = self.poseId / 30;
+    out[19] = self.poseCancellable ? 1 : 0;
+    out[20] = self.poseHighJumpCancellable ? 1 : 0;
+    out[21] = self.collisionType === 1 || self.collisionType === 7 ? 1 : 0;
+    out[22] = self.poseDuration > 0 ? Math.min(2, self.poseFrame / self.poseDuration) : 0;
+    out[23] = sequenceProgress(self);
+    out[24] = Number.isFinite(self.comboRate) ? self.comboRate : 1;
+    out[25] = (self.comboDamage ?? 0) / 5000;
+    out[26] = (self.realLimit ?? 0) / 100;
+    out[27] = self.damageLimited ? 1 : 0;
+    out[28] = (self.collisionType ?? 0) / 10;
+  },
+};
+export const actions: FeatureBlock = {
+  id: 'actions',
+  write({ state, side }, { tokens }) {
+    tokens[0] = state.players[side].actionId;
+    tokens[1] = state.players[1 - side].actionId;
+  },
+};

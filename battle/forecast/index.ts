@@ -23,6 +23,7 @@ import type { AdvanceOptions } from '../core/advance-frame.mjs';
 import {
   applyForecastInput as applyInput,
   GV as dispatchInput,
+  sa as setAction,
   Ca as grounded,
   W as timeStop,
   eK as frameContext,
@@ -882,4 +883,16 @@ export class ForecastSession {
   legacyReceipt(node: ForecastNode, input: InputWord): ReceiptFrame {
     return this.#tree.receipt(node, input);
   }
+}
+
+export {
+  replayStepper,
+  cloneYoumuTrainingFrame,
+  advanceFrame as advance,
+  type AdvanceOptions,
+} from '../core/advance-frame.mjs';
+
+/** Prepare a detached fighter for a move probe. */
+export function setForecastAction(state: BattleState, data: BattleData, side: Side, action: number) {
+  setAction(frameContext(state, data, {}), state.players[side], action);
 }
