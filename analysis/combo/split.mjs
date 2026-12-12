@@ -17,7 +17,7 @@ export async function readSplit() {
   const [manifest, baseline, pins] = await Promise.all([
     readJson(manifestPath),
     readJson(baselinePath),
-    readJson(new URL('./held-out-replays.json', import.meta.url)),
+    readJson(new URL('../../benchmarks/held-out/held-out-replays.json', import.meta.url)),
   ]);
   const sets = new Set(baseline.snapshots.map((s) => String(s.set)));
   assert.equal(sets.size, 14);

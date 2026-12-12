@@ -62,7 +62,7 @@ async function main() {
   if (!Number.isInteger(workers) || workers < 1 || workers > 4)
     throw Error('--workers must be 1..4');
   const manifestPath = resolve(
-    arg('--manifest', 'output/external-replays/soku-top10-high/manifest.json'),
+    arg('--manifest', 'data/web-collect-rep/soku-top10-high/manifest.json'),
   );
   const manifest = JSON.parse(await readFile(manifestPath));
   const root = dirname(manifestPath),

@@ -6,10 +6,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const topPath = 'output/external-replays/soku-top10-high/manifest.json';
-const ikuPath = 'output/external-replays/soku-iku-high/manifest.json';
-const originalPath = 'output/external-replays/soku-cleista/manifest.json';
-const report = 'output/analysis/pressure-benchmark-baseline.json';
+const topPath = 'data/web-collect-rep/soku-top10-high/manifest.json';
+const ikuPath = 'data/web-collect-rep/soku-iku-high/manifest.json';
+const originalPath = 'data/web-collect-rep/soku-cleista/manifest.json';
+const report = 'benchmarks/held-out/pressure-benchmark-baseline.json';
 const basePath = 'output/ml-data/youmu-top10-high1500-macro-v4/meta.json';
 const out = 'output/ml-data/youmu-iku-high100-macro-v4';
 const json = async (path) => JSON.parse(await readFile(path, 'utf8'));

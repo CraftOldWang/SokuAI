@@ -223,7 +223,7 @@ const [pressure, combo, tech, neutralBaseline, allroundTech, humanoppTech] = awa
   read(root + '/pressure-benchmark-v4-1.json'),
   read(root + '/combo-benchmark-v4-1.json'),
   read(root + '/tech-catch-benchmark-v4-1.json'),
-  read(root + '/neutral-benchmark-baseline.json'),
+  read('benchmarks/baselines/neutral-benchmark-baseline.json'),
   read(root + '/tech-catch-benchmark-v3-allround1.json'),
   read(root + '/tech-catch-benchmark-v3-humanopp1.json'),
 ]);
@@ -232,7 +232,7 @@ for (const [kind, observed] of [
   ['combo', combo],
   ['tech-catch', tech],
 ]) {
-  const baseline = await read(`${root}/${kind}-benchmark-baseline.json`);
+  const baseline = await read(`benchmarks/${kind === 'tech-catch' ? 'baselines' : 'held-out'}/${kind}-benchmark-baseline.json`);
   for (const field of ['snapshots', 'heldSets', 'heldReplays', 'seed', 'horizon', 'version']) {
     assert.deepEqual(observed[field], baseline[field], `${kind}: ${field}`);
   }
@@ -360,7 +360,7 @@ async function showcase(match, [id, opponent]) {
     ),
   )[0];
   const filename = `${id}_ppo_macro_v4_1_vs_${opponent}_bo3_deck20.rep`;
-  const directory = 'output/replays';
+  const directory = 'showcases';
   const gameDirectory = '【完整包】非想天则整合包2026-10-18/th123/replay/【AI对战Rep】';
   await access(gameDirectory);
   for (const path of [directory, gameDirectory]) {
@@ -651,7 +651,7 @@ const sections = [
   table(
     ['录像', '种子', '比分', '输入对', '逐帧校验 / 错误', 'SHA-256'],
     replayProofs.map((p) => [
-      `[${p.filename}](../replays/${p.filename})`,
+      `[${p.filename}](../../showcases/${p.filename})`,
       p.seed,
       p.rounds.at(-1).score.join('–'),
       p.inputPairs,

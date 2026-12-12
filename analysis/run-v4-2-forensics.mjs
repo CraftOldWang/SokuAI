@@ -7,7 +7,7 @@ import { loadMatchData, readReplay } from './pressure/pressure-engine.mjs';
 import { measureForensics } from './forensic-v4-2.mjs';
 
 const { playerMetadata } = await import('../ml/export-replay.mjs');
-const { parseReplayBinary } = await import('../ml/export-dataset.mjs');
+const { parseReplayBinary } = await import('../ml/replay-io.mjs');
 const root = 'output/analysis';
 const combat = root + '/ppo-macro-v4-2-combat';
 const output = root + '/ppo-macro-v4-2-forensics';
@@ -38,9 +38,9 @@ async function dataFor(ids) {
 await mkdir(output, { recursive: true });
 
 if (process.argv.includes('--human')) {
-  const corpus = 'output/external-replays/soku-elo-tiers';
+  const corpus = 'data/web-collect-rep/soku-elo-tiers';
   const manifest = await json(corpus + '/manifest.json');
-  const baseline = await json(root + '/neutral-benchmark-baseline.json');
+  const baseline = await json('benchmarks/baselines/neutral-benchmark-baseline.json');
   const rows = baseline.rows.filter((row) => row.label === 'Human 2500');
   assert.equal(rows.length, 40);
   const human = [];
@@ -60,10 +60,10 @@ if (process.argv.includes('--human')) {
   }
   await write('human-2500', human);
   for (const id of [30, 31, 32]) {
-    const name = (await readdir('output/replays')).find(
+    const name = (await readdir('showcases')).find(
       (n) => n.startsWith(id + '_') && n.endsWith('.rep'),
     );
-    const file = 'output/replays/' + name;
+    const file = 'showcases/' + name;
     const bytes = await readFile(file);
     const proof = await json(file + '.verify.json');
     assert.equal(sha(bytes), proof.sha256);

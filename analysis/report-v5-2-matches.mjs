@@ -190,7 +190,7 @@ lines.push(
   '',
   ...files.map((f) => '- [' + f + '](' + f + ')'),
   '',
-  'The match files give the checkpoint hashes, source receipt, decks, seed, score and cap status for each scheduled BO3. [Deck provenance](deck-audit.json)',
+  'The match files give the checkpoint hashes, source receipt, decks, seed, score and cap status for each scheduled BO3. [Deck provenance](../../../benchmarks/manifests/deck-audit.json)',
 );
 lines.push(
   '',

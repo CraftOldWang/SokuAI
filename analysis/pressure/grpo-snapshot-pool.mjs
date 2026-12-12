@@ -23,9 +23,13 @@ export async function protectedReplayIndex() {
   const [manifest, pressure, pins, combo] = await Promise.all([
     readJson(manifestPath),
     readJson(baselinePath),
-    readJson(new URL('../combo/held-out-replays.json', import.meta.url)),
-    readJson(new URL('../../output/analysis/combo-benchmark-baseline.json', import.meta.url)),
+    readJson(new URL('../../benchmarks/held-out/held-out-replays.json', import.meta.url)),
+    readJson(new URL('../../benchmarks/held-out/combo-benchmark-baseline.json', import.meta.url)),
   ]);
+  return createReplayIndex({ manifest, pressure, pins, combo, replayRoot: root });
+}
+
+export function createReplayIndex({ manifest, pressure, pins, combo, replayRoot }) {
   const pressureSets = new Set(pressure.snapshots.map((row) => String(row.set)));
   const rows = new Map(manifest.replays.map((row) => [row.id, row]));
   const held = manifest.replays.filter((row) => pressureSets.has(String(row.set)));
@@ -76,7 +80,7 @@ export async function protectedReplayIndex() {
   async function read(id) {
     const row = rows.get(id);
     if (!eligible(row)) throw Error('Excluded replay before payload read: ' + id);
-    const path = resolve(root, row.file);
+    const path = resolve(replayRoot, row.file);
     const { size } = await stat(path);
     if (sizes.has(size) || size !== row.bytes)
       throw Error('Excluded replay by on-disk size: ' + id);
@@ -111,9 +115,9 @@ export async function protectedReplayIndex() {
   return { rows, eligible, read, reads, verify };
 }
 
-export async function verifyGrpoRows(rows) {
-  const index = await protectedReplayIndex(),
-    seen = new Set(),
+export async function verifyGrpoRows(rows, index) {
+  index ??= await protectedReplayIndex();
+  const seen = new Set(),
     digests = new Map();
   const audit = index.verify(rows);
   for (const row of rows) {

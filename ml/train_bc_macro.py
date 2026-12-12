@@ -16,8 +16,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from train_bc import build_vocab, map_actions
-from train_bc_gru import (
+from macro_model_utils import (
+    build_vocab,
+    map_actions,
     RecurrentEncoder,
     configure_gru_precision,
     episode_windows,
@@ -165,8 +166,8 @@ def check_demo_provenance(path, meta, verified_routes_sha256=None):
         ):
             raise ValueError("Verified demo routes do not match dataset provenance")
         return
-    pins = json.loads((ROOT / "analysis/combo/held-out-replays.json").read_bytes())
-    combo = json.loads((ROOT / "output/analysis/combo-benchmark-baseline.json").read_bytes())
+    pins = json.loads((ROOT / "benchmarks/held-out/held-out-replays.json").read_bytes())
+    combo = json.loads((ROOT / "benchmarks/held-out/combo-benchmark-baseline.json").read_bytes())
     protected = [*pins, *combo["heldReplays"], *combo["snapshots"]]
     ids = {row.get("id", row.get("replay")) for row in protected}
     groups = {str(row["set"]) for row in protected} | set(map(str, combo["heldSets"]))
@@ -833,7 +834,7 @@ def training_batches(
             batch.close()
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=ROOT / "output/ml-data/youmu-mirror-macro-v1")
     parser.add_argument(
@@ -909,6 +910,11 @@ def main():
     )
     add_limits(parser, positive_int)
     parser.add_argument("--verify-only", action="store_true")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.verified_demo_routes_sha256 is not None and (
         not args.demo_data

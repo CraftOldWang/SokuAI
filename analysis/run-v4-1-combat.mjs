@@ -1,5 +1,6 @@
 // V4.1 整场实战评测入口。
 // 读取旧排行榜选取对手，按种子和场数运行对局。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -9,7 +10,6 @@ import { mainstreamDeck } from '../ml/youmu-decks.mjs';
 import { loadMatchData } from '../battle/engine.mjs';
 
 const output = 'output/analysis/ppo-macro-v4-1-combat';
-const models = 'output/ml-models';
 const stem = 'youmu_ppo_macro_v4_1';
 const allround = 'youmu_ppo_macro_v3_allround1_final';
 const humanopp = 'youmu_ppo_macro_v3_humanopp1_final';
@@ -43,7 +43,7 @@ const rivals = {
   'allround1-final': [allround, 5],
 };
 const data = await loadMatchData([2, 5, 6]);
-const modelOf = (id) => `${models}/${id}.json`;
+const modelOf = (id) => inferenceModelPath(id);
 const rivalCases = Object.entries(rivals).map(([key, [id, char]]) => ({
   key,
   opponent: modelOf(id),

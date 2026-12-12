@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { parseReplayBinary } from '../ml/export-dataset.mjs';
+import { parseReplayBinary, resolveReplayPath } from '../ml/replay-io.mjs';
 import { loadMatchData } from '../battle/engine.mjs';
 import { getModernOpponentDeck } from '../ml/opponent-decks.mjs';
 import { trainingDecks, verifySnapshotDecks } from '../ml/youmu-decks.mjs';
@@ -38,7 +38,7 @@ for (const [path, auditPath, field] of files) {
   for (const row of manifest.replays) {
     assert.ok(row.verified.ok);
     if (seen.has(row.sha256)) continue;
-    const payload = await readFile(resolve(dirname(path), row.file));
+    const payload = await readFile(resolveReplayPath(dirname(path), row.file));
     assert.equal(sha(payload), row.sha256);
     seen.add(row.sha256);
     const replay = parseReplayBinary(payload);
@@ -71,7 +71,7 @@ const top = counts.map((rows) =>
     .map(([key, count]) => ({ cards: key.split(',').map(Number), count })),
 );
 assert.ok(top.every((row) => row.length));
-const plan = await json(base + '/ppo-macro-v5-1/evaluation-work/plan.json');
+const plan = await json('benchmarks/manifests/v5-1-eval-plan.json');
 const legacyDecks = {};
 for (const { id, suite, key, oppChar, decks } of plan.jobs) {
   if (id !== 'v51-final' || !decks) continue;

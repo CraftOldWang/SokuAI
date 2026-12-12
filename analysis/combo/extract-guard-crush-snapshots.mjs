@@ -109,7 +109,7 @@ async function run() {
   const [split, base, baseline] = await Promise.all([
     readSplit(),
     readJson(resolve(output, 'combo-train-snapshots-v4-top10.json')),
-    readJson(resolve(output, 'combo-benchmark-baseline.json')),
+    readJson(resolve(output, '../../benchmarks/held-out/combo-benchmark-baseline.json')),
   ]);
   assert.equal(split.train.length, 1472);
   assert.equal(split.sets.size, 14);

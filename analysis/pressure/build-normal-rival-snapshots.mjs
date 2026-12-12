@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { fighting, guard, initialize, stepper } from './pressure-engine.mjs';
+import { fighting, initialize, stepper } from './pressure-engine.mjs';
 import { pack, restoreSnapshot, loadTrainingPool } from './training-snapshot-pool.mjs';
 import {
   json,
@@ -17,7 +17,7 @@ import {
 import { masterSources, saveMasterJson } from '../master-replay-pool.mjs';
 // Install the engine observation hooks before modules that transitively load game rules.
 const { dataFor } = await import('../forensic-v4-3.mjs');
-const { parseReplayBinary } = await import('../../ml/export-dataset.mjs');
+const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
 
 const evidence = join(out, 'human-playbooks-v3-3'),
   destination = join(out, 'v3-3-normal-rivals');

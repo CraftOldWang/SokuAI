@@ -1,7 +1,7 @@
 // 链路五 · 从现代和经典高手录像构建分角色基线，保存逐场分位数、合并指标及来源摘要。
 import assert from 'node:assert/strict';
-import { readFile, writeFile, rename } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   loadFence,
@@ -16,6 +16,7 @@ import {
 import { withWorkers } from './worker-pool.mjs';
 import { baseline } from './statistics.mjs';
 export async function save(path, data) {
+  await mkdir(dirname(path), { recursive: true });
   await writeFile(path + '.partial', data);
   await rename(path + '.partial', path);
 }
@@ -99,10 +100,10 @@ export async function extract() {
       'analysis/coach/combat-metrics.mjs',
       'analysis/coach/replay-selection.mjs',
       'battle/game-rules.mjs',
-      'analysis/combo/held-out-replays.json',
-      'output/analysis/pressure-benchmark-baseline.json',
-      'output/analysis/combo-benchmark-baseline.json',
-      ...new Set(fence.modern.map((r) => 'output/external-replays/' + r.source + '/manifest.json')),
+      'benchmarks/held-out/held-out-replays.json',
+      'benchmarks/held-out/pressure-benchmark-baseline.json',
+      'benchmarks/held-out/combo-benchmark-baseline.json',
+      ...new Set(fence.modern.map((r) => 'data/web-collect-rep/' + r.source + '/manifest.json')),
     ];
     // 固定来源清单的内容摘要，便于回查本次基线对应的录像选择。
     const metadataSHA256 = Object.fromEntries(

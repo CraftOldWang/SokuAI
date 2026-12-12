@@ -12,7 +12,7 @@ import {
 } from '../pressure/pressure-engine.mjs';
 const { eligibleSides } = await import('../pressure/eval-human-elo-bands.mjs');
 const { Ip: animation, Hm: signedLimit } = await import('../../battle/game-rules.mjs');
-const { parseReplayBinary } = await import('../../ml/export-dataset.mjs');
+const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
 
 const output = fileURLToPath(new URL('../../output/', import.meta.url));
 const b = new Set([400, 401, 402, 404, 406]),
@@ -314,9 +314,9 @@ export async function writeNeutralReport(name, { groups, rows }, tierStats) {
   await writeFile(base + '.md', markdown(report));
 }
 export async function run() {
-  const corpus = resolve(output, 'external-replays/soku-elo-tiers');
+  const corpus = resolve(output, '../data/web-collect-rep/soku-elo-tiers');
   const manifest = JSON.parse(await readFile(resolve(corpus, 'manifest.json')));
-  const files = await readdir(resolve(output, 'replays'));
+  const files = await readdir(resolve(output, '../showcases'));
   const groups = [],
     rows = [],
     seen = new Set();
@@ -366,7 +366,7 @@ export async function run() {
     await record(
       label,
       file,
-      parseReplayBinary(await readFile(resolve(output, 'replays', file))),
+      parseReplayBinary(await readFile(resolve(output, '../showcases', file))),
       [0],
     );
     groups.push(summarize(label, rows.slice(-1)));

@@ -32,7 +32,7 @@ const hook = registerHooks({
 export const { advance, loadMatchData, startMatch } = await import('../../battle/engine.mjs');
 export const { Ha: fighting, Ma: initialize } = await import(rules);
 hook.deregister();
-const { parseReplayBinary } = await import('../../ml/export-dataset.mjs');
+const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
 export async function readReplay(path, item) {
   const bytes = await readFile(path);
   const replay = parseReplayBinary(bytes);

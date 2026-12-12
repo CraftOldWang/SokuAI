@@ -2,7 +2,7 @@
 // 每帧从引擎事件和双方状态记账，take 取走本次增量，ledger 保留整局明细。
 import { rewardIndex } from './behavior-telemetry.mjs';
 import { recoveryLeft } from './combat-recovery.mjs';
-import { crush, guard, hitstun, spellWindows } from './youmu-combat-audit.mjs';
+import { guard, hitstun, spellWindows } from './youmu-combat-audit.mjs';
 import ledgerSpec from './normal-reward-table.json' with { type: 'json' };
 
 export const rewardProfiles = Object.freeze(['legacy', 'rival_normal_v3_3', 'clean_v2']);

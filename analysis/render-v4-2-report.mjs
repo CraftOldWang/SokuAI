@@ -373,7 +373,7 @@ export async function renderV42Report({
         'SHA-256',
       ],
       replayProofs.map((x) => [
-        '[' + x.filename + '](../replays/' + x.filename + ')',
+        '[' + x.filename + '](../../showcases/' + x.filename + ')',
         x.seed,
         x.rounds.at(-1).score.join('–'),
         x.inputPairs,
@@ -383,7 +383,7 @@ export async function renderV42Report({
         x.sha256,
       ]),
     ),
-    'Copies are in output/replays/ and ' + gameDir + '.',
+    'Copies are in showcases/ and ' + gameDir + '.',
     '[JSON summary](./ppo-macro-v4-2-report.json) · [Neutral benchmark](./neutral-benchmark-v4-2.md) · [Leaderboard](./model-leaderboard.md)',
   ];
   await writeFile(root + 'ppo-macro-v4-2-report.md', sections.join('\n\n') + '\n');

@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import { CLASSIC_REPLAY_ROOT, resolveReplayPath } from '../../ml/replay-io.mjs';
 export const root = resolve(import.meta.dirname, '../..');
-export const archive = join(root, '高手录像和比赛录像全部打包不用慢慢下');
+export const archive = CLASSIC_REPLAY_ROOT;
 export const out = join(root, 'output/analysis');
 export const names = { 0: 'Reimu', 2: 'Sakuya', 5: 'Youmu', 6: 'Remilia', 7: 'Yuyuko', 13: 'Iku' };
 export const json = async (p) => JSON.parse(await readFile(p, 'utf8'));
@@ -12,11 +13,11 @@ export const sha = (b) => createHash('sha256').update(b).digest('hex');
 export const tutorial = (p) => /(?:^|[/\\])其他[/\\]04 wiki攻略心得(?:[/\\]|$)/iu.test(p);
 const rel = (p) => relative(root, p).replaceAll('\\', '/');
 export async function loadFence() {
-  const dir = join(root, 'output/external-replays');
+  const dir = join(root, 'data/web-collect-rep');
   const [pins, pressure, combo, dirs] = await Promise.all([
-    json(join(root, 'analysis/combo/held-out-replays.json')),
-    json(join(out, 'pressure-benchmark-baseline.json')),
-    json(join(out, 'combo-benchmark-baseline.json')),
+    json(join(root, 'benchmarks/held-out/held-out-replays.json')),
+    json(join(root, 'benchmarks/held-out/pressure-benchmark-baseline.json')),
+    json(join(root, 'benchmarks/held-out/combo-benchmark-baseline.json')),
     readdir(dir),
   ]);
   const sources = await Promise.all(
@@ -29,8 +30,10 @@ export async function loadFence() {
       }));
     }),
   );
-  const modern = sources.flat(),
-    sets = new Set(),
+  return buildFence(pins, pressure, combo, sources.flat());
+}
+export function buildFence(pins, pressure, combo, modern) {
+  const sets = new Set(),
     ids = new Set(),
     hashes = new Set(),
     sizes = new Set();
@@ -84,7 +87,7 @@ export function excluded(r, fence) {
 // Size is a conservative pre-read exclusion even for renamed, byte-identical copies.
 export async function safeRead(r, fence, headerOnly = false) {
   if (excluded(r, fence)) return null;
-  const file = resolve(root, r.file);
+  const file = resolveReplayPath(root, r.file);
   const metadata = await stat(file);
   // 读取载荷前先核对磁盘大小，防止换名的留出录像被采入。
   if (fence.sizes.has(metadata.size) || (r.bytes != null && r.bytes !== metadata.size)) return null;

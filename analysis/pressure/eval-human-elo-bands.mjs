@@ -308,7 +308,7 @@ function measure(replay, data, sides, youmuSides) {
 export async function loadHumanBands(path) {
   if (path === null) return null;
   try {
-    return JSON.parse(await readFile(path ?? output + '.json', 'utf8'));
+    return JSON.parse(await readFile(path ?? resolve('benchmarks/baselines/human-elo-pressure-bands.json'), 'utf8'));
   } catch (error) {
     if (path === undefined && error.code === 'ENOENT') return null;
     throw error;
@@ -464,7 +464,7 @@ export function humanTable(report) {
 }
 
 export async function run({
-  root = resolve('output/external-replays/soku-elo-tiers'),
+  root = resolve('data/web-collect-rep/soku-elo-tiers'),
   out = output,
 } = {}) {
   const manifest = JSON.parse(await readFile(resolve(root, 'manifest.json'), 'utf8'));

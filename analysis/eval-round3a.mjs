@@ -1,4 +1,5 @@
 // 链路五 · 按 Round 3A 评测模式安排原始、补跑或最终对局，按套件保存单场结果和录像来源。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
@@ -48,7 +49,7 @@ const pin = async (p) => {
 const runtimeHash = await pin('ml/macros.mjs');
 const coachHash = await pin('analysis/coach/combat-metrics.mjs');
 const revision = await pin(new URL(import.meta.url));
-const model = (n) => 'output/ml-models/' + n + '.json';
+const model = (n) => inferenceModelPath(n);
 const rival = (name, version) => model(name + '_ppo_macro_v3_' + version + '_normal_final');
 const youmu = (g) => model('youmu_ppo_macro_v5_' + (g === 'u420' ? '1' : '2') + '_final');
 

@@ -11,7 +11,7 @@ import { forkObserver, chooseJab } from './pressure-branches.mjs';
 const { persistentMyon, coverShots } = await import('../../ml/myon.mjs');
 
 export const defaultBaselinePath = fileURLToPath(
-  new URL('../../output/analysis/pressure-benchmark-baseline.json', import.meta.url),
+  new URL('../../benchmarks/held-out/pressure-benchmark-baseline.json', import.meta.url),
 );
 
 export async function heldOutRows(

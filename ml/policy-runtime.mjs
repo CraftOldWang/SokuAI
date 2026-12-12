@@ -1,5 +1,4 @@
 // 链路 3｜加载训练导出的策略权重，在 JS 中执行前向计算。createAgent 将逐帧策略或宏策略接到模拟器的 word(state) 接口。
-import { createTwoCController } from './two-c-jump.mjs';
 import {
   ENV_DIM,
   ENV_DIM_V2,
@@ -541,7 +540,7 @@ async function readModelSource(path, shared = false) {
 export async function loadSharedModelSource(path) {
   const { weights, ...model } = await readModelSource(path, true);
   if (model.packedWeights) return model;
-  if (model.arch === 'youmu-2c-jump') return model;
+  if (model.arch === 'youmu-2c-jump') throw Error('Legacy 2C controller is archived');
   for (const key of normalizationKeys) {
     const values = model[key];
     model[key] = packRows([values], Float32Array, values.length, true);
@@ -551,10 +550,7 @@ export async function loadSharedModelSource(path) {
 
 export async function loadModel(path, readSource = readModelSource) {
   const model = await readSource(path);
-  return decodeModel(model, async (base) => {
-    const { dirname, resolve } = await import('node:path');
-    return loadModel(resolve(dirname(path), base), readSource);
-  });
+  return decodeModel(model);
 }
 
 // 两类宏策略共享 GRU；macroMode 决定加载通用角色还是妖梦的特征扩展、合法掩码和逐帧执行器。
@@ -565,7 +561,7 @@ async function attachMacroRuntime(policy) {
   return policy;
 }
 
-export async function decodeModel(model, loadBase) {
+export async function decodeModel(model) {
   if (model.arch === 'gru_macro') {
     if ((model.actionRepeat ?? 1) !== 1 || (model.delay ?? 0) !== 0)
       throw new Error('Macro policies require one engine tick per word and causal observations');
@@ -581,11 +577,7 @@ export async function decodeModel(model, loadBase) {
     });
   }
   if (model.arch === 'youmu-2c-jump') {
-    const { weights, ...controller } = model;
-    const base = await loadBase(controller.base);
-    if (base.featureVersion !== 2 || base.actionRepeat !== 1)
-      throw new Error('2C controller requires a 60 Hz V2 policy');
-    return { ...base, version: controller.version, twoCJump: controller };
+    throw Error('Legacy 2C controller is archived');
   }
   const policy = model.arch === 'gru' ? loadGRUPolicy(model) : loadPolicy(model);
   return { ...policy, actionRepeat: model.actionRepeat ?? 1 };
@@ -632,7 +624,6 @@ export function createAgent(
       onMacro,
     });
   }
-  const chooseExit = policy.twoCJump ? createTwoCController(policy.twoCJump, rng) : null;
   const selfHist = [];
   const envHist = [];
   const selfActHist = [];
@@ -673,7 +664,6 @@ export function createAgent(
           if (sampleBtns ? rng() < prob : prob >= btnThresh) agent.buttons6 |= 1 << b;
         }
       }
-      if (chooseExit) chooseExit(state, side, selfHist[frame], envHist[frame], agent);
       if (policy.useActionMask) agent.buttons6 &= extractActionMaskV2(state, side).btnMask;
       const { direction } = state.players[side];
       const word = decodeEgoAction(agent.dir9, agent.buttons6, direction);

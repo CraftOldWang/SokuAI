@@ -167,7 +167,7 @@ function paired(combat, left, right, suites) {
 export async function build() {
   const [plan, prior, archiveData, evalIntegrity, training, modelIntegrity, trainingHoldout] =
     await Promise.all([
-      read(work + 'plan.json'),
+      read('benchmarks/manifests/v5-1-eval-plan.json'),
       read(out + 'eval-summary.json'),
       read(archive),
       read(work + 'integrity.json'),

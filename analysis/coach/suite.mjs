@@ -1,4 +1,5 @@
 // 链路五 · 收集实战评测批次和历史审计结果，为教练诊断提供当前对局及版本对照。
+import { inferenceModelPath } from '../../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -11,7 +12,7 @@ export async function collectSuite({ model, opponent, matches = 2, seed = 101 } 
     ? [
         {
           model,
-          opponent: opponent ?? 'output/ml-models/youmu_ppo_macro_v5_1_final.json',
+          opponent: opponent ?? 'models/youmu_ppo_macro_v5_1_final.json',
           suite: 'custom',
           key: 'custom',
           decks: null,
@@ -25,13 +26,17 @@ export async function collectSuite({ model, opponent, matches = 2, seed = 101 } 
           matchFrameLimit: 25000,
         },
       ]
-    : (await json(join(work, 'plan.json'))).jobs.filter(
+    : (await json(join(out, '../../benchmarks/manifests/v5-1-eval-plan.json'))).jobs.filter(
         (j) =>
           j.id === 'v51-final' &&
           j.seed === 1 &&
           (['v2', 'v3', 'v31'].includes(j.suite) ||
             (j.suite === 'direct' && j.key === 'v44-final')),
-      );
+      ).map((job) => ({
+        ...job,
+        model: inferenceModelPath(job.model),
+        opponent: inferenceModelPath(job.opponent),
+      }));
   const hashes = {},
     groups = {},
     manifest = [],
@@ -77,7 +82,11 @@ export async function collectSuite({ model, opponent, matches = 2, seed = 101 } 
             work,
             'combat-v51-final-' + job.suite + '-' + job.key + '-' + n + '.json',
           );
-          const record = await json(file);
+          const record = await json(file).catch((error) => {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          });
+          if (!record) continue;
           assert.equal(record.job.modelSha256, hashes[job.model]);
           assert.equal(record.job.opponentSha256, hashes[job.opponent]);
           tasks.push({ type: 'archive', job, file, label: 'U420 ' + job.suite + ' ' + job.key });

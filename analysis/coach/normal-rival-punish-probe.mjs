@@ -1,4 +1,5 @@
 // 链路五 · 从录像中重建对手防住妖梦 623C 的窗口，在同一局面试跑策略并保存反击结果。
+import { inferenceModelPath } from '../../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -65,7 +66,7 @@ function branch(start, data, bytes, policy, seed) {
 
 async function cell(name, cohort, version, rows) {
   const modelName = `${name}_ppo_macro_v3_${version}_normal_final.json`;
-  const path = join(root, 'output/ml-models', modelName);
+  const path = join(root, inferenceModelPath(modelName));
   const policyHash = sha(await readFile(path));
   const policy = await loadModel(path);
   assert.equal(policy.charId, chars[name]);

@@ -36,7 +36,7 @@ const specialEntries = (entries) =>
 
 function parseArgs(argv) {
   const args = {
-    model: resolve('output/ml-models/youmu_bc_v0.json'),
+    model: resolve('models/youmu_ppo_macro_v5_3_final.json'),
     matches: 10,
     seed: 1,
     maxFrames: 3600,

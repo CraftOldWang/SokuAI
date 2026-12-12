@@ -141,7 +141,7 @@ function orderRows(rows) {
   ).flat();
 }
 
-function choose(cells, quota, limit) {
+export function chooseComboStarts(cells, quota, limit) {
   const picked = [],
     starters = new Map(),
     replays = new Map();
@@ -229,7 +229,7 @@ async function collectRivals(rows, data, limit) {
       }
       if (i >= 2 && candidates >= quota * 3) break;
     }
-    const picked = choose(cells, quota, quota);
+    const picked = chooseComboStarts(cells, quota, quota);
     assert.equal(picked.length, quota, 'Insufficient combo starts in ' + source);
     samples.push(...picked);
     console.log(source, 'games', visited, 'candidates', candidates, 'selected', picked.length);
@@ -339,7 +339,7 @@ export async function collect(
       visited,
       Object.fromEntries([...cells].map(([k, v]) => [k, v.length])),
     );
-    result.push(...choose(cells, quota));
+    result.push(...chooseComboStarts(cells, quota));
   }
   const selected = new Set(
     result.map(({ key, meta }) => snapshotId(meta.sha256, key.side, key.frame)),
@@ -452,7 +452,7 @@ export async function run({
   const auditFile = path.replace(/(?:\.json)?$/, '-audit.json');
   const [split, baseline] = manifest
     ? await readRivalSelection(manifest, targetChar).then((split) => [split, split.combo])
-    : await Promise.all([readSplit(), readJson(resolve(output, 'combo-benchmark-baseline.json'))]);
+    : await Promise.all([readSplit(), readJson(resolve(output, '../../benchmarks/held-out/combo-benchmark-baseline.json'))]);
   const holdout = comboHoldout(baseline);
   split.train = split.train.filter(
     (r) =>

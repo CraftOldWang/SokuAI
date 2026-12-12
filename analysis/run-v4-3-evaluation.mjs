@@ -1,5 +1,6 @@
 // V4.3 历史评测入口。
 // 组织整场对局、专项基准和压制对照组。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -9,12 +10,13 @@ import { auditCombat, currentAudit } from './forensic-v4-3.mjs';
 const root = 'output/analysis/';
 export const work = root + 'ppo-macro-v4-3-evaluation/';
 export const json = async (file) => JSON.parse(await readFile(file, 'utf8'));
-export const read = (name) => json(root + name + '.json');
+export const read = (name) =>
+  json((name === 'pressure-benchmark-baseline' ? 'benchmarks/held-out/' : root) + name + '.json');
 export const hash = async (file) =>
   createHash('sha256')
     .update(await readFile(file))
     .digest('hex');
-export const model = (id) => 'output/ml-models/' + id + '.json';
+export const model = (id) => inferenceModelPath(id);
 export const models = {
   best: model('youmu_ppo_macro_v4_3'),
   final: model('youmu_ppo_macro_v4_3_final'),
@@ -202,7 +204,7 @@ async function capability(kind) {
             paths,
             out,
             baselinePath: resolve(root + kind + '-benchmark-v4-2.json'),
-            humanBandsPath: resolve(root + 'human-elo-pressure-bands.json'),
+            humanBandsPath: resolve('benchmarks/baselines/human-elo-pressure-bands.json'),
           }
         : { modelPaths: paths, out },
     );

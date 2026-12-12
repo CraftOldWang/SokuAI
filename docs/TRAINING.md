@@ -18,7 +18,7 @@ python ml/train_ppo_macro.py --help
 | battle/youmu/ | 自带 manifest 的妖梦 Lua 策略 |
 | vendor/cleista-web/2026-11-16/archive/assets/game/ | 对应版本的角色、特效、天气和卡牌数据 |
 | vendor/god-ai/th123ai/script/ | 神 AI 对手脚本 |
-| output/external-replays/soku-top10-high/ | 本地 manifest.json 及对应的 replays/ 录像；示例路径可替换 |
+| data/web-collect-rep/soku-top10-high/ | 本地 manifest.json 及对应的 replays/ 录像；示例路径可替换 |
 
 ```sh
 node battle/run-mirror.mjs 1200
@@ -29,7 +29,7 @@ node battle/run-mirror.mjs 1200
 下面使用独立目录 output/tutorial。准备有多组妖梦对局的录像清单，以便按整组分配训练、验证和留出评测。第一次先限制录像数，检查导出的有效样本和分组数量。
 
 ```sh
-node ml/export-macro-dataset.mjs --schema v4 --replays output/external-replays/soku-top10-high/manifest.json --limit 48 --out output/tutorial/data
+node ml/export-macro-dataset.mjs --schema v4 --replays data/web-collect-rep/soku-top10-high/manifest.json --limit 48 --out output/tutorial/data
 python ml/train_bc_macro.py --data output/tutorial/data --out-dir output/tutorial/models --out-tag youmu_bc_demo --epochs 1 --device cpu
 python ml/train_ppo_macro.py --bc-ckpt output/tutorial/models/youmu_bc_demo.pt --out-dir output/tutorial/models --out-tag youmu_ppo_demo --workers 1 --envs-per-worker 1 --rollout-steps 64 --chunk-len 32 --updates 1 --device cpu
 node ml/export-replay.mjs --model output/tutorial/models/youmu_ppo_demo_final.json --opponent lua --seed 1 --mode full-match --max-frames 20000 --out output/tutorial/demo.rep --verify --no-copy-to-game
@@ -43,7 +43,7 @@ node ml/export-replay.mjs --model output/tutorial/models/youmu_ppo_demo_final.js
 ## 通用角色 Macro V3
 
 ```sh
-node ml/export-macro-dataset.mjs --generic-macro-v3 --target-char 2 --min-elo 2300 --manifest output/external-replays/soku-top10-high/manifest.json
+node ml/export-macro-dataset.mjs --generic-macro-v3 --target-char 2 --min-elo 2300 --manifest data/web-collect-rep/soku-top10-high/manifest.json
 python ml/train_bc_macro.py --data output/ml-data/generic-macro-v3-2 --out-dir output/tutorial/models --epochs 1 --device cpu
 python ml/train_ppo_macro.py --bc-ckpt output/tutorial/models/char2_bc_macro_v3.pt --out-dir output/tutorial/models --workers 1 --envs-per-worker 1 --rollout-steps 64 --chunk-len 32 --updates 1 --device cpu --rollout-infer-device js
 ```

@@ -1,4 +1,5 @@
 // 链路六 · 在留出快照中用不同防守脚本检验妖梦策略，输出压制指标和人类参照报告。
+import { inferenceModelPath } from '../../ml/model-paths.mjs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { resolve, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -205,10 +206,10 @@ export function markdown(report) {
 }
 
 export async function run({
-  root = resolve('output/external-replays/soku-top10-high'),
+  root = resolve('data/web-collect-rep/soku-top10-high'),
   out = resolve('output/analysis/pressure-benchmark-baseline'),
   paths = ['youmu_ppo_macro_v1_final', 'youmu_bc_allchar_macro_v2'].map((n) =>
-    resolve('output/ml-models', n + '.json'),
+    resolve(inferenceModelPath(n)),
   ),
   baselinePath,
   humanBandsPath,

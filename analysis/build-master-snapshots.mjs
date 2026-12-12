@@ -7,7 +7,7 @@ import { observer, walk, loadMatchData, crush, fighting } from './pressure/press
 import { pack, restoreSnapshot } from './pressure/training-snapshot-pool.mjs';
 import { masterSources, verifyMasterPoolRows, saveMasterJson } from './master-replay-pool.mjs';
 import { out, names, loadFence, safeRead, json } from './coach/replay-selection.mjs';
-const { parseReplayBinary } = await import('../ml/export-dataset.mjs');
+const { parseReplayBinary } = await import('../ml/replay-io.mjs');
 const { eligibleSpells } = await import('./combo/extract-combo-snapshots.mjs');
 const limits = {
   '22b_crush': 55,

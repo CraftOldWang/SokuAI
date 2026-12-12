@@ -8,9 +8,9 @@ import { eligibleSides } from '../pressure/eval-human-elo-bands.mjs';
 import { scan, spell, confirmable, mean, pct, label } from './openings.mjs';
 import { output, readJson, readSplit, sha256 } from './split.mjs';
 
-export const humanPath = resolve(output, 'human-elo-combo-bands');
+export const humanPath = resolve(output, '../../benchmarks/baselines/human-elo-combo-bands');
 const root = fileURLToPath(
-  new URL('../../output/external-replays/soku-elo-tiers/', import.meta.url),
+  new URL('../../data/web-collect-rep/soku-elo-tiers/', import.meta.url),
 );
 export function summarize(rows) {
   // 伤害和段数包含起手；出圈取防守方在这套连段中的最高 realLimit。
@@ -139,8 +139,8 @@ export async function run({ save = true } = {}) {
     console.log(elo, rows.length, 'openings;', confirmed.length, 'confirmable');
   }
   if (save) {
-    await writeFile(humanPath + '.json', JSON.stringify(report, null, 2) + '\n');
-    await writeFile(humanPath + '.md', humanTable(report) + '\n');
+    await writeFile(resolve(output, 'human-elo-combo-bands.json'), JSON.stringify(report, null, 2) + '\n');
+    await writeFile(resolve(output, 'human-elo-combo-bands.md'), humanTable(report) + '\n');
   }
   return report;
 }

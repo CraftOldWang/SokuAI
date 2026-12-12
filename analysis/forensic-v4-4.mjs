@@ -241,7 +241,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       rows.push(...(await auditCombat(JSON.parse(await readFile(path, 'utf8')))));
   } else {
     const index = await protectedReplayIndex();
-    const { parseReplayBinary } = await import('../ml/export-dataset.mjs');
+    const { parseReplayBinary } = await import('../ml/replay-io.mjs');
     for (const id of inputs) {
       const { row, payload } = await index.read(id);
       const sides = [0, 1].filter((side) => row.characters[side] === 5);

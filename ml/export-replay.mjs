@@ -17,7 +17,7 @@ import { loadYoumuDriver } from '../battle/youmu-ai.mjs';
 import { createAgent, loadModel, makeRng } from './policy-runtime.mjs';
 
 import { evaluationDecks } from './youmu-decks.mjs';
-import { parseReplayBinary } from './export-dataset.mjs';
+import { parseReplayBinary } from './replay-io.mjs';
 
 const CHARACTER_ID = 5;
 const STAGE_ID = 14;
@@ -27,7 +27,7 @@ const POST_ROUND_FRAMES = 180;
 const GAME_REPLAYS = '【完整包】非想天则整合包2026-10-18/th123/replay';
 function parseArgs(argv) {
   const args = {
-    model: 'output/ml-models/youmu_ppo_gru_v3.json',
+    model: 'models/youmu_ppo_macro_v5_3_final.json',
     opponent: 'lua',
     scriptId: undefined,
     difficulty: 'normal',
@@ -45,7 +45,7 @@ function parseArgs(argv) {
     p1Deck: undefined,
     p2Deck: undefined,
     out: undefined,
-    outDir: 'output/replays',
+    outDir: 'showcases',
     copyToGame: undefined,
     verify: false,
   };

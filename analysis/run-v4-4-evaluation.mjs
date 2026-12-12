@@ -227,8 +227,8 @@ async function heldOut(kind) {
     await evaluator.run({
       paths,
       out: base,
-      baselinePath: resolve(root + 'pressure-benchmark-baseline.json'),
-      humanBandsPath: resolve(root + 'human-elo-pressure-bands.json'),
+      baselinePath: resolve('benchmarks/held-out/pressure-benchmark-baseline.json'),
+      humanBandsPath: resolve('benchmarks/baselines/human-elo-pressure-bands.json'),
     });
     report = await json(base + '.json');
   }

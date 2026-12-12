@@ -20,7 +20,7 @@ import {
   restoreSnapshot,
 } from '../pressure/training-snapshot-pool.mjs';
 
-const defaultPool = new URL('../../output/analysis/grpo-snapshots-v4-4.json', import.meta.url);
+const defaultPool = new URL('../../benchmarks/manifests/grpo-snapshots-v4-4.json', import.meta.url);
 const readJson = async (path) => JSON.parse(await readFile(path, 'utf8'));
 
 const anchorKey = (row) =>
@@ -407,7 +407,7 @@ export async function buildCleistaDemos({
 }
 
 const usage = `Usage: node analysis/combo/build-cleista-demos.mjs [pool.json] --out-dir DIR
-  --pool FILE       Defaults to output/analysis/grpo-snapshots-v4-4.json
+  --pool FILE       Defaults to benchmarks/manifests/grpo-snapshots-v4-4.json
   --verified-sources FILE  Training pool attestations, one entry per pool
   --schema NAME     youmu-allchar-macro-v4 (default), youmu-allchar-macro-v5 or generic-macro-v3
   --char-id N       Restrict a mixed generic pool to one character

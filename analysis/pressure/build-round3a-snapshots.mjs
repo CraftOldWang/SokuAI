@@ -1,4 +1,5 @@
 // 链路六 · 从开发对局和经核验的人类录像池构建 Round 3A 对手练习，按角色保存快照和来源审计。
+import { inferenceModelPath } from '../../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
@@ -8,7 +9,7 @@ import { loadTrainingPool, pack, restoreSnapshot } from './training-snapshot-poo
 import { proveEscape, provePunish } from './round3a-branches.mjs';
 import { controlledCharge } from './round3a-charged.mjs';
 const { controlled } = await import('./build-normal-rival-snapshots.mjs');
-const { parseReplayBinary } = await import('../../ml/export-dataset.mjs');
+const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
 const { playerMetadata } = await import('../../ml/export-replay.mjs');
 const { hasCoverShot } = await import('../../ml/myon.mjs');
 const { verifySnapshotDecks } = await import('../../ml/youmu-decks.mjs');
@@ -100,13 +101,10 @@ async function harvest(file) {
   assert.equal(t.stop, 'match-complete');
   assert(k.seed > 3000000);
   const sourceYoumu = file.startsWith('v51-') ? 'u420' : 'u200';
-  const expected =
-    'output/ml-models/youmu_ppo_macro_' +
-    (sourceYoumu === 'u420' ? 'v5_1' : 'v5_2') +
-    '_final.json';
-  assert.deepEqual(k.paths, [
-    expected,
-    'output/ml-models/' + name + '_ppo_macro_v3_3_normal_final.json',
+  const expected = 'youmu_ppo_macro_' + (sourceYoumu === 'u420' ? 'v5_1' : 'v5_2') + '_final';
+  assert.deepEqual(k.paths.map(inferenceModelPath), [
+    inferenceModelPath(expected),
+    inferenceModelPath(name + '_ppo_macro_v3_3_normal_final'),
   ]);
   const input = Buffer.from(t.input, 'base64'),
     sha256 = digest(bytes);

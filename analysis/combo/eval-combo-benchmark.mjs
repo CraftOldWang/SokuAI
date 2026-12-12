@@ -1,4 +1,5 @@
 // 链路六 · 从连段快照运行策略和固定陪练，在 200 帧窗口内统计出圈、伤害和出招分布。
+import { inferenceModelPath } from '../../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve, basename } from 'node:path';
@@ -189,7 +190,7 @@ export async function run(paths = [], { save = true, pinned, audit = Boolean(pin
   const pins =
     pinned ??
     (
-      await readJson(resolve(output, 'combo-benchmark-baseline.json')).catch((error) => {
+      await readJson(resolve(output, '../../benchmarks/held-out/combo-benchmark-baseline.json')).catch((error) => {
         if (error.code === 'ENOENT') return null;
         throw error;
       })
@@ -217,7 +218,7 @@ export async function run(paths = [], { save = true, pinned, audit = Boolean(pin
       sourceDrift ? [{ ...key, ...sourceDrift }] : [],
     );
   const custom = paths.length > 0;
-  if (!custom) paths = models.map((m) => resolve(output, '../ml-models', m + '.json'));
+  if (!custom) paths = models.map((m) => resolve(output, '../..', inferenceModelPath(m)));
   for (const path of paths) {
     const policy = await loadModel(path);
     const runs = samples.map((s) => trial(s, policy, data, { audit }));

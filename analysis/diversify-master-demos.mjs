@@ -1,6 +1,7 @@
 // 链路六 · 从妖梦锚点补搜不同路线，把通过回放与宏映射验证的候选加入已有演示集。
 import assert from 'node:assert/strict';
-import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { constants, setPriority } from 'node:os';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
@@ -13,7 +14,9 @@ import { json, out } from './coach/replay-selection.mjs';
 const poolPath = join(out, 'grpo-snapshots-v5-2.json'),
   dir = join(out, 'cleista-demos-v5-2');
 const destination = join(dir, 'youmu'),
-  source = join(destination, 'routes.json'),
+  source = existsSync(join(destination, 'routes.json'))
+    ? join(destination, 'routes.json')
+    : join(out, '../../benchmarks/demos/cleista-demos-v5-2/youmu/routes.json'),
   schema = 'youmu-allchar-macro-v5';
 // Test the attack families underrepresented when taking the highest damage per anchor.
 const seeds = [
@@ -150,6 +153,7 @@ if (isMainThread) {
         collectDemos: true,
       });
       const demos = [...replay.results[0].demos, ...byAnchor.values()];
+      await mkdir(dir, { recursive: true });
       const staging = await mkdtemp(join(dir, '.youmu-diversity-'));
       const next = join(staging, 'verified'),
         prior = join(staging, 'previous');
@@ -158,11 +162,12 @@ if (isMainThread) {
         audit: replay.audit,
         trimTrailingWaits: true,
       });
-      await rename(destination, prior);
+      const replacing = existsSync(destination);
+      if (replacing) await rename(destination, prior);
       try {
         await rename(next, destination);
       } catch (error) {
-        await rename(prior, destination);
+        if (replacing) await rename(prior, destination);
         throw error;
       }
       assert.equal(resolve(staging, '..'), resolve(dir));

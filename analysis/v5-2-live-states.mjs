@@ -1,4 +1,5 @@
 // 链路五 · 采集实战局面并冻结样本清单，再从同一批局面给各检查点评分，生成专项报告。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
@@ -26,8 +27,9 @@ const tech = await import('./tech-catch/eval-tech-benchmark.mjs');
 const windows = await import('./tech-catch/windows.mjs');
 
 const root = 'output/analysis/v5-2-youmu',
-  dir = join(root, 'live-states');
-const source = 'output/ml-models/youmu_ppo_macro_v4_3_final.json';
+  frozenDir = 'benchmarks/live-states',
+  generatedDir = join(root, 'live-states');
+const source = inferenceModelPath('youmu_ppo_macro_v4_3_final');
 const target = { v44: 'v4_4', v51: 'v5_1', v52: 'v5_2', v53: 'v5_3' };
 const [command, ...args] = process.argv.slice(2);
 const round3 = ['score-round3', 'report-round3'].includes(command);
@@ -99,7 +101,7 @@ async function collect(char, maxGames) {
     char,
     quotas,
   };
-  const path = join(dir, 'char-' + char + '.json');
+  const path = join(generatedDir, 'char-' + char + '.json');
   const result = (await optional(path)) ?? { config, games: [], rows: [] };
   assert.deepEqual(result.config, config);
   const { games, rows } = result;
@@ -246,14 +248,14 @@ async function collect(char, maxGames) {
 async function score(id) {
   assert.ok(Object.hasOwn(target, id));
   assert.ok(id !== 'v53' || round3, 'Use score-round3 for V5.3');
-  const blocks = await Promise.all(ids.map((c) => readFile(join(dir, 'char-' + c + '.json'))));
+  const blocks = await Promise.all(ids.map((c) => readFile(join(frozenDir, 'char-' + c + '.json'))));
   // 将各角色文件按固定顺序合算摘要，评分时可据此识别整批样本是否变化。
   const fingerprint = sha(Buffer.concat(blocks));
-  const manifest = await optional(join(dir, 'manifest.json'));
+  const manifest = await optional(join(frozenDir, 'manifest.json'));
   assert.equal(manifest?.fixtureSha256, fingerprint, 'Freeze complete fixtures before scoring');
   if (round3) {
     assert.equal(fingerprint, '405cbe26289d4462e35af4a3a7e79910238a0ef094e493cb90688f9642c85b80');
-    const { modernDecks } = await optional(join(root, 'deck-audit.json'));
+    const { modernDecks } = await optional('benchmarks/manifests/deck-audit.json');
     for (const bytes of blocks) {
       const { config } = JSON.parse(bytes);
       for (const [seat, char] of [5, config.char].entries()) {
@@ -271,7 +273,7 @@ async function score(id) {
   }
   const runtimeSha256 = sha(await readFile('ml/macros.mjs'));
   assert.equal(runtimeSha256, fixedRuntime, 'Unexpected deployed Youmu runtime');
-  const policyPath = 'output/ml-models/youmu_ppo_macro_' + target[id] + '_final.json';
+  const policyPath = inferenceModelPath('youmu_ppo_macro_' + target[id] + '_final');
   const modelHash = sha(await readFile(policyPath)),
     policy = await loadModel(policyPath);
   const result = {
@@ -342,7 +344,7 @@ async function score(id) {
   await write(join(resultDir, 'score-' + id + '.json'), result);
 }
 async function freeze() {
-  const blocks = await Promise.all(ids.map((c) => readFile(join(dir, 'char-' + c + '.json'))));
+  const blocks = await Promise.all(ids.map((c) => readFile(join(generatedDir, 'char-' + c + '.json'))));
   const chars = blocks.map((bytes, i) => {
     const cell = JSON.parse(bytes);
     assert.equal(cell.config.char, ids[i]);
@@ -393,14 +395,14 @@ async function freeze() {
     };
   });
   const m = { version: 1, fixtureSha256: sha(Buffer.concat(blocks)), quotas, chars };
-  const path = join(dir, 'manifest.json'),
+  const path = join(generatedDir, 'manifest.json'),
     existing = await optional(path);
   if (existing) assert.deepEqual(m, existing, 'Frozen fixtures changed');
   else await write(path, m);
   console.log('Frozen 180 anchors', m.fixtureSha256);
 }
 async function report() {
-  const m = await optional(join(dir, 'manifest.json'));
+  const m = await optional(join(frozenDir, 'manifest.json'));
   assert.ok(m);
   const labels = round3 ? Object.keys(target) : ['v44', 'v51', 'v52'];
   const results = await Promise.all(
@@ -410,7 +412,7 @@ async function report() {
     assert.equal(r.fixtureSha256, m.fixtureSha256);
     assert.equal(r.runtimeSha256, fixedRuntime);
     if (round3 && r.id !== 'v53') {
-      const reference = await optional(join(dir, 'score-' + r.id + '.json'));
+      const reference = await optional(join(root, 'live-states', 'score-' + r.id + '.json'));
       for (const field of ['modelHash', 'pressure', 'combo', 'tech', 'metrics']) {
         assert.deepEqual(r[field], reference[field], r.id + ' differs from Round 2 in ' + field);
       }
@@ -473,8 +475,7 @@ async function report() {
       '`. Fixture SHA-256 `' +
       m.fixtureSha256 +
       '`. [Frozen seeds, decks and frame keys](' +
-      (round3 ? '../v5-2-youmu/' : '') +
-      'live-states/manifest.json).',
+      '../../../benchmarks/live-states/manifest.json).',
     '',
     ...results
       .filter(Boolean)

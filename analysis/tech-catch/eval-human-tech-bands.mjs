@@ -9,9 +9,9 @@ import { output, readJson, readSplit, sha256 } from '../combo/split.mjs';
 import { pct } from '../combo/openings.mjs';
 import { techObserver, summarize, behaviors } from './windows.mjs';
 
-export const humanPath = resolve(output, 'human-elo-tech-bands');
+export const humanPath = resolve(output, '../../benchmarks/baselines/human-elo-tech-bands');
 const root = fileURLToPath(
-  new URL('../../output/external-replays/soku-elo-tiers/', import.meta.url),
+  new URL('../../data/web-collect-rep/soku-elo-tiers/', import.meta.url),
 );
 export function humanTable(report) {
   return [
@@ -94,8 +94,8 @@ export async function run() {
     report.events.push(...rows);
     console.log(elo, rows.length, 'techs');
   }
-  await writeFile(humanPath + '.json', JSON.stringify(report) + '\n');
-  await writeFile(humanPath + '.md', humanTable(report));
+  await writeFile(resolve(output, 'human-elo-tech-bands.json'), JSON.stringify(report) + '\n');
+  await writeFile(resolve(output, 'human-elo-tech-bands.md'), humanTable(report));
   return report;
 }
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url)

@@ -1,4 +1,5 @@
 // 链路五 · 从受身快照运行模型与脚本对手，按首次受身后的响应和伤害生成专项报告。
+import { inferenceModelPath } from '../../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
@@ -122,7 +123,7 @@ export function markdown(r) {
   ].join('\n');
 }
 export async function run({
-  modelPaths = models.map((model) => resolve(output, '../ml-models', model + '.json')),
+  modelPaths = models.map((model) => resolve(output, '../..', inferenceModelPath(model))),
   out = resolve(output, 'tech-catch-benchmark-baseline'),
 } = {}) {
   const [split, data] = await Promise.all([readSplit(), loadMatchData(ids)]);

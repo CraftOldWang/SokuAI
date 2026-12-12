@@ -1,5 +1,6 @@
 // V4.2 历史专项基准入口。
 // 评估检查点并写出压制、连段、受身及留出核验结果。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -8,7 +9,7 @@ import { resolve } from 'node:path';
 const root = 'output/analysis/';
 const json = async (file) => JSON.parse(await readFile(file, 'utf8'));
 const stem = 'youmu_ppo_macro_v4_2';
-const paths = [stem, stem + '_final'].map((name) => resolve('output/ml-models', name + '.json'));
+const paths = [stem, stem + '_final'].map((name) => resolve(inferenceModelPath(name)));
 const pressure = await import('./pressure/eval-pressure-benchmark.mjs');
 const combo = await import('./combo/eval-combo-benchmark.mjs');
 const tech = await import('./tech-catch/eval-tech-benchmark.mjs');
@@ -58,7 +59,7 @@ if (!verifyOnly) {
     paths,
     baselinePath: pressurePin,
     out: pressureOut,
-    humanBandsPath: resolve(root + 'human-elo-pressure-bands.json'),
+    humanBandsPath: resolve('benchmarks/baselines/human-elo-pressure-bands.json'),
   });
   await tech.run({ modelPaths: paths, out: resolve(root + 'tech-catch-benchmark-v4-2') });
 }
@@ -88,7 +89,7 @@ for (const [kind, report] of Object.entries(reports)) {
   await writeFile(root + kind + '-benchmark-v4-2.json', JSON.stringify(report, null, 2) + '\n');
 }
 await writeFile(root + 'combo-benchmark-v4-2.md', combo.markdown(combined));
-const corpus = 'output/external-replays/soku-top10-high/';
+const corpus = 'data/web-collect-rep/soku-top10-high/';
 const manifest = await json(corpus + 'manifest.json');
 const byId = new Map(manifest.replays.map((row) => [row.id, row]));
 const hash = (file) =>

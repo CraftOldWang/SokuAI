@@ -1,8 +1,9 @@
 // 链路 2｜masterSources 汇集经典清单与符合评分要求的现代录像。verifyMasterPoolRows 将训练快照追溯到原录像。
+import { resolveReplayPath } from '../ml/replay-io.mjs';
 import assert from 'node:assert/strict';
-import { rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { join, resolve, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import {
   root,
   out,
@@ -15,6 +16,7 @@ import {
 
 export async function saveMasterJson(path, value, indent) {
   const temporary = path + '.' + randomUUID() + '.tmp';
+  await mkdir(dirname(path), { recursive: true });
   try {
     await writeFile(temporary, JSON.stringify(value, null, indent) + (indent ? '\n' : ''), {
       flag: 'wx',
@@ -28,7 +30,7 @@ export async function saveMasterJson(path, value, indent) {
 }
 
 export async function masterSources(char, fence, includeReserve = false) {
-  const dir = join(out, 'v5-2-master-manifests');
+  const dir = join(out, '../../benchmarks/manifests/v5-2-master-manifests');
   const { replays } = await json(join(dir, names[char].toLowerCase() + '.json'));
   if (includeReserve && char === 5) {
     const reserve = await json(join(dir, 'youmu-remilia-reserve.json')).catch((e) => {
@@ -45,7 +47,7 @@ export async function masterSources(char, fence, includeReserve = false) {
   const classic = replays.map((r) => ({
     ...r,
     source: 'classic',
-    file: relative(root, resolve(dir, r.file)),
+    file: relative(root, resolveReplayPath(dir, r.file)),
   }));
   return { classic, modern };
 }

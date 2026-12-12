@@ -24,11 +24,11 @@ ml/**
 !ml/*.mjs
 !ml/*.py
 !ml/normal-reward-table.json
-!ml/test-helpers/
-!ml/test-helpers/*.mjs
-tests/*
-!tests/*.mjs
-!tests/*.py
+tests/**
+!tests/**/
+!tests/**/*.mjs
+!tests/**/*.py
+!tests/README.md
 analysis/*
 !analysis/README.md
 !analysis/*.mjs

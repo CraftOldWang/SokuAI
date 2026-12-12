@@ -23,7 +23,7 @@ const measure = (r, unit) =>
   '/' +
   r.d +
   ')';
-const humanFile = resolve(output, '../human-pro-baseline.json');
+const humanFile = resolve(output, '../../../benchmarks/baselines/human-pro-baseline.json');
 
 // This minified artifact stores character aggregates before its source and exclusion metadata.
 // Read just the Youmu aggregate. Each read after the first character-row header is one byte-group;

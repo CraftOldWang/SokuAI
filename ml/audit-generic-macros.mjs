@@ -12,7 +12,7 @@ import {
   sa as setAction,
   ua as drawCard,
 } from '../battle/game-rules.mjs';
-import { parseReplayBinary } from './export-dataset.mjs';
+import { parseReplayBinary } from './replay-io.mjs';
 import {
   labelGenericDecision,
   genericMoveTable,
@@ -22,7 +22,7 @@ import {
 } from './generic-macros.mjs';
 
 export async function audit() {
-  const corpus = resolve('output/external-replays/soku-top10-high');
+  const corpus = resolve('data/web-collect-rep/soku-top10-high');
   const manifest = JSON.parse(await readFile(resolve(corpus, 'manifest.json')));
   const groups = [];
   for (const charId of [0, 2, 6, 7]) {

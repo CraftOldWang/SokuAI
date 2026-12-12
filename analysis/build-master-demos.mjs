@@ -1,4 +1,5 @@
 // 链路六 · 按角色从 V5.2 快照池或锚点清单生成 Cleista 演示，妖梦的搜索分片执行后统一导出。
+import { existsSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { constants, setPriority } from 'node:os';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
@@ -58,10 +59,11 @@ if (isMainThread) {
 } else {
   const { char, shard } = workerData,
     name = names[char].toLowerCase();
+  const generated = join(out, 'v5-2-master-manifests', name + '-anchors.json');
   const poolPath =
     char === 5
       ? join(out, 'grpo-snapshots-v5-2.json')
-      : join(out, 'v5-2-master-manifests', name + '-anchors.json');
+      : existsSync(generated) ? generated : join(out, '../../benchmarks/manifests/v5-2-master-manifests', name + '-anchors.json');
   let attempted = 0,
     verified = 0;
   const result = await buildCleistaDemos({

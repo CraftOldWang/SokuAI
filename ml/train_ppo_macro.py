@@ -31,11 +31,10 @@ from normal_rival_curriculum import NormalRivalCurriculum
 from youmu_clean_curriculum import (
     YoumuCleanCurriculum,
     load_modern_anchors,
-    SHARES as YOUMU_CLEAN_SHARES,
     STYLES,
 )
 from normal_human_aux import NormalHumanAux
-from train_bc_gru import configure_gru_precision, model_dimensions, positive_int
+from macro_model_utils import configure_gru_precision, model_dimensions, positive_int
 from lua_difficulties import DEFAULT_MIX, parse_mix
 from pipeline_telemetry import WORKER_TELEMETRY, resources, summarize
 from training_throttle import add_limits, apply_limits, idle, nonnegative, subprocess_priority_flags
@@ -52,7 +51,6 @@ from train_bc_macro import (
     GENERIC_MACRO_ENV_DIM,
     MACRO_V4_ENV_DIM,
     MACRO_V4_SCHEMA,
-    MACRO_V4_SELF_DIM,
     MACRO_V5_ENV_DIM,
     MACRO_V5_SCHEMA,
     YOUMU_CARD_SCHEMAS,
@@ -68,7 +66,7 @@ from train_bc_macro import (
     pack_actor,
     verify_js,
 )
-from train_ppo_gru import (
+from worker_ipc import (
     BINARY_HEADER,
     BinaryWorkerGroup,
     SingleFrameBatch,

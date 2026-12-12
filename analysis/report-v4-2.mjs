@@ -1,5 +1,6 @@
 // V4.2 历史评测报告入口。
 // 合并按批次保存的对局、行为审计和高手录像统计。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -13,7 +14,7 @@ import { counters } from './forensic-v4-2.mjs';
 import { spiritSummary } from '../ml/spirit-economy.mjs';
 import { MACRO_NAMES } from '../ml/macro-vocabulary.mjs';
 import { attackConcentration } from '../ml/eval-bot.mjs';
-import { parseReplayBinary } from '../ml/export-dataset.mjs';
+import { parseReplayBinary } from '../ml/replay-io.mjs';
 import { renderV42Report } from './render-v4-2-report.mjs';
 
 const root = 'output/analysis/';
@@ -21,7 +22,8 @@ const batches = root + 'ppo-macro-v4-2-combat/';
 const auditDir = root + 'ppo-macro-v4-2-forensics/';
 const dashboard = batches + 'dashboard-bo3/';
 const json = async (file) => JSON.parse(await readFile(file, 'utf8'));
-const read = (name) => json(root + name + '.json');
+const read = (name) =>
+  json((name === 'human-elo-tech-bands' ? 'benchmarks/baselines/' : root) + name + '.json');
 const write = (file, value) => writeFile(file, JSON.stringify(value, null, 2) + '\n');
 const digest = async (file) =>
   createHash('sha256')
@@ -70,7 +72,7 @@ const [p, c, t, t41, tAll, tHuman, tHumanopp, neutralPrior, board, holdout] = aw
 );
 const hashes = Object.fromEntries(
   await Promise.all(
-    ids.map(async (id) => [id, await digest('output/ml-models/' + model[id] + '.json')]),
+    ids.map(async (id) => [id, await digest(inferenceModelPath(model[id]))]),
   ),
 );
 for (const bench of [p, c, t])
@@ -200,7 +202,7 @@ async function getCase(id, suite, key) {
   const chunks = await Promise.all(sources.map(json));
   const protocol = config(chunks[0]);
   for (const chunk of chunks) assert.deepEqual(config(chunk), protocol, key);
-  if (model[id]) assert.equal(protocol.model, 'output/ml-models/' + model[id] + '.json');
+  if (model[id]) assert.equal(protocol.model, inferenceModelPath(model[id]));
   assert.deepEqual(
     protocol.decks.map((d) => d.length),
     [20, 20],
@@ -457,7 +459,7 @@ for (const [id, r] of Object.entries(combat)) {
 }
 
 const exec = promisify(execFile);
-const replayDir = 'output/replays/';
+const replayDir = 'showcases/';
 const gameDir = '【完整包】非想天则整合包2026-10-18/th123/replay/【AI对战Rep】/';
 const ikuCompetitive = combat[selected].rivals['iku-final'].matchResults.some(
   (r) => r.rounds.at(-1).score[0] >= 1,

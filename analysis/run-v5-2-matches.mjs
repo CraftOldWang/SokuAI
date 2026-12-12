@@ -1,4 +1,5 @@
 // 链路五 · 按对手、套件和种子安排 V5.2 整场对局，复用经核验的对照并保存赛果和输入。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, statfs, writeFile } from 'node:fs/promises';
@@ -11,8 +12,7 @@ import { opponents } from '../battle/god-ai.mjs';
 
 const root = 'output/analysis/v5-2-youmu';
 const round3Root = 'output/analysis/v5-3-youmu';
-const prior = 'output/analysis/ppo-macro-v5-1/evaluation-work';
-const modelPath = (name) => 'output/ml-models/' + name + '.json';
+const modelPath = inferenceModelPath;
 const candidates = {
   bc: modelPath('youmu_bc_macro_v5_2'),
   best: modelPath('youmu_ppo_macro_v5_2'),
@@ -113,8 +113,8 @@ export async function plan({ id, model, selected, seeds, extendCaps = false, rou
   add('direct44', 'v44', 5, 10, { opponent: candidates.v44 });
   if (selected.some((s) => s === 'legacy' || s === 'iku')) {
     // Match plan contains jobs, model pins and deck arrays. No replay identities.
-    const { jobs: archive } = await read(prior + '/plan.json');
-    const { legacyDecks } = await read(root + '/deck-audit.json');
+    const { jobs: archive } = await read('benchmarks/manifests/v5-1-eval-plan.json');
+    const { legacyDecks } = await read('benchmarks/manifests/deck-audit.json');
     for (const j of archive.filter(
       (j) =>
         j.id === 'v51-final' && j.seed === 1 && ['v2', 'v3', 'v31', 'iku-god'].includes(j.suite),
@@ -129,7 +129,7 @@ export async function plan({ id, model, selected, seeds, extendCaps = false, rou
       const fixture =
         j.suite === 'iku-god'
           ? { scriptId: j.opponent }
-          : { opponent: j.opponent, archivedHash: j.opponentSha256 };
+          : { opponent: inferenceModelPath(j.opponent), archivedHash: j.opponentSha256 };
       add(suite, j.suite + '-' + j.key, j.oppChar, 10, {
         cards: expected,
         archiveKey: j.key,

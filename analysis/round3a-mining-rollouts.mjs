@@ -1,4 +1,5 @@
 // 链路五 · 按对手和种子生成妖梦开发对局的输入录像，供 Round 3A 重建局面和挖掘练习。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -15,7 +16,6 @@ const hashes = async (path) =>
   createHash('sha256')
     .update(await readFile(path))
     .digest('hex');
-const models = 'output/ml-models/';
 const settings = {
   mode: 'full-match',
   ownedPlayback: true,
@@ -29,12 +29,12 @@ const settings = {
 async function generate({ name, first, count }) {
   const char = chars[name],
     data = await loadMatchData(5, char);
-  const oppPath = models + name + '_ppo_macro_v3_3_normal_final.json';
+  const oppPath = inferenceModelPath(name + '_ppo_macro_v3_3_normal_final');
   const rival = await loadModel(oppPath),
     rivalHash = await hashes(oppPath);
   const youmus = await Promise.all(
     [1, 2].map(async (v) => {
-      const path = models + 'youmu_ppo_macro_v5_' + v + '_final.json';
+      const path = inferenceModelPath('youmu_ppo_macro_v5_' + v + '_final');
       return { v, path, hash: await hashes(path), model: await loadModel(path) };
     }),
   );

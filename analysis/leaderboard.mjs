@@ -46,7 +46,7 @@ const pct = (value) => (value == null ? '—' : (value * 100).toFixed(1) + '%');
 const decimal = (value, digits = 1) => (value == null ? '—' : value.toFixed(digits));
 
 async function readBenchmark(kind, skippedReports) {
-  const baselineSource = analysis + kind + '-benchmark-baseline.json';
+  const baselineSource = 'benchmarks/held-out/' + kind + '-benchmark-baseline.json';
   const baseline = await readJson(baselineSource);
   const fields = ['version', 'horizon', 'seed', 'snapshots', 'heldReplays'];
   const sources = await findReports(
@@ -54,7 +54,7 @@ async function readBenchmark(kind, skippedReports) {
     new RegExp('^' + kind + '-benchmark(?:-.*)?\\.json$'),
   );
   const byModel = new Map();
-  for (const source of sources) {
+  for (const source of [baselineSource, ...sources]) {
     const report = source === baselineSource ? baseline : await readJson(source);
     if (!fields.every((key) => isDeepStrictEqual(report[key], baseline[key]))) {
       skippedReports.push({
@@ -483,8 +483,8 @@ function v43Leaderboard(report, source) {
 
 async function main() {
   const skippedReports = [];
-  const humanPressureSource = analysis + 'human-elo-pressure-bands.json';
-  const humanComboSource = analysis + 'human-elo-combo-bands.json';
+  const humanPressureSource = 'benchmarks/baselines/human-elo-pressure-bands.json';
+  const humanComboSource = 'benchmarks/baselines/human-elo-combo-bands.json';
   const [pressure, combo, bo3, techCatch, humanPressure, humanCombo] = await Promise.all([
     readBenchmark('pressure', skippedReports),
     readBenchmark('combo', skippedReports),

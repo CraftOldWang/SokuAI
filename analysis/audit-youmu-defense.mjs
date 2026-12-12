@@ -8,7 +8,7 @@ import { safeRead, loadFence, out } from './coach/replay-selection.mjs';
 import { advance, loadMatchData } from '../battle/engine.mjs';
 import { Ha as fighting, Ma as initialize } from '../battle/game-rules.mjs';
 import { inverse, tapeFor, forcedSpan } from '../ml/macro-replay-labeler.mjs';
-import { parseReplayBinary } from '../ml/export-dataset.mjs';
+import { parseReplayBinary } from '../ml/replay-io.mjs';
 const revision = '778b54dc22e5b929a369afc520e160582b624d91';
 async function modules(variant) {
   if (variant === 'after')
@@ -125,7 +125,7 @@ else {
   const variant = process.argv[2];
   assert.ok(['before', 'after'].includes(variant));
   setPriority(0, constants.priority.PRIORITY_BELOW_NORMAL);
-  const rows = JSON.parse(await readFile(out + '/human-pro-baseline.json'))
+  const rows = JSON.parse(await readFile('benchmarks/baselines/human-pro-baseline.json'))
     .audit.provenance[5].filter((r) => r.source === 'classic')
     .slice(0, 15);
   assert.equal(rows.length, 15);

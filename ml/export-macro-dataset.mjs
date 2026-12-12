@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadMacroMatchData } from './macro-match-data.mjs';
 import { advance, loadMatchData } from '../battle/engine.mjs';
 import { Ha as fighting, Ma as initialize } from '../battle/game-rules.mjs';
-import { DEFAULT_REPLAY_ROOT, parseReplayBinary } from './export-dataset.mjs';
+import { DEFAULT_REPLAY_ROOT, parseReplayBinary } from './replay-io.mjs';
 import {
   MACRO_V5_SCHEMA,
   YOUMU_MACRO_LAYOUTS,
@@ -584,6 +584,8 @@ async function main(argv) {
         ? Number(value)
         : resolve(value);
   }
+  if (args.replaysRoot === DEFAULT_REPLAY_ROOT && !argv.includes('--player-filter'))
+    args.playerFilter = 'any';
   if (
     !Number.isSafeInteger(args.limit) ||
     args.limit < 0 ||

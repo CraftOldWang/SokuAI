@@ -2,7 +2,13 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
-import { parseReplayBinary, selectCharacterReplays, selectReplays } from './export-dataset.mjs';
+import {
+  DEFAULT_REPLAY_ROOT,
+  parseReplayBinary,
+  resolveReplayPath,
+  selectCharacterReplays,
+  selectReplays,
+} from './replay-io.mjs';
 
 // The benchmark owns complete sets. Both mirror perspectives and every round
 // inherit the same partition, independently of manifest order or export limit.
@@ -27,8 +33,9 @@ export function benchmarkSets(rows) {
   return held;
 }
 
-export async function selectMacroReplays(args) {
+export async function selectMacroReplays(args, loadExclusions) {
   let path = args.replaysRoot;
+  if (resolve(path) === DEFAULT_REPLAY_ROOT) path = resolve(path, 'soku-top10-high/manifest.json');
   if ((await stat(path)).isDirectory()) {
     const candidates = [resolve(path, 'manifest.json')];
     if (basename(path) === 'replays') candidates.push(resolve(path, '../manifest.json'));
@@ -50,11 +57,14 @@ export async function selectMacroReplays(args) {
     }
   }
   if (args.minElo !== undefined || args.excludePinnedBeforeRead) {
-    const { selected, skipped, heldSets } = await selectCharacterReplays({
-      ...args,
-      manifest: path,
-      limit: 0,
-    });
+    const { selected, skipped, heldSets } = await selectCharacterReplays(
+      {
+        ...args,
+        manifest: path,
+        limit: 0,
+      },
+      loadExclusions,
+    );
     // 角色筛选按侧返回。先按录像合并合格侧，再应用数量上限，镜像双视角只占一个录像名额。
     const replays = Array.from(Map.groupBy(selected, (row) => row.replayId).values(), (sides) => ({
       ...sides[0],
@@ -101,7 +111,7 @@ export async function selectMacroReplays(args) {
         skipped.filtered++;
         continue;
       }
-      const file = resolve(dirname(path), row.file);
+      const file = resolveReplayPath(dirname(path), row.file);
       const bytes = await readFile(file);
       const hash = createHash('sha256').update(bytes).digest('hex');
       if (seen.has(hash)) {

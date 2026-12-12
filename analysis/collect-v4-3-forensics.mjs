@@ -1,5 +1,6 @@
 // V4.3 取证数据采集入口。
 // 分批处理人类录像和模型案例，并汇集留出集核验资料。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { readReplay } from './pressure/pressure-engine.mjs';
@@ -21,7 +22,7 @@ const root = 'output/analysis/';
 const archived = root + 'ppo-macro-v4-2-forensics/';
 async function human(lane, lanes) {
   const rows = await json(archived + 'human-2500.json');
-  const corpus = 'output/external-replays/soku-elo-tiers/';
+  const corpus = 'data/web-collect-rep/soku-elo-tiers/';
   const manifest = await json(corpus + 'manifest.json');
   assert.equal(rows.length, 40);
   for (const [index, row] of rows.entries()) {
@@ -88,15 +89,15 @@ async function holdout() {
     split.benchmark.map(({ id, set, sha256 }) => ({ id, set, sha256 })),
     held,
   );
-  const ikuRoot = 'output/external-replays/soku-iku-high/';
+  const ikuRoot = 'data/web-collect-rep/soku-iku-high/';
   const iku = new Map((await json(ikuRoot + 'manifest.json')).replays.map((row) => [row.id, row]));
-  const cleistaRoot = 'output/external-replays/soku-cleista/';
+  const cleistaRoot = 'data/web-collect-rep/soku-cleista/';
   const cleista = (await json(cleistaRoot + 'manifest.json')).replays;
   for (const row of cleista.filter((r) => split.sets.has(String(r.set)))) {
     split.ids.add(row.id);
     split.hashes.add(await hash(resolve(cleistaRoot, row.file)));
   }
-  const rivalRoot = 'output/external-replays/soku-rivals-high/';
+  const rivalRoot = 'data/web-collect-rep/soku-rivals-high/';
   const rivals = new Map(
     (await json(rivalRoot + 'manifest.json')).replays.map((row) => [row.id, row]),
   );
@@ -104,7 +105,7 @@ async function holdout() {
   for (const [dir, rows] of [
     [ikuRoot, iku],
     [rivalRoot, rivals],
-    ['output/external-replays/soku-top10-high/', split.byId],
+    ['data/web-collect-rep/soku-top10-high/', split.byId],
   ]) {
     for (const [id, row] of rows) {
       if (!sources.has(id))
@@ -191,7 +192,7 @@ async function holdout() {
     root + 'ppo-macro-v4-2-report.json',
     root + 'neutral-benchmark-v4-2.md',
     ...['youmu_ppo_macro_v4_1', 'youmu_ppo_macro_v4_2'].flatMap((name) =>
-      ['', '_final'].map((suffix) => 'output/ml-models/' + name + suffix + '.json'),
+      ['', '_final'].map((suffix) => inferenceModelPath(name + suffix)),
     ),
   ];
   const checksums = Object.fromEntries(

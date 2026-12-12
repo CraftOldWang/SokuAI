@@ -458,12 +458,12 @@ export async function audit(
       punishMissDeltaPP: { yellow: 10, red: 20 },
       clusterRatio: { yellow: 2, red: 3 },
     },
-    historical: standard ? await previousForensics() : null,
+    historical: standard && suite.historical ? await previousForensics() : null,
     historicalStrict: suite.historical
       ? { metrics: values(suite.historical), spellTables: suite.historical.spellTables }
       : null,
-    noStunReceipts: standard ? await noStunReceipts() : [],
-    archivedChampionComparison: standard ? await championComparison() : [],
+    noStunReceipts: standard && suite.historical ? await noStunReceipts() : [],
+    archivedChampionComparison: standard && suite.historical ? await championComparison() : [],
     matches: suite.manifest,
     profiles,
   };
@@ -506,7 +506,7 @@ export async function audit(
         [r.counts.RED, r.counts.YELLOW, r.counts.GREEN].join(' | ') +
         ' |',
     );
-  if (standard) {
+  if (result.archivedChampionComparison.length) {
     const old = result.archivedChampionComparison,
       live = suite.manifest.filter((m) => m.suite === 'direct');
     md.push(
@@ -709,7 +709,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     seed = Number(a.seed ?? 101);
   assert.ok(Number.isSafeInteger(matches) && matches > 0 && Number.isSafeInteger(seed));
   const suite = await collectSuite({ ...a, matches, seed });
-  const human = await json(a.baseline ?? join(out, 'human-pro-baseline.json'));
+  const human = await json(a.baseline ?? join(out, '../../benchmarks/baselines/human-pro-baseline.json'));
   await audit(suite, human, {
     standard: !a.model,
     previous: a.previous ? await json(a.previous) : null,

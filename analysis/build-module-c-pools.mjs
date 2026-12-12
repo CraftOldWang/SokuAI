@@ -1,5 +1,6 @@
 // 旧版 Module C 训练池构建入口。
 // 从妖梦样本及对手反制分支生成分角色场景池。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -17,7 +18,7 @@ import { protectedReplayIndex, grpoFormat, sha256 } from './pressure/grpo-snapsh
 import { pack } from './pressure/training-snapshot-pool.mjs';
 import { probeCrush } from './probe-22b-crush.mjs';
 
-const { parseReplayBinary } = await import('../ml/export-dataset.mjs');
+const { parseReplayBinary } = await import('../ml/replay-io.mjs');
 const { unpack } = await import('./combo/extract-combo-snapshots.mjs');
 const { drillWitness } = await import('./tech-catch/extract-remilia-22b-snapshots.mjs');
 const { remiliaCategories } = await import('../ml/specialist-drill.mjs');
@@ -30,7 +31,7 @@ const { Eb: context, sa: setAction } = await import('../battle/game-rules.mjs');
 const { createDefenseSparringAgent } = await import('../ml/defense-sparring.mjs');
 
 const output = new URL('../output/analysis/', import.meta.url);
-const model = (name) => new URL(`../output/ml-models/${name}.json`, import.meta.url);
+const model = (name) => new URL('../' + inferenceModelPath(name), import.meta.url);
 const read = async (name) => JSON.parse(await readFile(new URL(name + '.json', output), 'utf8'));
 const identity = (row) => `${row.replay}/${row.side}/${row.round}/${row.frame}`;
 const youmuPolicy = 'youmu_ppo_macro_v4_3_final';
@@ -538,7 +539,7 @@ async function rival(index, char, limit) {
   }
   await save(`rival-counterplay-snapshots-v3-char${char}`, {
     format: grpoFormat,
-    opponentModel: `../ml-models/${youmuPolicy}.json`,
+    opponentModel: '../../' + inferenceModelPath(youmuPolicy),
     snapshots: selected,
   });
   await save(`rival-counterplay-snapshots-v3-char${char}-audit`, {

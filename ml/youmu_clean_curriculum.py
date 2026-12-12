@@ -52,7 +52,7 @@ def load_modern_anchors(args, rows):
 
                 path = (
                     Path(__file__).resolve().parents[1]
-                    / "output/analysis/v5-2-youmu/deck-audit.json"
+                    / "benchmarks/manifests/deck-audit.json"
                 )
                 catalog = json.loads(path.read_bytes())["modernDecks"]
             chars = [row["targetChar"], row["opponent"]][:: 1 if row["side"] == 0 else -1]

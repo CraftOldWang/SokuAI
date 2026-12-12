@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { replayStepper } from '../../battle/advance-frame.mjs';
 import { loadMatchData } from '../../battle/engine.mjs';
 import { Ha as fighting, Ma as initialize } from '../../battle/game-rules.mjs';
-import { parseReplayBinary } from '../../ml/export-dataset.mjs';
+import { parseReplayBinary } from '../../ml/replay-io.mjs';
 import { grpoFormat, protectedReplayIndex, sha256 } from './grpo-snapshot-pool.mjs';
 import { pack } from './training-snapshot-pool.mjs';
 

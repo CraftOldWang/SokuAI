@@ -16,11 +16,11 @@ export const categories = Object.freeze([
   'tk_setup',
 ]);
 export const manifestPath = new URL(
-  '../../output/external-replays/soku-top10-high/manifest.json',
+  '../../data/web-collect-rep/soku-top10-high/manifest.json',
   import.meta.url,
 );
 export const baselinePath = new URL(
-  '../../output/analysis/pressure-benchmark-baseline.json',
+  '../../benchmarks/held-out/pressure-benchmark-baseline.json',
   import.meta.url,
 );
 export const defaultPool = new URL(

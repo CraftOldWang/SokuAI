@@ -1,5 +1,6 @@
 // 链路 2｜从经典录像为目标角色建立训练清单。先排除留出集，再按对手分配名额，重放验证至少一方取得两胜。
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, appendFile, readFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { availableParallelism, constants, setPriority } from 'node:os';
@@ -21,7 +22,7 @@ const quiet = () => setPriority(0, constants.priority.PRIORITY_BELOW_NORMAL);
 import { loadMatchData } from '../battle/engine.mjs';
 import { Ma as initialize } from '../battle/game-rules.mjs';
 import { replayStepper } from '../battle/advance-frame.mjs';
-import { parseReplayBinary } from '../ml/export-dataset.mjs';
+import { parseReplayBinary } from '../ml/replay-io.mjs';
 
 const folder = join(out, 'v5-2-master-manifests');
 const roster = Array.from({ length: 20 }, (_, i) => i);
@@ -123,7 +124,7 @@ async function curate(reserve = false) {
       await Promise.all(
         [
           'analysis/curate-master-manifests.mjs',
-          'ml/export-dataset.mjs',
+          'ml/replay-io.mjs',
           ...(await readdir(join(root, 'battle')))
             .filter((f) => f.endsWith('.mjs'))
             .map((f) => 'battle/' + f),
@@ -265,11 +266,11 @@ async function curate(reserve = false) {
     byCharacter,
   });
 }
-async function auditManifests() {
+async function auditManifests(source) {
   quiet();
   const fence = await loadFence(),
-    summary = JSON.parse(await readFile(join(folder, 'summary.json'), 'utf8'));
-  const log = await readFile(join(folder, 'match-checks.jsonl'), 'utf8');
+    summary = JSON.parse(await readFile(join(source, 'summary.json'), 'utf8'));
+  const log = await readFile(join(source, 'match-checks.jsonl'), 'utf8');
   const checks = log
     .trim()
     .split('\n')
@@ -289,12 +290,12 @@ async function auditManifests() {
   for (const char of targets) {
     const name = names[char],
       file = name.toLowerCase() + '.json',
-      bytes = await readFile(join(folder, file));
+      bytes = await readFile(join(source, file));
     const { replays } = JSON.parse(bytes),
       seen = new Set(),
       counts = Array(20).fill(0);
     for (const item of replays) {
-      const row = { ...item, file: resolve(folder, item.file) };
+      const row = { ...item, file: resolve(source, item.file) };
       assert.ok(!excluded(row, fence) && !seen.has(row.sha256));
       assert.ok(
         row.id === 'classic-' + row.sha256 &&
@@ -316,14 +317,14 @@ async function auditManifests() {
       duplicateRows: 0,
     });
   }
-  const reserveBytes = await readFile(join(folder, 'youmu-remilia-reserve.json')).catch((error) => {
+  const reserveBytes = await readFile(join(source, 'youmu-remilia-reserve.json')).catch((error) => {
     if (error.code !== 'ENOENT') throw error;
   });
   if (reserveBytes) {
     const reserve = JSON.parse(reserveBytes),
       seen = new Set();
     for (const item of reserve.replays) {
-      const row = { ...item, file: resolve(folder, item.file) };
+      const row = { ...item, file: resolve(source, item.file) };
       assert.ok(
         !seen.has(row.sha256) &&
           !excluded(row, fence) &&
@@ -367,6 +368,9 @@ if (!isMainThread) {
   if (process.argv.includes('--remilia-reserve')) await curate(true);
   else {
     if (!process.argv.includes('--audit')) await curate();
-    await auditManifests();
+    const source = existsSync(join(folder, 'match-checks.jsonl'))
+      ? folder
+      : join(root, 'benchmarks/manifests/v5-2-master-manifests');
+    await auditManifests(source);
   }
 }

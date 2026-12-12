@@ -1,11 +1,12 @@
 // V5 系列历史评测任务入口。
 // 构建 V5 与 V5.1 计划，处理整场对局、行为审计和留出基准。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { access, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { constants, getPriority, setPriority } from 'node:os';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
@@ -18,7 +19,7 @@ export const archive = root + 'ppo-macro-v4-4-evaluation/summary.json';
 const v43Archive = root + 'ppo-macro-v4-3-evaluation/';
 const humanArchive = root + 'generic-macro-rivals-v3_1/v3_1-human-bo3/';
 const modelDir = 'output/ml-models/';
-const model = (name) => modelDir + name + '.json';
+const model = (name) => inferenceModelPath(name);
 export const checkpoints = {
   'v43-final': { path: model('youmu_ppo_macro_v4_3_final'), update: 360 },
   'v44-final': { path: model('youmu_ppo_macro_v4_4_final'), update: 480 },
@@ -404,8 +405,8 @@ async function heldOut(kind, checkpointPins, variant) {
         : {
             paths,
             out: base,
-            baselinePath: resolve(root + 'pressure-benchmark-baseline.json'),
-            humanBandsPath: resolve(root + 'human-elo-pressure-bands.json'),
+            baselinePath: resolve('benchmarks/held-out/pressure-benchmark-baseline.json'),
+            humanBandsPath: resolve('benchmarks/baselines/human-elo-pressure-bands.json'),
           },
     );
     report = await read(base + '.json');
@@ -423,7 +424,7 @@ async function heldOut(kind, checkpointPins, variant) {
   }
   assert.equal(report.snapshots.length, { pressure: 80, combo: 60, 'tech-catch': 40 }[kind]);
   for (const [i, id] of selected.entries()) {
-    assert.equal(report.models[i].model, checkpointPins[id].path.slice(modelDir.length, -5));
+    assert.equal(report.models[i].model, basename(checkpointPins[id].path, '.json'));
     report.models[i].sha256 = await hash(paths[i]);
     assert.equal(report.models[i].sha256, checkpointPins[id].sha256);
   }

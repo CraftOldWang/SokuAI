@@ -157,7 +157,7 @@ export async function report({ manifest, root, cache, out }) {
   const branches = await verify(perspectives, manifest, root, data);
   const result = {
     schema: 1,
-    manifest: 'output/external-replays/soku-top10-high/manifest.json',
+    manifest: 'data/web-collect-rep/soku-top10-high/manifest.json',
     characters: manifest.top10,
     contextKey: 'opponent/zone/guardStance/myonDistance/2Ccover/A -> B counts',
     frameConvention:

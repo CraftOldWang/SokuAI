@@ -1,5 +1,6 @@
 // V4.2 整场实战评测入口。
 // 沿用旧版对手配置，按检查点、套件和种子保存批次。
+import { inferenceModelPath } from '../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
@@ -9,7 +10,7 @@ const { mainstreamDeck } = await import('../ml/youmu-decks.mjs');
 
 export const root = 'output/analysis';
 export const directory = root + '/ppo-macro-v4-2-combat';
-export const modelOf = (id) => 'output/ml-models/' + id + '.json';
+export const modelOf = (id) => inferenceModelPath(id);
 export const rivals = {
   'sakuya-final': ['sakuya_ppo_macro_v1_final', 2],
   'remilia-best': ['remilia_ppo_macro_v1_best', 6],

@@ -70,7 +70,7 @@ export async function withWorkers(run, count = 4, entry = workerEntry) {
 if (!isMainThread && workerData?.coachWorker) {
   const { analyzeReplay, analyzeBO3 } = await import('./combat-metrics.mjs');
   const { dataFor } = await import('../forensic-v4-3.mjs');
-  const { parseReplayBinary } = await import('../../ml/export-dataset.mjs');
+  const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
   const { loadFence, safeRead, json } = await import('./replay-selection.mjs');
   let fence;
   parentPort.on('message', async (t) => {

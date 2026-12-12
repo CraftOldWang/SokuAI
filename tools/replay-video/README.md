@@ -11,13 +11,13 @@ npm ci --prefix tools/replay-video
 转单个回放：
 
 ```powershell
-node tools/replay-video/convert.mjs "output/replays/36_ppo_macro_v4_2_vs_remilia_macro_v1_final_bo3_deck20.rep"
+node tools/replay-video/convert.mjs "showcases/36_ppo_macro_v4_2_vs_remilia_macro_v1_final_bo3_deck20.rep"
 ```
 
 批量转目录里直接包含的所有 `.rep`：
 
 ```powershell
-node tools/replay-video/convert.mjs "output/replays"
+node tools/replay-video/convert.mjs "showcases"
 ```
 
 视频默认输出到项目的 `output/videos`，保留回放的文件名。再次运行时跳过已有的同名 MP4。单份回放失败时，目录模式会继续处理其他文件，并在最后返回非零退出码。

@@ -1,4 +1,5 @@
 // 链路五 · 从模拟种子中筛选蕾米莉亚 22B 专项局面，将可复演的样本加入专项池。
+import { inferenceModelPath } from '../../ml/model-paths.mjs';
 import assert from 'node:assert/strict';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -19,7 +20,7 @@ import { unpack, verifyOverlap } from '../combo/extract-combo-snapshots.mjs';
 import { pack } from '../pressure/training-snapshot-pool.mjs';
 
 const models = ['youmu_ppo_macro_v4_2_final', 'remilia_ppo_macro_v1_final'];
-const paths = models.map((name) => resolve(output, `../ml-models/${name}.json`));
+const paths = models.map((name) => resolve(output, '../..', inferenceModelPath(name)));
 const args = {
   mode: 'full-match',
   deck: 'auto',

@@ -11,11 +11,11 @@ import {
   stepper,
 } from './pressure/pressure-engine.mjs';
 import { eligibleSides } from './pressure/eval-human-elo-bands.mjs';
-import { parseReplayBinary } from '../ml/export-dataset.mjs';
+import { parseReplayBinary } from '../ml/replay-io.mjs';
 import { spiritObserver, spiritSummary } from '../ml/spirit-economy.mjs';
 
 const output = fileURLToPath(new URL('../output/', import.meta.url));
-const corpus = resolve(output, 'external-replays/soku-elo-tiers');
+const corpus = resolve(output, '../data/web-collect-rep/soku-elo-tiers');
 const manifest = JSON.parse(await readFile(resolve(corpus, 'manifest.json'), 'utf8'));
 const data = await loadMatchData(ids);
 const rows = [],
@@ -66,7 +66,7 @@ for (const elo of [1800, 2000, 2300, 2500]) {
   );
 }
 summarize('Human all', rows);
-const files = await readdir(resolve(output, 'replays'));
+const files = await readdir(resolve(output, '../showcases'));
 for (const id of [15, 17, 19, 20, 21, 22]) {
   const found = files.filter((f) => f.startsWith(id + '_') && f.endsWith('.rep'));
   assert.equal(found.length, 1);
@@ -74,7 +74,7 @@ for (const id of [15, 17, 19, 20, 21, 22]) {
   measure(
     group,
     found[0],
-    parseReplayBinary(await readFile(resolve(output, 'replays', found[0]))),
+    parseReplayBinary(await readFile(resolve(output, '../showcases', found[0]))),
     [0],
   );
   summarize(group, rows.slice(-1));

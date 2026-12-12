@@ -1,4 +1,5 @@
 // 链路五 · 为 V5.2 教练校准选择妖梦人类录像，回放后汇总指标并记录各对手样本的来源。
+import { resolveReplayPath } from '../../ml/replay-io.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -48,7 +49,7 @@ async function select() {
       }),
     )
   ).flat();
-  const demo = await read(pathTo('cleista-demos-v5-2/youmu/routes.json')),
+  const demo = await read(join(root, 'benchmarks/demos/cleista-demos-v5-2/youmu/routes.json')),
     grpo = await read(pathTo('grpo-snapshots-v5-2.json'));
   const sources = [
     ...train.map((r) => [r.id, r.sha256, r.set]),
@@ -70,7 +71,7 @@ async function select() {
     byOpponent[r.characters[1 - side]].push({
       ...r,
       side,
-      file: resolve(dirname(resolve(root, proof.master.source)), r.file),
+      file: resolveReplayPath(dirname(resolve(root, proof.master.source)), r.file),
       rank: sha('round2-human-gates/' + r.sha256),
     });
   }
@@ -111,7 +112,7 @@ async function select() {
 async function play(rows) {
   const { analyzeReplay } = await import('./combat-metrics.mjs');
   const { dataFor } = await import('../forensic-v4-3.mjs');
-  const { parseReplayBinary } = await import('../../ml/export-dataset.mjs');
+  const { parseReplayBinary } = await import('../../ml/replay-io.mjs');
   const { group } = await import('./v52-report.mjs');
   const rates = [];
   for (const r of rows) {

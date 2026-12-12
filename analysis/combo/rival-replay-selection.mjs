@@ -1,4 +1,5 @@
 // 链路六 · 从多个高手录像清单筛选指定角色的合格视角，生成对手清单并复核训练来源。
+import { resolveReplayPath } from '../../ml/replay-io.mjs';
 import assert from 'node:assert/strict';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
@@ -24,7 +25,7 @@ export async function readRivalHoldouts() {
   const pressure = await readSplit();
   assert.equal(pressure.sets.size, 14);
   assert.equal(pressure.ids.size, 27);
-  const combo = await readJson(resolve(output, 'combo-benchmark-baseline.json')).catch((error) => {
+  const combo = await readJson(resolve(output, '../../benchmarks/held-out/combo-benchmark-baseline.json')).catch((error) => {
     if (error.code !== 'ENOENT') throw error;
     return { heldSets: [], heldReplays: [], snapshots: [] };
   });
@@ -129,7 +130,7 @@ export async function readRivalSelection(path, charId) {
     const identity = (row) => [row.set, row.characters, row.ratings, row.bytes, row.verified];
     assert.ok(original, row.id);
     assert.deepEqual(identity(row), identity(original), row.id);
-    const file = resolve(dirname(path), row.file);
+    const file = resolveReplayPath(dirname(path), row.file);
     assert.equal(file, resolve(dirname(sourcePath(row.source)), original.file));
     if (overlaps(row)) continue;
     assert.equal((await stat(file)).size, row.bytes, row.id);

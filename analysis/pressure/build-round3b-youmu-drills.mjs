@@ -12,7 +12,7 @@ const { verifySnapshotDecks } = await import('../../ml/youmu-decks.mjs');
 const auditRoot = 'output/analysis/v3-4-normal-rivals';
 const output = 'output/analysis/v5-3-youmu';
 const catalog = JSON.parse(
-  await readFile('output/analysis/v5-2-youmu/deck-audit.json'),
+  await readFile('benchmarks/manifests/deck-audit.json'),
 ).modernDecks;
 const chars = { reimu: 0, sakuya: 2, remilia: 6, yuyuko: 7, iku: 13 };
 const data = await loadMatchData([5, ...Object.values(chars)]);

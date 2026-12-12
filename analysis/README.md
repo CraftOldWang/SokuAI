@@ -17,4 +17,4 @@
 - 根目录的 `run-v*`、`forensic-v*`、`report-v*` 分别用于运行特定版本的实验、追查对局细节和生成报告。复现某一版时再看对应文件。
 - 本地的 `coach/` 对比模型与真人的对战行为。`build-master-*`、`train-round3b.py` 等是特定训练实验的入口。
 - `cleista-readable/`、`wakaru-*/`、`.wakaru-tools/` 保存早期研究网页播放器的代码副本和工具。`headless/` 与 `rep-ml/` 是早期无画面运行和录像学习实验。当前对局入口在 [battle/environment.mjs](../battle/environment.mjs)。
-- 本地文件比公开仓库多。例如 `combo/held-out-replays.json` 是留作评测的录像清单，BC 训练会读取它。
+- 本地文件比公开仓库多。例如 `benchmarks/held-out/held-out-replays.json` 是留作评测的录像清单，BC 训练会读取它。

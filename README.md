@@ -19,7 +19,8 @@
 
 - `battle/` 除公开的战斗接口外，还需配套的运行时模块，例如 `game-rules.mjs`。无画面对局在这里推进。
 - `vendor/` 保存外部依赖和本地适配代码。`cleista-web/` 提供招式、卡牌数据和网页播放器，`god-ai/` 提供脚本对手。无画面训练也会读取其中的战斗数据。
-- `output/` 保存训练数据、权重、对战录像和报告。`analysis/` 里的脚本把结果写入 `output/analysis/`，其中的局面快照等文件还会被训练读取。
+- `data/` 保存原始录像，`benchmarks/` 保存冻结评测输入，`models/` 保存七个核心模型，`showcases/` 保存展示录像。
+- `output/` 保存新生成的训练数据和报告。`analysis/` 里的脚本把结果写入 `output/analysis/`，其中的局面快照等文件还会被训练读取。
 
 公开仓库只包含部分源码。运行时、资源和录像的准备步骤见[训练指南](docs/TRAINING.md)。
 
