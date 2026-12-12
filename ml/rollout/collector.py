@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from time import perf_counter
 from dataclasses import dataclass
 
 import torch
@@ -14,6 +15,7 @@ from torch import Tensor
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink, NoopMetricSink
 from ml.networks import Policy
+from ml.sampling import EpisodeSpec
 
 from .staging import stage
 from .transitions import Observation, TransitionBatch
@@ -40,6 +42,7 @@ class RolloutCollector:
         micro_batch: int = 64,
         sink: MetricSink | None = None,
         timer: CudaEventTimer | None = None,
+        refill: Callable[[], EpisodeSpec] | None = None,
     ):
         """检查分片独占工作进程及客户端布局与循环约定。gamma 是逐帧折扣，micro_batch 限制单次推理行数。"""
         if (
@@ -57,6 +60,7 @@ class RolloutCollector:
                 or model.encoder.semantics != s.worker.semantics
             ):
                 raise ValueError("Worker model mismatch")
+        self.refill = refill
         self.model = model
         self.shards = shards
         self.gamma = gamma
@@ -74,6 +78,9 @@ class RolloutCollector:
         """
         if steps < 1:
             raise ValueError("Expected positive rollout length")
+        started = perf_counter()
+        frames = wins = losses = completed = 0
+        sim_ms = dealt = taken = 0.0
         device = self.hidden.device
         history: dict[str, list[Tensor]] = {}
         finals: list[Observation | None] = []
@@ -107,6 +114,7 @@ class RolloutCollector:
                             batch.dense,
                             batch.tokens,
                             hidden,
+                            forced=torch.tensor([o.forced for o in obs], device=device),
                             macro_mask=batch.macro_mask,
                             delay_mask=batch.delay_mask,
                             sample=True,
@@ -136,6 +144,21 @@ class RolloutCollector:
                 for row in reply:
                     row.validate(self.gamma)
                     shard.observations[row.env_id] = row.observation
+                if isinstance(shard.worker, WorkerClient):
+                    stats = shard.worker.telemetry
+                    assert stats is not None
+                    sim_ms += stats.sim_ms
+                    completed += stats.episodes_completed
+                    wins += stats.wins
+                    losses += stats.losses
+                    dealt += stats.mean_damage_dealt * stats.episodes_completed
+                    taken += stats.mean_damage_taken * stats.episodes_completed
+                    if self.refill:
+                        resets_needed = {
+                            r.env_id: self.refill() for r in reply if r.terminated or r.truncated
+                        }
+                        if resets_needed:
+                            shard.observations.update(shard.worker.reset(resets_needed))
                 rows.extend(reply)
             for name in ("reward", "discount", "duration_frames", "terminated", "truncated"):
                 dtype = (
@@ -160,7 +183,9 @@ class RolloutCollector:
             terminated = history["terminated"][-1]
             add("next_value", self.model.value_head(x).squeeze(-1).masked_fill(terminated, 0))
             self.hidden = state.masked_fill((terminated | history["truncated"][-1])[:, None], 0)
-            self.sink.increment("rollout.frames", sum(r.duration_frames for r in rows))
+            count = sum(r.duration_frames for r in rows)
+            frames += count
+            self.sink.increment("rollout.frames", count)
             for reading in self.timer.poll_ready():
                 self.sink.observe("rollout.cuda_ms", reading)
 
@@ -175,6 +200,21 @@ class RolloutCollector:
         self.sink.increment("rollout.decisions", steps * len(self.hidden))
         for reading in self.timer.flush(synchronize=True):
             self.sink.observe("rollout.cuda_ms", reading)
+        elapsed = perf_counter() - started
+        metrics = {
+            "rollout_ms": elapsed * 1000,
+            "worker_sim_ms": sim_ms,
+            "fps": frames / max(elapsed, 1e-9),
+            "episodes_completed": float(completed),
+            "wins": float(wins),
+            "losses": float(losses),
+            "win_rate": wins / max(1, wins + losses),
+            "mean_damage_dealt": dealt / max(1, completed),
+            "mean_damage_taken": taken / max(1, completed),
+            "mean_reward": float(flat("reward").mean()),
+        }
+        for key, value in metrics.items():
+            self.sink.observe("rollout." + key, value)
         self.sink.flush()
         return TransitionBatch(
             scalar("reward"),
@@ -193,4 +233,5 @@ class RolloutCollector:
             scalar("next_value"),
             flat("macro_mask") if "macro_mask" in history else None,
             flat("delay_mask") if "delay_mask" in history else None,
+            metrics,
         )

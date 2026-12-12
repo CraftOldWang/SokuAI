@@ -22,6 +22,7 @@ JsonValue: TypeAlias = (
 @dataclass(frozen=True, slots=True)
 class ActionContract:
     """固定宏动作编号、结果码、按键保持节奏和延迟档位，策略输出按表中顺序解释。"""
+
     schemaVersion: Literal[1]
     macroNames: tuple[str, ...]
     outcomeCodes: Mapping[str, int]
@@ -32,6 +33,7 @@ class ActionContract:
 
 class DenseBlockSpec(TypedDict):
     """用 width 指定连续特征占用的 float32 列数，可附带离散字段名。"""
+
     kind: Literal["dense"]
     dtype: Literal["float32"]
     width: int
@@ -40,6 +42,7 @@ class DenseBlockSpec(TypedDict):
 
 class TokenBlockSpec(TypedDict):
     """按 tokens 列出的顺序存放 int32 编号，供编码器查嵌入表。"""
+
     kind: Literal["tokens"]
     dtype: Literal["int32"]
     tokens: list[str]
@@ -47,6 +50,7 @@ class TokenBlockSpec(TypedDict):
 
 class ValidityMaskSpec(TypedDict):
     """用一个字节区分有效实体（1）和空槽（0），避免把全零特征误当作空槽。"""
+
     dtype: Literal["uint8"]
     valid: Literal[1]
     invalid: Literal[0]
@@ -54,6 +58,7 @@ class ValidityMaskSpec(TypedDict):
 
 class EntitySlotSpec(TypedDict):
     """为同类实体预留 capacity 个槽，每槽包含数值、离散编号和有效位。"""
+
     kind: Literal["entities"]
     capacity: int
     dense: DenseBlockSpec
@@ -69,6 +74,7 @@ BlockSpec: TypeAlias = DenseBlockSpec | TokenBlockSpec | EntitySlotSpec
 @dataclass(frozen=True, slots=True)
 class ObservationContract:
     """描述可选观测块及其布局，模型配方从 blocks 中按名称选取输入。"""
+
     schemaVersion: Literal[1]
     layout: str
     blocks: Mapping[str, BlockSpec]
@@ -76,6 +82,7 @@ class ObservationContract:
 
 class RecurrentSemantics(TypedDict):
     """约定换回合时是否清零隐藏状态，以及强制动作期间是否继续更新记忆。"""
+
     resetOnRound: bool
     observeForcedSpan: bool
 
@@ -86,6 +93,7 @@ Observation = TypeVar("Observation")
 @dataclass(frozen=True, slots=True)
 class SemiMdpTransition(Generic[Observation]):
     """记录一次决策跨过的帧数和奖励。非终止时按 gamma^帧数折扣，截断时用末观测估值。"""
+
     reward: float
     durationFrames: int
     discount: float
@@ -101,20 +109,27 @@ WireEncoding: TypeAlias = Literal[
     "bool",
     "sha256",
     "string-list",
-    "actions",
-    "transitions",
+    "(envId:u32,bytes:u32,EpisodeSpec:utf8-json)[]",
+    "(envId:u32,decisionPayload)[]",
+    "(envId:u32,macroId:u16,delayBucket:u16)[]",
+    "(envId:u32,decisionPayload,semiMdpTransition)[]",
+    "observation",
+    "bool[55]",
+    "uint8[55]:bits0-5",
     "optional-observation",
 ]
 
 
 class WireField(TypedDict):
     """将字段名对应到线上编码，供双方按协议顺序解释字节。"""
+
     name: str
     encoding: WireEncoding
 
 
 class PacketSpec(TypedDict):
     """规定包的编号、允许的传输方向和负载字段顺序。"""
+
     id: int
     direction: Literal["bidirectional", "collector-to-worker", "worker-to-collector"]
     fields: list[WireField]
@@ -123,7 +138,9 @@ class PacketSpec(TypedDict):
 @dataclass(frozen=True, slots=True)
 class WorkerProtocolContract:
     """汇总小端包头、握手规则、循环状态约定和每次决策的转移格式。"""
-    schemaVersion: Literal[1]
+
+    schemaVersion: Literal[2]
+    decisionPayload: tuple[WireField, ...]
     byteOrder: Literal["little-endian"]
     header: tuple[WireField, ...]
     packets: Mapping[str, PacketSpec]
@@ -134,15 +151,15 @@ class WorkerProtocolContract:
 Contract: TypeAlias = ActionContract | ObservationContract | WorkerProtocolContract
 
 
-def _read_contract(filename: str) -> dict[str, object]:
-    """从契约目录读取 JSON 对象，仅接受整数版本号 1。"""
+def _read_contract(filename: str, expected: int = 1) -> dict[str, object]:
+    """从契约目录读取 JSON 对象，仅接受指定的整数版本号。"""
     document: object = json.loads(Path(__file__).with_name(filename).read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError(f"{filename} must contain a JSON object")
     document = cast(dict[str, object], document)
     version = document.get("schemaVersion")
-    if type(version) is not int or version != 1:
-        raise ValueError(f"{filename} has an unsupported schemaVersion. Expected 1.")
+    if type(version) is not int or version != expected:
+        raise ValueError(f"{filename} has an unsupported schemaVersion. Expected {expected}.")
     return document
 
 
@@ -171,9 +188,10 @@ def load_observation_contract() -> ObservationContract:
 
 def load_worker_protocol_contract() -> WorkerProtocolContract:
     """读取 worker-protocol.json，将包头和转移字段按协议顺序保存为元组。"""
-    document = _read_contract("worker-protocol.json")
+    document = _read_contract("worker-protocol.json", 2)
     return WorkerProtocolContract(
-        schemaVersion=1,
+        schemaVersion=2,
+        decisionPayload=tuple(cast(list[WireField], document["decisionPayload"])),
         byteOrder=cast(Literal["little-endian"], document["byteOrder"]),
         header=tuple(cast(list[WireField], document["header"])),
         packets=cast(dict[str, PacketSpec], document["packets"]),

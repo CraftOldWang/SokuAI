@@ -11,12 +11,13 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink
-from ml.networks import Policy, PolicyOutput
+from ml.networks import Policy
 from ml.rollout import RolloutCollector, Shard, TransitionBatch
 from ml.sampling import EpisodeSpec
 from ml.train.curricula import BalancedCurriculum, Curriculum
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
+from ml.train.objective import clipped_objective
 
 
 def gae(batch: TransitionBatch, lam: float) -> tuple[Tensor, Tensor]:
@@ -39,18 +40,28 @@ def ppo_loss(
     model: Policy, batch: TransitionBatch, advantage: Tensor, returns: Tensor, clip: float
 ) -> Tensor:
     """用采集时的记忆与掩码重算动作概率，取裁剪前后较小的策略目标取负，再加一半价值均方误差。"""
-    output: PolicyOutput = model(
-        batch.dense,
-        batch.tokens,
-        batch.hidden,
-        macro=batch.macro,
-        macro_mask=batch.macro_mask,
-        delay_mask=batch.delay_mask,
-        auxiliary=False,
+    return clipped_objective(model, batch, advantage, clip, returns=returns)["loss"]
+
+
+def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int) -> None:
+    """固定本批优势与价值目标，复用优化器多轮训练。"""
+    r = run.recipe
+    advantage, returns = gae(batch, r.gaeLambda)
+    run.update(
+        lambda: clipped_objective(
+            run.model,
+            batch,
+            advantage,
+            r.clip,
+            returns=returns,
+            anchor=run.anchor,
+            value_coef=r.valueCoef,
+            entropy_coef=r.entropyCoef,
+            kl_coef=r.klCoef,
+        ),
+        epochs=epochs,
+        rollout=batch.metrics,
     )
-    ratio = (output.log_prob(batch.delay) - batch.log_prob).exp()
-    actor = -torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage).mean()
-    return actor + 0.5 * (output.value - returns).square().mean()
 
 
 def train(
@@ -73,8 +84,8 @@ def train(
     collector = RolloutCollector(
         run.model, shards, recipe.gamma, micro_batch=recipe.batchSize, sink=run.sink
     )
-    batch = collector.collect(steps)
-    advantage, returns = gae(batch, recipe.gaeLambda)
-    for _ in range(epochs):
-        run.update(lambda: ppo_loss(run.model, batch, advantage, returns, recipe.clip))
+    for _ in range(recipe.updates):
+        batch = collector.collect(steps)
+        for _ in range(epochs):
+            optimize(run, batch, 1)
     return run.finish()

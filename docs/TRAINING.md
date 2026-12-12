@@ -27,21 +27,18 @@ npm ci
 node ml/datasets/export-macro-dataset.ts --feature-version 4 --workers 1 --replays output/tutorial/replays --out output/tutorial/data
 ```
 
-在仓库根目录运行以下 Python 代码。BC 根据宏动作标签做监督学习。
+默认观测块为 `self,environment,actions`。导出时可追加 `--blocks self,environment,actions,projectiles`，配方 `blockIds` 可按任意顺序选取已导出的块。BC 按录像组划分训练和验证样本，同一组的回合和视角始终在一起。仅一个组时全用于训练。用 `BCDataset.load(path, split="val", seed=7)` 读取验证组。
 
-```python
-from pathlib import Path
-from ml.datasets import BCDataset
-from ml.networks import export_weights
-from ml.train import bc
-from ml.train.recipes import starter
-
-root = Path("output/tutorial")
-policy = bc.train(starter("bc"), root / "bc", BCDataset.load(root / "data"))
-export_weights(policy, root / "bc/actor.json")
+```sh
+python -m ml.train.cli --recipe ml/train/recipes/youmu_bc_v1.json --out output/tutorial/bc --override datasetPath=output/tutorial/data --override device=cpu --override updates=100
+python -m ml.train.cli --recipe ml/train/recipes/youmu_ppo_v1.json --out output/tutorial/ppo --init-weights output/tutorial/bc/checkpoint.pt --override klCoef=0.02 --override updates=100 --quiet
+python -m ml.train.cli --recipe output/tutorial/ppo/recipe.snapshot.json --out output/tutorial/ppo --resume output/tutorial/ppo/checkpoint.pt --override updates=50 --quiet
+python -m ml.train.cli --recipe ml/train/recipes/youmu_grpo_v1.json --out output/tutorial/grpo --init-weights output/tutorial/bc/checkpoint.pt --override updates=20 --override workers=2 --override envsPerWorker=2 --override groupSize=4
 ```
 
-`ml/train/recipes/` 提供 BC、PPO 和 GRPO 的起始配方。`optimizer` 接受 `adamw`（默认）和 `sgd`。每次运行写入配方快照、更新日志、最新报告和模型检查点。检查点保存模型参数，重新启动训练会新建优化器。
+每次调用新增 `updates` 次更新。BC 每次抽取一个最多 `batchSize` 条有效标签的窗口，在线算法每个环境采集 `stepsPerUpdate` 次决策。每批训练 `epochs` 轮。GRPO 的环境总数须为 `groupSize` 的整数倍。默认 `device=auto` 优先使用 CUDA，可指定 `cpu` 或 `cuda`。`--quiet` 降低进程优先级，最多使用 2 个计算线程、4 个工作进程和 65% 显存，每次更新后默认休息 150 毫秒，可用 `quietCooldownMs` 调整。
+
+`--init-weights` 加载相同网络结构的权重，`klCoef` 大于零时在线训练以起始策略为冻结参考。每隔 `saveEvery` 次更新及结束时写入 `checkpoint.pt` 和 `actor.json`。`--resume` 恢复相同算法的权重、AdamW 或 SGD 状态、更新编号和冻结参考，重新开局。看板读取 `updates.jsonl` 和 `metrics.jsonl`。胜率按已决出胜负的比赛计算，尚无结果时显示 0，可同时查看 wins 和 losses。
 
 ```sh
 python -m dashboard.render --metrics output/tutorial/bc/updates.jsonl --out output/tutorial/bc.html
@@ -53,6 +50,8 @@ node tools/export-replay.ts --model output/tutorial/bc/actor.json --seed 1 --ver
 实时看板会持续运行，可单独在另一个终端打开。每个实验目录下的 `metrics.jsonl`、`eval.json`、`coach.json`（或 `coach-diagnosis.json`）和 `benchmarks.json` 会自动载入。离线导出时用 `--additional-metrics` 追加其他实验目录。视频转换的依赖见[工具说明](../tools/replay-video/README.md)。
 
 ## PPO 与 GRPO
+
+在配方中用 `opponentMix` 设置 `lua`、`scripted` 或 `selfplay` 的权重。`selfplay` 默认加载起始或最近保存的策略，配置 `frozenOpponents` 后从指定的 actor JSON 路径列表中抽取。可用 `snapshotPoolPath` 指定通过来源检查的训练快照池，工作进程按种子抽取起点，显式 `EpisodeSpec.anchor` 使用池内行号。
 
 `ml.train.ppo.train` 接收根据 `EpisodeSpec` 重置环境的函数。`ml.train.grpo.train` 接收按同一初始局面和分支编号创建独立环境的函数。组内折扣回报只更新策略。可运行 `python -m pytest -q tests/training/` 检查采样、截断和价值头隔离。
 

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from torch import Tensor
 
@@ -14,17 +14,20 @@ from torch import Tensor
 @dataclass(frozen=True)
 class Observation:
     """一个环境的决策输入，含实体有效位、合法宏动作、各动作的延迟位集及回合起点标志。"""
+
     dense: tuple[float, ...]
     tokens: tuple[int, ...] = ()
     validity: tuple[int, ...] = ()
     macro_mask: tuple[int, ...] = ()
     delay_mask: tuple[int, ...] = ()
     round_start: bool = False
+    forced: bool = False
 
 
 @dataclass(frozen=True)
 class Transition:
     """记录一次跨帧决策的结果。observation 供下一步使用，final_obs 保留自动重置前的末状态。"""
+
     env_id: int
     observation: Observation
     reward: float
@@ -82,3 +85,4 @@ class TransitionBatch:
     next_value: Tensor
     macro_mask: Tensor | None
     delay_mask: Tensor | None
+    metrics: dict[str, float] = field(default_factory=dict)

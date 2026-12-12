@@ -11,13 +11,14 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink
-from ml.networks import Policy, PolicyOutput
+from ml.networks import Policy
 from ml.rollout import Shard, TransitionBatch
 from ml.rollout.grouped import GroupedRolloutCollector
 from ml.sampling import EpisodeSpec
 from ml.train.curricula import BalancedCurriculum, Curriculum
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
+from ml.train.objective import clipped_objective
 
 
 def group_advantages(returns: Tensor, group_size: int) -> Tensor:
@@ -30,7 +31,7 @@ def group_advantages(returns: Tensor, group_size: int) -> Tensor:
     ).reshape_as(returns)
 
 
-def grpo_loss(model: Policy, batch: TransitionBatch, group_size: int, clip: float) -> Tensor:
+def targets(batch: TransitionBatch, group_size: int) -> tuple[Tensor, Tensor]:
     """每条分支只累计到首次终止或截断，包含结束步奖励，排除自动重置后的轨迹。
 
     将组内优势用于裁剪新旧策略概率比，先按各分支有效步数平均，再对分支求均值。
@@ -42,18 +43,33 @@ def grpo_loss(model: Policy, batch: TransitionBatch, group_size: int, clip: floa
     discounts = torch.cat((torch.ones_like(batch.discount[:1]), batch.discount[:-1])).cumprod(0)
     scores = (batch.reward * discounts * valid).sum(0)
     advantage = group_advantages(scores, group_size)
-    output: PolicyOutput = model(
-        batch.dense,
-        batch.tokens,
-        batch.hidden,
-        macro=batch.macro,
-        macro_mask=batch.macro_mask,
-        delay_mask=batch.delay_mask,
-        auxiliary=False,
+    weights = valid / valid.sum(0)
+    return advantage.expand_as(valid).flatten(), weights.flatten()
+
+
+def grpo_loss(model: Policy, batch: TransitionBatch, group_size: int, clip: float) -> Tensor:
+    advantage, weights = targets(batch, group_size)
+    return clipped_objective(model, batch, advantage, clip, weights=weights)["loss"]
+
+
+def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int) -> None:
+    """按组归一化回报，保持价值头独立。"""
+    r = run.recipe
+    advantage, weights = targets(batch, r.groupSize)
+    run.update(
+        lambda: clipped_objective(
+            run.model,
+            batch,
+            advantage,
+            r.clip,
+            weights=weights,
+            anchor=run.anchor,
+            entropy_coef=r.entropyCoef,
+            kl_coef=r.klCoef,
+        ),
+        epochs=epochs,
+        rollout=batch.metrics,
     )
-    ratio = (output.log_prob(batch.delay) - batch.log_prob).exp().view_as(valid)
-    objective = torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage)
-    return -((objective * valid).sum(0) / valid.sum(0)).mean()
 
 
 def train(
@@ -71,11 +87,12 @@ def train(
 ) -> Policy:
     """选取 groups 个起点，用 branch 为每个起点创建 groupSize 个分支，采集 steps 步后复用该批训练 epochs 轮。"""
     run = TrainingRun("grpo", recipe, run_dir, model, sink, timer)
-    anchors = (curriculum or BalancedCurriculum(recipe)).schedule(groups).take(groups)
+    schedule = curriculum or BalancedCurriculum(recipe)
     collector = GroupedRolloutCollector(
         run.model, branch, recipe.gamma, recipe.groupSize, sink=run.sink
     )
-    batch = collector.collect(anchors, steps)
-    for _ in range(epochs):
-        run.update(lambda: grpo_loss(run.model, batch, recipe.groupSize, recipe.clip))
+    for _ in range(recipe.updates):
+        batch = collector.collect(schedule.schedule(groups).take(groups), steps)
+        for _ in range(epochs):
+            optimize(run, batch, 1)
     return run.finish()

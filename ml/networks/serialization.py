@@ -52,9 +52,11 @@ def metadata(model: Policy) -> dict[str, Any]:
     }
 
 
-def save_checkpoint(model: Policy, path: Path) -> None:
-    """将策略的完整参数和元数据写入 path，文件中不含优化器状态。"""
-    torch.save({**metadata(model), "weights": model.state_dict()}, path)
+def save_checkpoint(model: Policy, path: Path, **training: object) -> None:
+    """原子写入完整参数、模型元数据和可选的续训状态。"""
+    temp = path.with_suffix(".pt.tmp")
+    torch.save({**training, **metadata(model), "weights": model.state_dict()}, temp)
+    temp.replace(path)
 
 
 def load_checkpoint(
@@ -64,7 +66,13 @@ def load_checkpoint(
 
     传入 model 时就地更新该实例，否则按保存的配方构建默认策略。
     """
-    data = torch.load(path, map_location="cpu", weights_only=True)
+    return restore_model(torch.load(path, map_location="cpu", weights_only=True), model, semantics)
+
+
+def restore_model(
+    data: dict[str, Any], model: Policy | None = None, semantics: RecurrentSemantics | None = None
+) -> Policy:
+    """校验并恢复已经读入内存的模型，续训时复用同一份检查点。"""
     if data.get("fingerprints") != fingerprints():
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]

@@ -51,6 +51,8 @@ export interface Decision {
   readonly round: number;
   /** 为真时，消费这次决策前应按约定重置循环记忆。 */
   readonly resetRecurrent: boolean;
+  readonly forced?: boolean;
+  readonly roundReset?: boolean;
 }
 /** 让策略在无需选动作的帧也能按约定更新记忆。 */
 export interface RecurrentObserver {
@@ -74,6 +76,7 @@ export class MacroController {
   #executor!: MacroExecutor;
   #round?: number;
   #pendingReset = true;
+  #roundChanged = true;
   #view?: FrameView;
   #decision?: Decision;
   /** 绑定本方和特征布局，并通知观察器开始新的一局。 */
@@ -126,6 +129,7 @@ export class MacroController {
         this.#observer?.reset(this.semantics);
         this.#pendingReset = true;
       }
+      this.#roundChanged = true;
       this.#round = currentRound;
       this.#executor = this.#generic
         ? createGenericMacroExecutor(settings)
@@ -144,14 +148,32 @@ export class MacroController {
           frame,
           round: currentRound,
           resetRecurrent: this.#pendingReset,
+          roundReset: this.#roundChanged,
         };
         this.#pendingReset = false;
+        this.#roundChanged = false;
         this.#observer?.observe(observation, false);
         return this.#decision;
       }
     }
     if (this.semantics.observeForcedSpan && this.#observer)
       this.#observer.observe(this.observation(view), true);
+  }
+  /** 远端策略需要逐帧观察时，用唯一的占位动作标出执行器接管的帧。 */
+  forcedDecision(view: FrameView): Decision {
+    const mask = new Uint8Array(55);
+    mask[0] = 1;
+    const decision = {
+      observation: this.observation(view),
+      frame: view.frame,
+      round: view.currentRound,
+      masks: { macroMask: mask, delayMask: mask, legalMacroCount: 1, isCancelContext: false },
+      forced: true,
+      resetRecurrent: this.#pendingReset,
+      roundReset: this.#roundChanged,
+    };
+    this.#pendingReset = this.#roundChanged = false;
+    return decision;
   }
   /** 决策帧校验宏与延迟桶后启动执行，强制帧须省略 action。 */
   word(action?: MacroAction) {

@@ -86,6 +86,7 @@ if (process.argv[2] === 'worker') {
       delayBucket: 0,
     }).next;
   assert.notEqual(d.round, first);
+  assert.equal(d.roundReset, true);
   agent.step(last);
   assert.equal(d.resetRecurrent, semantics.resetOnRound);
   assert.deepEqual(

@@ -20,13 +20,13 @@ export async function singleStep(data: BattleData, spec: ResetSpec, opponent?: F
   const { layout } = env;
   const first = env.reset(spec);
   const worker = new WorkerRuntime(0, new Map([[1, env]]), layout);
-  worker.request(
+  await worker.request(
     encodePacket({ workerId: 0, requestId: 0, type: 'hello', hello: makeHello(layout) }, layout),
   );
   const macroId = first.masks.macroMask.findIndex(Boolean);
   const action = { envId: 1, macroId, delayBucket: 0 };
   const packet = decodePacket(
-    worker.request(
+    await worker.request(
       encodePacket({ workerId: 0, requestId: 1, type: 'step', actions: [action] }, layout),
     ),
     layout,

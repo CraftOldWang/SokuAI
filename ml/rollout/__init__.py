@@ -7,6 +7,7 @@ from .collector import RolloutCollector, Shard
 from .grouped import GroupedRolloutCollector
 from .transitions import Observation, Transition, TransitionBatch
 from .transport import BinaryTransport
+from .subprocess_transport import SubprocessBinaryTransport, SubprocessWorkerPool
 from .workers import WorkerClient
 
 __all__ = [
@@ -18,4 +19,6 @@ __all__ = [
     "Observation",
     "BinaryTransport",
     "WorkerClient",
+    "SubprocessBinaryTransport",
+    "SubprocessWorkerPool",
 ]

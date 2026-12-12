@@ -87,8 +87,13 @@ export type WireEncoding =
   | 'bool'
   | 'sha256'
   | 'string-list'
-  | 'actions'
-  | 'transitions'
+  | '(envId:u32,bytes:u32,EpisodeSpec:utf8-json)[]'
+  | '(envId:u32,decisionPayload)[]'
+  | '(envId:u32,macroId:u16,delayBucket:u16)[]'
+  | '(envId:u32,decisionPayload,semiMdpTransition)[]'
+  | 'observation'
+  | 'bool[55]'
+  | 'uint8[55]:bits0-5'
   | 'optional-observation';
 
 /** 把字段名称与编解码方式和业务含义绑定。 */
@@ -106,7 +111,8 @@ export type PacketSpec = {
 
 /** 规定采样端和工作进程之间的字节序、握手、记忆规则与决策记录。 */
 export type WorkerProtocolContract = {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 2;
+  readonly decisionPayload: readonly WireField[];
   readonly byteOrder: 'little-endian';
   readonly header: readonly WireField[];
   readonly packets: Readonly<Record<string, PacketSpec>>;
@@ -116,15 +122,15 @@ export type WorkerProtocolContract = {
 
 type Contract = ActionContract | ObservationContract | WorkerProtocolContract;
 
-function readContract<T extends Contract>(filename: string): T {
+function readContract<T extends Contract>(filename: string, version = 1): T {
   const document: unknown = JSON.parse(readFileSync(new URL(filename, import.meta.url), 'utf8'));
   if (
     typeof document !== 'object' ||
     document === null ||
     !('schemaVersion' in document) ||
-    document.schemaVersion !== 1
+    document.schemaVersion !== version
   ) {
-    throw new Error(`${filename} has an unsupported schemaVersion. Expected 1.`);
+    throw new Error(`${filename} has an unsupported schemaVersion. Expected ${version}.`);
   }
   // Shapes are declared by the bundled contract files and checked by the contract tests.
   return document as T;
@@ -142,7 +148,7 @@ export function loadObservationContract(): ObservationContract {
 
 /** 读取工作进程协议，提供握手与循环记忆的共同约定。 */
 export function loadWorkerProtocolContract(): WorkerProtocolContract {
-  return readContract<WorkerProtocolContract>('worker-protocol.json');
+  return readContract<WorkerProtocolContract>('worker-protocol.json', 2);
 }
 
 function isJsonArray(value: JsonValue): value is readonly JsonValue[] {

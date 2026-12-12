@@ -88,3 +88,14 @@ def idle(seconds: float, device: torch.device) -> None:
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         time.sleep(seconds)
+
+
+def quiet_limits(device: torch.device) -> int:
+    """安静模式保留已有的更低线程上限，返回子进程优先级标志。"""
+    limits = argparse.Namespace(
+        process_priority="below_normal",
+        torch_threads=min(2, torch.get_num_threads()),
+        gpu_mem_fraction=0.65,
+    )
+    apply_limits(limits, device)
+    return subprocess_priority_flags(limits)

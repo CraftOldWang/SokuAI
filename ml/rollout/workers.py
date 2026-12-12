@@ -5,15 +5,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
 from typing import Protocol
 
 from contracts import RecurrentSemantics
 from ml.networks import Layout
+from ml.sampling import EpisodeSpec
 
 from .transitions import Observation, Transition
-from .transport import PROTOCOL, Action, BinaryTransport, decode_result, hello_payload, step_payload
+from .transport import (
+    DECISION_EXTRA,
+    PROTOCOL,
+    SUMMARY,
+    Action,
+    BinaryTransport,
+    Decoder,
+    Telemetry,
+    decode_result,
+    hello_payload,
+    reset_payload,
+    step_payload,
+)
 
 
 class Worker(Protocol):
@@ -36,13 +48,10 @@ class WorkerClient:
         transport: BinaryTransport,
         layout: Layout,
         semantics: RecurrentSemantics | None = None,
-        *,
-        decision_metadata: Callable[[int, Observation], Observation] | None = None,
     ):
-        """逐字节核对握手回包。协议第一版只传观测特征，可用 decision_metadata 补齐掩码和回合边界。"""
-        # Protocol v1 carries features only. Scenario owners can supply legality
-        # masks and round boundaries from the corresponding Decision here.
-        self.decision_metadata = decision_metadata
+        """握手后，每条决策由协议直接携带合法掩码和回合标志。"""
+        self.telemetry: Telemetry | None = None
+        self.size = 4 * (layout.dense_dim + layout.token_dim) + layout.capacity
         self.transport = transport
         self.layout = layout
         self.semantics = semantics or PROTOCOL.recurrentSemantics
@@ -51,6 +60,17 @@ class WorkerClient:
         transport.send("hello", hello)
         if transport.receive("hello", len(hello)) != hello:
             raise ValueError("Worker fingerprint, layout or RecurrentSemantics mismatch")
+
+    def reset(self, episodes: Mapping[int, EpisodeSpec]) -> dict[int, Observation]:
+        """只重置指定的环境，保留其他对局进度。"""
+        if self.pending is not None:
+            raise RuntimeError("Previous worker request outstanding")
+        self.transport.send("reset", reset_payload(episodes))
+        size = 4 + len(episodes) * (4 + self.size + DECISION_EXTRA)
+        reader = Decoder(self.transport.receive("resetResult", size), self.layout, list(episodes))
+        observations = {i: reader.decision(i) for i in episodes}
+        reader.finish()
+        return observations
 
     def submit(self, actions: Sequence[Action]) -> None:
         """发送动作并记住环境编号顺序，上一批尚未接收时拒绝再次提交。"""
@@ -63,13 +83,10 @@ class WorkerClient:
         """按布局限制回包大小并核对环境顺序，解码成功后仅为下一步观测补充决策信息。"""
         if self.pending is None:
             raise RuntimeError("No worker request")
-        size = 4 * (self.layout.dense_dim + self.layout.token_dim) + self.layout.capacity
-        data = self.transport.receive("stepResult", 4 + len(self.pending) * (19 + 2 * size))
-        rows = decode_result(data, self.layout, self.pending)
+        size = 4 + SUMMARY.size + len(self.pending) * (19 + DECISION_EXTRA + 2 * self.size)
+        data = self.transport.receive("stepResult", size)
+        rows, self.telemetry = decode_result(data, self.layout, self.pending)
         self.pending = None
-        enrich = self.decision_metadata
-        if enrich is not None:
-            return [replace(r, observation=enrich(r.env_id, r.observation)) for r in rows]
         return rows
 
     def step(self, actions: Sequence[Action]) -> list[Transition]:

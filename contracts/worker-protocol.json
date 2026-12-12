@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "byteOrder": "little-endian",
   "header": [
     { "name": "schemaVersion", "encoding": "uint16" },
@@ -21,12 +21,28 @@
         { "name": "observeForcedSpan", "encoding": "bool" }
       ]
     },
+    "reset": {
+      "id": 4,
+      "direction": "collector-to-worker",
+      "fields": [
+        { "name": "count", "encoding": "uint32" },
+        { "name": "episodes", "encoding": "(envId:u32,bytes:u32,EpisodeSpec:utf8-json)[]" }
+      ]
+    },
+    "resetResult": {
+      "id": 5,
+      "direction": "worker-to-collector",
+      "fields": [
+        { "name": "count", "encoding": "uint32" },
+        { "name": "decisions", "encoding": "(envId:u32,decisionPayload)[]" }
+      ]
+    },
     "step": {
       "id": 2,
       "direction": "collector-to-worker",
       "fields": [
         { "name": "count", "encoding": "uint32" },
-        { "name": "actions", "encoding": "actions" }
+        { "name": "actions", "encoding": "(envId:u32,macroId:u16,delayBucket:u16)[]" }
       ]
     },
     "stepResult": {
@@ -34,7 +50,13 @@
       "direction": "worker-to-collector",
       "fields": [
         { "name": "count", "encoding": "uint32" },
-        { "name": "transitions", "encoding": "transitions" }
+        { "name": "simMs", "encoding": "float32" },
+        { "name": "episodesCompleted", "encoding": "uint32" },
+        { "name": "wins", "encoding": "uint32" },
+        { "name": "losses", "encoding": "uint32" },
+        { "name": "meanDamageDealt", "encoding": "float32" },
+        { "name": "meanDamageTaken", "encoding": "float32" },
+        { "name": "transitions", "encoding": "(envId:u32,decisionPayload,semiMdpTransition)[]" }
       ]
     }
   },
@@ -42,6 +64,13 @@
     "resetOnRound": true,
     "observeForcedSpan": false
   },
+  "decisionPayload": [
+    { "name": "observation", "encoding": "observation" },
+    { "name": "macroMask", "encoding": "bool[55]" },
+    { "name": "delayMask", "encoding": "uint8[55]:bits0-5" },
+    { "name": "forced", "encoding": "bool" },
+    { "name": "roundReset", "encoding": "bool" }
+  ],
   "semiMdpTransition": [
     { "name": "reward", "encoding": "float32" },
     { "name": "durationFrames", "encoding": "uint32" },

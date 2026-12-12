@@ -176,6 +176,10 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
   observation.validityMask[0] = 1;
   const transition = {
     envId: 7,
+    macroMask: new Uint8Array(55).fill(1),
+    delayMask: new Uint8Array(55).fill(63),
+    roundReset: true,
+    forced: false,
     observation,
     reward: 1.25,
     durationFrames: 3,
@@ -184,9 +188,23 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
     truncated: true,
     finalObservation: allocateObservation(layout),
   };
-  const response: Packet = { ...route, type: 'stepResult', transitions: [transition] };
+  const reset: Packet = {
+    ...route,
+    type: 'reset',
+    episodes: [{ envId: 7, spec: { seed: 123, opponent: '雪' } }],
+  };
+  assert.deepEqual(decodePacket(encodePacket(reset, layout), layout), reset);
+  const telemetry = {
+    simMs: 1.5,
+    episodesCompleted: 1,
+    wins: 0,
+    losses: 0,
+    meanDamageDealt: 10,
+    meanDamageTaken: 20,
+  };
+  const response: Packet = { ...route, type: 'stepResult', telemetry, transitions: [transition] };
   const bytes = encodePacket(response, layout);
-  const start = 24 + 29 * 4 + 2 * 4;
+  const start = 24 + 24 + 29 * 4 + 2 * 4;
   assert.equal(bytes.readFloatLE(start), 1.5);
   assert.equal(bytes.readInt32LE(start + 16), -1);
   assert.equal(bytes[start + 20], 1);

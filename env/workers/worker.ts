@@ -5,7 +5,7 @@
 
 import type { FeatureLayout } from '../../features/index.ts';
 import type { RecurrentSemantics } from '../../contracts/index.ts';
-import type { DecisionEnv } from '../macro-env.ts';
+import type { DecisionEnv, Decision } from '../macro-env.ts';
 import {
   checkHello,
   makeHello,
@@ -13,6 +13,8 @@ import {
   decodePacket,
   encodePacket,
   type Hello,
+  type EpisodeSpec,
+  type DecisionPayload,
 } from './protocol.ts';
 
 /** 抽象本地或远端采样入口，支持同步和异步应答。 */
@@ -22,13 +24,26 @@ export interface WorkerEndpoint {
   /** 将给定版本的共享参数绑定到本端策略。 */
   installActor?(version: number, weights: SharedArrayBuffer): void | Promise<void>;
 }
-/** Environments have already been reset by the scenario owner. */
+/** 场景方负责创建并重置环境，运行时只管理路由。 */
+export type EnvFactory = (spec: EpisodeSpec) => Promise<{ env: DecisionEnv; initial: Decision }>;
+
+function payload(envId: number, d: Decision): DecisionPayload {
+  return {
+    envId,
+    observation: d.observation,
+    macroMask: d.masks.macroMask,
+    delayMask: d.masks.delayMask,
+    forced: d.forced ?? false,
+    roundReset: d.roundReset ?? d.resetRecurrent,
+  };
+}
 /** 接管场景方已重置的环境，按收到的动作批次逐个推进。 */
 export class WorkerRuntime implements WorkerEndpoint {
   readonly #id: number;
   readonly #layout: FeatureLayout;
   readonly #hello: Hello;
-  readonly #envs: ReadonlyMap<number, DecisionEnv>;
+  readonly #envs: Map<number, DecisionEnv>;
+  readonly #factory?: EnvFactory;
   readonly #install?: WorkerEndpoint['installActor'];
   #ready = false;
   #actorVersion = 0;
@@ -39,17 +54,21 @@ export class WorkerRuntime implements WorkerEndpoint {
     layout: FeatureLayout,
     semantics?: RecurrentSemantics,
     install?: WorkerEndpoint['installActor'],
+    factory?: EnvFactory,
   ) {
     this.#id = id;
-    this.#envs = envs;
+    this.#envs = new Map(envs);
+    this.#factory = factory;
     this.#layout = layout;
     this.#hello = makeHello(layout, semantics);
-    for (const env of envs.values()) {
-      if (env.layout && env.layout.fingerprint !== layout.fingerprint)
-        throw Error('Worker observation layout mismatch');
-      if (env.semantics) checkHello(this.#hello, { ...this.#hello, ...env.semantics });
-    }
     this.#install = install;
+    for (const env of envs.values()) this.#check(env);
+  }
+  #check(env: DecisionEnv) {
+    const layout = this.#layout;
+    if (env.layout && env.layout.fingerprint !== layout.fingerprint)
+      throw Error('Worker observation layout mismatch');
+    if (env.semantics) checkHello(this.#hello, { ...this.#hello, ...env.semantics });
   }
   /** 等待本端安装回调完成后再向工作池确认版本。 */
   async installActor(version: number, weights: SharedArrayBuffer) {
@@ -59,7 +78,7 @@ export class WorkerRuntime implements WorkerEndpoint {
     this.#actorVersion = version;
   }
   /** 解码并核对请求路由，握手后按 envId 推进并编码转移。 */
-  request(bytes: Buffer) {
+  async request(bytes: Buffer) {
     const packet = decodePacket(bytes, this.#layout);
     const { workerId, requestId } = packet;
     if (workerId !== this.#id) throw Error('Worker route mismatch');
@@ -69,17 +88,53 @@ export class WorkerRuntime implements WorkerEndpoint {
       this.#ready = true;
       return encodePacket({ workerId, requestId, type: 'hello', hello: this.#hello }, this.#layout);
     }
-    if (!this.#ready || packet.type !== 'step') throw Error('Expected hello then step');
+    if (!this.#ready) throw Error('Expected hello');
+    if (packet.type === 'reset') {
+      if (!this.#factory) throw Error('Missing environment factory');
+      const decisions = [];
+      for (const { envId, spec } of packet.episodes) {
+        const { env, initial } = await this.#factory(spec);
+        this.#check(env);
+        this.#envs.set(envId, env);
+        decisions.push(payload(envId, initial));
+      }
+      return encodePacket({ workerId, requestId, type: 'resetResult', decisions }, this.#layout);
+    }
+    if (packet.type !== 'step') throw Error('Expected step or reset');
+    const start = performance.now();
+    let episodesCompleted = 0,
+      wins = 0,
+      losses = 0,
+      dealt = 0,
+      taken = 0;
     const envs = packet.actions.map(({ envId }) => {
       const env = this.#envs.get(envId);
       if (!env) throw Error('Unknown environment ' + envId);
       return env;
     });
     const transitions = packet.actions.map((action, i) => {
-      const { next, ...transition } = envs[i].step(action);
-      return { ...transition, envId: action.envId, observation: next.observation };
+      const { next, summary, ...transition } = envs[i].step(action);
+      if (transition.terminated || transition.truncated) episodesCompleted++;
+      if (summary) {
+        wins += Number(summary.score > 0);
+        losses += Number(summary.score < 0);
+        dealt += summary.dealt;
+        taken += summary.taken;
+      }
+      return { ...transition, ...payload(action.envId, next) };
     });
-    return encodePacket({ workerId, requestId, type: 'stepResult', transitions }, this.#layout);
+    const telemetry = {
+      simMs: performance.now() - start,
+      episodesCompleted,
+      wins,
+      losses,
+      meanDamageDealt: dealt / Math.max(1, episodesCompleted),
+      meanDamageTaken: taken / Math.max(1, episodesCompleted),
+    };
+    return encodePacket(
+      { workerId, requestId, type: 'stepResult', transitions, telemetry },
+      this.#layout,
+    );
   }
 }
 /** 从输入流拆出完整包，按顺序处理并等待响应发送完成。 */

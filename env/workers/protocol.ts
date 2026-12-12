@@ -25,17 +25,41 @@ const HEADER = 16;
 export type Hello = ContractFingerprints & RecurrentSemantics & { blockIds: readonly string[] };
 /** 用 envId 将宏编号和延迟桶路由到指定环境。 */
 export type ActionRecord = MacroAction & { envId: number };
-/** observation 用于下一决策，结束时另带重置前的 finalObservation。 */
-export type TransitionRecord = SemiMdpTransition<FeatureBuffers> & {
-  envId: number;
-  /** 继续采样用的观测，跨局时旧局末帧单独保存在 finalObservation。 */
-  observation: FeatureBuffers;
+/** 重置时每个环境独立指定种子、对手和快照。 */
+export type EpisodeSpec = {
+  seed: number;
+  opponent: string;
+  difficulty?: string | null;
+  anchor?: string | null;
 };
+export type ResetRecord = { envId: number; spec: EpisodeSpec };
+export type DecisionPayload = {
+  envId: number;
+  observation: FeatureBuffers;
+  macroMask: Uint8Array;
+  delayMask: Uint8Array;
+  forced: boolean;
+  roundReset: boolean;
+};
+export type Telemetry = {
+  simMs: number;
+  episodesCompleted: number;
+  wins: number;
+  losses: number;
+  meanDamageDealt: number;
+  meanDamageTaken: number;
+};
+export type TransitionRecord = SemiMdpTransition<FeatureBuffers> & DecisionPayload;
+const MACROS = 55;
+const FLAGS = MACROS * 2 + 2;
+const TELEMETRY = 24;
 /** 用工作端和请求编号配对消息，type 决定后续载荷。 */
 export type Packet = { workerId: number; requestId: number } & (
   | { type: 'hello'; hello: Hello }
   | { type: 'step'; actions: ActionRecord[] }
-  | { type: 'stepResult'; transitions: TransitionRecord[] }
+  | { type: 'reset'; episodes: ResetRecord[] }
+  | { type: 'resetResult'; decisions: DecisionPayload[] }
+  | { type: 'stepResult'; telemetry: Telemetry; transitions: TransitionRecord[] }
 );
 /** 将本地指纹、布局顺序和记忆配置组成握手内容。 */
 export function makeHello(layout: FeatureLayout, semantics = protocol.recurrentSemantics): Hello {
@@ -216,10 +240,59 @@ class Cursor {
     }
     return result;
   }
-  transition(layout: FeatureLayout, v?: TransitionRecord): TransitionRecord {
+  reset(v?: ResetRecord): ResetRecord {
     const envId = this.u32(v?.envId);
-    /** 继续采样用的观测，跨局时旧局末帧单独保存在 finalObservation。 */
-    const observation = this.observation(layout, v?.observation);
+    const text = v && JSON.stringify(v.spec);
+    const size = this.u32(text === undefined ? undefined : Buffer.byteLength(text));
+    const start = this.offset;
+    this.offset += size;
+    if (this.offset > this.bytes.length) throw Error('Short EpisodeSpec');
+    if (v && text) {
+      this.bytes.write(text, start, size);
+      return v;
+    }
+    const spec = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(this.bytes.subarray(start, this.offset)),
+    );
+    if (
+      !Number.isSafeInteger(spec?.seed) ||
+      typeof spec.opponent !== 'string' ||
+      (spec.difficulty != null && typeof spec.difficulty !== 'string') ||
+      (spec.anchor != null && typeof spec.anchor !== 'string')
+    )
+      throw Error('Invalid EpisodeSpec');
+    return { envId, spec };
+  }
+  telemetry(v?: Telemetry): Telemetry {
+    return {
+      simMs: this.float(v?.simMs),
+      episodesCompleted: this.u32(v?.episodesCompleted),
+      wins: this.u32(v?.wins),
+      losses: this.u32(v?.losses),
+      meanDamageDealt: this.float(v?.meanDamageDealt),
+      meanDamageTaken: this.float(v?.meanDamageTaken),
+    };
+  }
+  mask(max: number, values?: Uint8Array) {
+    const start = this.offset;
+    this.offset += MACROS;
+    const mask = values ?? new Uint8Array(this.bytes.subarray(start, this.offset));
+    if (mask.length !== MACROS || mask.some((x) => x > max)) throw Error('Invalid action mask');
+    if (values) this.bytes.set(values, start);
+    return mask;
+  }
+  decision(layout: FeatureLayout, v?: DecisionPayload): DecisionPayload {
+    return {
+      envId: this.u32(v?.envId),
+      observation: this.observation(layout, v?.observation),
+      macroMask: this.mask(1, v?.macroMask),
+      delayMask: this.mask(63, v?.delayMask),
+      forced: this.bool(v?.forced),
+      roundReset: this.bool(v?.roundReset),
+    };
+  }
+  transition(layout: FeatureLayout, v?: TransitionRecord): TransitionRecord {
+    const decision = this.decision(layout, v);
     const reward = this.float(v?.reward),
       durationFrames = this.u32(v?.durationFrames),
       discount = this.float(v?.discount);
@@ -238,8 +311,7 @@ class Cursor {
       ? this.observation(layout, v?.finalObservation ?? undefined)
       : null;
     return {
-      envId,
-      observation,
+      ...decision,
       reward,
       durationFrames,
       discount,
@@ -260,7 +332,17 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
       ? 100 + packet.hello.blockIds.reduce((n, id) => n + 2 + Buffer.byteLength(id), 0)
       : packet.type === 'step'
         ? 4 + 8 * packet.actions.length
-        : 4 + packet.transitions.reduce((n, t) => n + 19 + size * (t.finalObservation ? 2 : 1), 0);
+        : packet.type === 'reset'
+          ? 4 +
+            packet.episodes.reduce((n, e) => n + 8 + Buffer.byteLength(JSON.stringify(e.spec)), 0)
+          : packet.type === 'resetResult'
+            ? 4 + packet.decisions.length * (4 + size + FLAGS)
+            : 4 +
+              TELEMETRY +
+              packet.transitions.reduce(
+                (n, t) => n + 19 + FLAGS + size * (t.finalObservation ? 2 : 1),
+                0,
+              );
   const c = new Cursor(Buffer.alloc(HEADER + payload));
   c.u16(protocol.schemaVersion);
   c.u16(protocol.packets[packet.type].id);
@@ -279,8 +361,17 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
         c.u16(a.delayBucket);
       }
       break;
+    case 'reset':
+      c.u32(packet.episodes.length);
+      for (const e of packet.episodes) c.reset(e);
+      break;
+    case 'resetResult':
+      c.u32(packet.decisions.length);
+      for (const d of packet.decisions) c.decision(layout, d);
+      break;
     case 'stepResult':
       c.u32(packet.transitions.length);
+      c.telemetry(packet.telemetry);
       for (const t of packet.transitions) c.transition(layout, t);
   }
   if (c.offset !== c.bytes.length) throw Error('Payload length mismatch');
@@ -310,13 +401,27 @@ export function decodePacket(bytes: Buffer, layout: FeatureLayout = createLayout
         delayBucket: c.u16(),
       })),
     };
+  } else if (type === protocol.packets.reset.id) {
+    const count = c.u32();
+    if (count * 8 > bytes.length - c.offset) throw Error('Reset count mismatch');
+    packet = { ...route, type: 'reset', episodes: Array.from({ length: count }, () => c.reset()) };
+  } else if (type === protocol.packets.resetResult.id) {
+    const count = c.u32();
+    if (count * (4 + FLAGS + observationBytes(layout)) !== bytes.length - c.offset)
+      throw Error('Decision count mismatch');
+    packet = {
+      ...route,
+      type: 'resetResult',
+      decisions: Array.from({ length: count }, () => c.decision(layout)),
+    };
   } else if (type === protocol.packets.stepResult.id) {
     const count = c.u32();
-    if (count * (19 + observationBytes(layout)) > bytes.length - c.offset)
+    if (TELEMETRY + count * (19 + FLAGS + observationBytes(layout)) > bytes.length - c.offset)
       throw Error('Transition count mismatch');
     packet = {
       ...route,
       type: 'stepResult',
+      telemetry: c.telemetry(),
       transitions: Array.from({ length: count }, () => c.transition(layout)),
     };
   } else throw Error('Unknown packet type');

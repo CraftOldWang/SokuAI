@@ -1,40 +1,52 @@
-"""【ml/train/ 训练编排层】
-统一处理配方快照、策略初始化、优化器更新和检查点保存。
-各算法传入计算损失的函数，每次更新的指标由报告层写给看板。
-"""
+"""【ml/train/ 训练编排层】管理优化器、冻结参考策略和可续训的更新记录。"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
+from time import perf_counter
 
 import torch
 from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
-from ml.networks import Policy, StateEncoder, save_checkpoint
+from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
+from ml.networks.serialization import restore_model
 from ml.reporting import ReportWriter
 
 from .recipes import Recipe, write_snapshot
+from .throttle import idle
+
+
+def resolve_device(recipe: Recipe) -> torch.device:
+    """按配方选择设备，显式指定 CUDA 时检查可用性。"""
+    if recipe.device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if recipe.device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA unavailable")
+    return torch.device(recipe.device)
 
 
 class TrainingRun:
-    """管理一次训练的模型、优化器和步数，统一三个算法的记录与收尾流程。"""
+    """一次更新可复用同一批样本多轮，优化器和参考策略贯穿全程。"""
 
     def __init__(
         self,
         algorithm: str,
         recipe: Recipe,
         run_dir: Path,
-        model: Policy | None,
-        sink: MetricSink | None,
-        timer: CudaEventTimer | None,
+        model: Policy | None = None,
+        sink: MetricSink | None = None,
+        timer: CudaEventTimer | None = None,
+        *,
+        resume: Path | None = None,
     ):
-        """核对算法后自动写出 recipe.snapshot.json，设置随机种子并检查模型布局、循环规则和隐藏宽度。"""
         if algorithm != recipe.algorithm:
             raise ValueError("Wrong algorithm")
-        write_snapshot(recipe, run_dir)
+        self.recipe = recipe
+        self.device = resolve_device(recipe)
         torch.manual_seed(recipe.seed)
         self.model = model or Policy(
             StateEncoder(recipe.blockIds, recipe.hiddenDim, recipe.recurrentSemantics)
@@ -46,42 +58,109 @@ class TrainingRun:
             or enc.hidden_dim != recipe.hiddenDim
         ):
             raise ValueError("Policy is incompatible with recipe")
-        self.device = enc.embedding.weight.device
+        self.model.to(self.device)
         self.sink = sink or JsonlMetricSink(run_dir / "metrics.jsonl")
         self.timer = timer or CudaEventTimer(enabled=self.device.type == "cuda")
         self.writer = ReportWriter(run_dir, algorithm)
-        self.recipe = recipe
         optimizer = {"adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}[recipe.optimizer]
         self.optimizer: torch.optim.Optimizer = optimizer(
             self.model.parameters(), lr=recipe.learningRate, foreach=False
         )
         self.step = 0
+        self.anchor: Policy | None = None
+        if resume:
+            data = torch.load(resume, map_location="cpu", weights_only=True)
+            if data.get("algorithm") != algorithm or data.get("optimizer_name") != recipe.optimizer:
+                raise ValueError("Resume algorithm or optimizer mismatch")
+            restore_model(data, self.model)
+            self.optimizer.load_state_dict(data["optimizer"])
+            self.step = int(data["step"])
+            torch.set_rng_state(data["rng"])
+            if self.device.type == "cuda" and data.get("cuda_rng") is not None:
+                torch.cuda.set_rng_state(data["cuda_rng"])
+        elif recipe.initWeights:
+            load_checkpoint(Path(recipe.initWeights), self.model)
+        if recipe.klCoef and algorithm != "bc":
+            self.anchor = deepcopy(self.model).eval().requires_grad_(False)
+            if resume and data.get("anchor") is not None:
+                self.anchor.load_state_dict(data["anchor"])
+        write_snapshot(recipe, run_dir)
 
-    def update(self, objective: Callable[[], Tensor]) -> float:
-        """调用 objective 计算标量损失并反向传播，将梯度范数裁到 1 后更新参数，记录并交回本步损失值。"""
+    def update(
+        self,
+        objective: Callable[[], Tensor | dict[str, Tensor]],
+        *,
+        epochs: int = 1,
+        rollout: dict[str, float] | None = None,
+    ) -> float:
+        """记录各轮均值和整批耗时，更新编号只在该批全部完成后递增。"""
+        started = perf_counter()
         self.model.train()
-        self.optimizer.zero_grad(set_to_none=True)
+        totals: dict[str, Tensor] = {}
         with self.timer.record():
-            loss = objective()
-            torch.autograd.backward(loss)
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
-            self.optimizer.step()
+            for _ in range(epochs):
+                self.optimizer.zero_grad(set_to_none=True)
+                result = objective()
+                parts = (
+                    result if isinstance(result, dict) else {"loss": result, "policy_loss": result}
+                )
+                torch.autograd.backward(parts["loss"])
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), 1.0, error_if_nonfinite=True
+                )
+                self.optimizer.step()
+                for key, value in parts.items():
+                    totals[key] = totals.get(key, 0) + value.detach()
         self.step += 1
-        value = float(loss.detach())
-        self.sink.observe("train.loss", value)
+        metrics = dict.fromkeys(
+            (
+                "value_loss",
+                "entropy",
+                "kl",
+                "win_rate",
+                "mean_reward",
+                "fps",
+                "rollout_ms",
+                "worker_sim_ms",
+            ),
+            0.0,
+        )
+        metrics.update(rollout or {})
+        metrics.update({key: float(value / epochs) for key, value in totals.items()})
+        metrics["train_cuda_ms"] = sum(self.timer.flush(synchronize=True))
+        metrics["train_ms"] = (perf_counter() - started) * 1000
+        for key in (*totals, "train_cuda_ms", "train_ms"):
+            self.sink.observe("train." + key.removeprefix("train_"), metrics[key])
         self.sink.increment("train.updates")
-        for duration in self.timer.poll_ready():
-            self.sink.observe("train.cuda_ms", duration)
-        self.writer.write(self.step, {"loss": value})
+        self.writer.write(self.step, metrics)
         self.sink.flush()
-        return value
+        if self.step % self.recipe.saveEvery == 0:
+            self.save()
+        idle(self.recipe.quietCooldownMs / 1000, self.device)
+        return metrics["loss"]
+
+    def save(self) -> None:
+        """检查点包含优化器、随机状态和冻结锚点，推理端只读取精简权重。"""
+        folder = self.writer.run_dir
+        save_checkpoint(
+            self.model,
+            folder / "checkpoint.pt",
+            step=self.step,
+            algorithm=self.recipe.algorithm,
+            optimizer_name=self.recipe.optimizer,
+            optimizer=self.optimizer.state_dict(),
+            rng=torch.get_rng_state(),
+            cuda_rng=torch.cuda.get_rng_state() if self.device.type == "cuda" else None,
+            anchor=self.anchor.state_dict() if self.anchor is not None else None,
+        )
+        temp = folder / "actor.json.tmp"
+        export_weights(self.model, temp)
+        temp.replace(folder / "actor.json")
 
     def finish(self) -> Policy:
-        """至少更新一次后才能保存 checkpoint.pt，随后等待剩余 GPU 计时事件并交回训练好的策略。"""
+        """保存最后一次更新。"""
         if not self.step:
             raise ValueError("Expected at least one training update")
-        save_checkpoint(self.model, self.writer.run_dir / "checkpoint.pt")
-        for duration in self.timer.flush(synchronize=True):
-            self.sink.observe("train.cuda_ms", duration)
-        self.sink.flush()
+        if self.step % self.recipe.saveEvery:
+            self.save()
         return self.model

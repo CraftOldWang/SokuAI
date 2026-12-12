@@ -16,7 +16,7 @@ type EpisodeRow = {
 };
 type Stats = ReturnType<typeof stats>;
 import { createLayout, FeatureWriter } from '../../features/index.ts';
-const obsLayout = createLayout(['self', 'environment', 'actions']);
+const defaultBlocks = 'self,environment,actions';
 type Column = Int32Array | Float32Array | Int16Array | Uint8Array | Uint16Array | Uint32Array;
 type Columns = Record<string, [new (n: number) => Column, number]>;
 type Options = ReplayArgs & { outDir: string; schema: string; concurrency: number };
@@ -82,26 +82,29 @@ const CHUNK = 1024;
 // 各列独立连续存储，行号相同。self.f32、env.f32 的行宽取自 schema；acts.i16 每行依次存己方、对手 actionId。
 // macro_masks.u8 每个宏占一字节；delay_masks.u8 同宽，每字节的第 k 位表示该宏允许第 k 个延迟桶。
 // targets.u16 低字节为宏、高字节为延迟桶索引；flags.u8 保存监督标志，dt.u16 为该步跨越的引擎帧数。
-const FILES: Columns = {
-  'self.f32': [Float32Array, SELF_DIM],
-  'env.f32': [Float32Array, ENV_DIM_V2],
-  'acts.i16': [Int16Array, 2],
-  'macro_masks.u8': [Uint8Array, MACRO_COUNT],
-  'delay_masks.u8': [Uint8Array, MACRO_COUNT],
-  'targets.u16': [Uint16Array, 1],
-  'flags.u8': [Uint8Array, 1],
-  'dt.u16': [Uint16Array, 1],
-  'dense.f32': [Float32Array, obsLayout.denseDim],
-  'tokens.i32': [Int32Array, obsLayout.tokenDim],
-  'round_index.u32': [Uint32Array, 1],
-  'frame_index.u32': [Uint32Array, 1],
-};
-// 妖梦 v4/v5 和通用 v3 另写 self_card_ids.bin、opp_card_ids.bin，每侧每行按手牌顺序存五个小端 uint16。
-const CARD_FILES: Columns = {
-  ...FILES,
-  'self_card_ids.bin': [Uint16Array, HAND_SLOTS],
-  'opp_card_ids.bin': [Uint16Array, HAND_SLOTS],
-};
+function columns(obsLayout: ReturnType<typeof createLayout>, cards: boolean): Columns {
+  const files: Columns = {
+    'self.f32': [Float32Array, SELF_DIM],
+    'env.f32': [Float32Array, ENV_DIM_V2],
+    'acts.i16': [Int16Array, 2],
+    'macro_masks.u8': [Uint8Array, MACRO_COUNT],
+    'delay_masks.u8': [Uint8Array, MACRO_COUNT],
+    'targets.u16': [Uint16Array, 1],
+    'flags.u8': [Uint8Array, 1],
+    'dt.u16': [Uint16Array, 1],
+    'dense.f32': [Float32Array, obsLayout.denseDim + obsLayout.entityCapacity],
+    'tokens.i32': [Int32Array, obsLayout.tokenDim],
+    'round_index.u32': [Uint32Array, 1],
+    'frame_index.u32': [Uint32Array, 1],
+  };
+  // 妖梦 v4/v5 和通用 v3 另写 self_card_ids.bin、opp_card_ids.bin，每侧每行按手牌顺序存五个小端 uint16。
+  if (!cards) return files;
+  return {
+    ...files,
+    'self_card_ids.bin': [Uint16Array, HAND_SLOTS],
+    'opp_card_ids.bin': [Uint16Array, HAND_SLOTS],
+  };
+}
 const ENTRY = new Map([
   [6, 5],
   [7, 6],
@@ -350,7 +353,9 @@ async function worker(
   folder: string,
   schema: string,
   myonDeliveryGate: boolean,
+  blocks = defaultBlocks,
 ) {
+  const obsLayout = createLayout(blocks.split(','));
   const genericMode = schema.startsWith('generic-');
   const genericV3 = schema.startsWith('generic-v3:');
   const charId = genericMode
@@ -376,7 +381,8 @@ async function worker(
   const envDim = layout?.envDim ?? (all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2);
   const selfDim = layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM);
   const obsWriter = new FeatureWriter(obsLayout);
-  const out = writer(folder, envDim, selfDim, hasCardTokens ? CARD_FILES : FILES);
+  const dense = new Float32Array(obsLayout.denseDim + obsLayout.entityCapacity);
+  const out = writer(folder, envDim, selfDim, columns(obsLayout, hasCardTokens));
   const self = new Float32Array(selfDim),
     acts = new Int16Array(2);
   const common = {
@@ -463,7 +469,14 @@ async function worker(
           acts[1] = state.players[1 - side].actionId;
           episode.valid += Number(valid);
           episode.outOfRange += Number(acts[1] < 0 || acts[1] > 1023);
-          const obs = obsWriter.write({ state, side, data });
+          const obs = obsWriter.write({
+            state,
+            side,
+            data,
+            cancelContactAge: maskOptions.cancelContactAge,
+          });
+          dense.set(obs.dense);
+          dense.set(obs.validityMask, obsLayout.denseDim);
           const row: (number | Column)[] = [
             self,
             env,
@@ -473,7 +486,7 @@ async function worker(
             target,
             flags,
             label.dt,
-            obs.dense,
+            dense,
             obs.tokens,
             label.roundIndex,
             label.frameIndex,
@@ -533,11 +546,17 @@ async function worker(
   );
 }
 
-function startWorker(manifest: string, folder: string, schema: string, gate: boolean) {
+function startWorker(
+  manifest: string,
+  folder: string,
+  schema: string,
+  gate: boolean,
+  blocks: string,
+) {
   return new Promise<void>((resolveWorker, reject) => {
     const processWorker = spawn(
       process.execPath,
-      [fileURLToPath(import.meta.url), '--worker', manifest, folder, schema, String(gate)],
+      [fileURLToPath(import.meta.url), '--worker', manifest, folder, schema, String(gate), blocks],
       { stdio: 'inherit', windowsHide: true },
     );
     processWorker.once('error', reject);
@@ -592,7 +611,10 @@ export function summarizeAllMatchups(
 }
 
 export async function main(argv: string[]) {
-  if (argv[0] === '--worker') return worker(argv[1], argv[2], argv[3], argv[4] === 'true');
+  if (argv[0] === '--worker') return worker(argv[1], argv[2], argv[3], argv[4] === 'true', argv[5]);
+  const blockArg = argv.indexOf('--blocks');
+  const blocks = blockArg < 0 ? defaultBlocks : argv.splice(blockArg, 2)[1];
+  const obsLayout = createLayout(blocks.split(','));
   const args: Options = {
     playerFilter: 'default',
     outDir: resolve('output/ml-data/youmu-mirror-macro-v1'),
@@ -762,7 +784,7 @@ export async function main(argv: string[]) {
   });
   const count = Math.min(args.concurrency, selected.length);
   const hasCardTokens = v4 || genericV3;
-  const names = Object.keys(hasCardTokens ? CARD_FILES : FILES);
+  const names = Object.keys(columns(obsLayout, hasCardTokens));
   const workerSchema = genericMode
     ? `${genericV3 ? 'generic-v3:' : 'generic-'}${args.targetChar}`
     : v3 || v4
@@ -791,8 +813,8 @@ export async function main(argv: string[]) {
         await mkdir(folder);
         await writeFile(manifest, JSON.stringify(entries));
         if (genericMode && count === 1)
-          await worker(manifest, folder, workerSchema, myonDeliveryGate);
-        else await startWorker(manifest, folder, workerSchema, myonDeliveryGate);
+          await worker(manifest, folder, workerSchema, myonDeliveryGate, blocks);
+        else await startWorker(manifest, folder, workerSchema, myonDeliveryGate, blocks);
         return folder;
       }),
     );

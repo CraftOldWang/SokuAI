@@ -21,7 +21,16 @@ def test_loads_all_three_contracts() -> None:
     actions = load_action_contract()
     observation = load_observation_contract()
     protocol = load_worker_protocol_contract()
-    assert actions.schemaVersion == observation.schemaVersion == protocol.schemaVersion == 1
+    assert actions.schemaVersion == observation.schemaVersion == 1
+    assert protocol.schemaVersion == 2
+    assert protocol.packets["reset"]["direction"] == "collector-to-worker"
+    assert [f["name"] for f in protocol.decisionPayload] == [
+        "observation",
+        "macroMask",
+        "delayMask",
+        "forced",
+        "roundReset",
+    ]
     assert len(set(actions.macroNames)) == len(actions.macroNames) == 55
     assert actions.delayBuckets == (0, 1, 2, 4, 8, 14)
     assert actions.outcomeCodes == {

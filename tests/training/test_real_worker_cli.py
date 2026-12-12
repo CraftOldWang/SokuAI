@@ -1,0 +1,237 @@
+"""用常驻 Node 工作进程、真实回放导出器和训练命令验证跨语言链路。"""
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from time import perf_counter
+
+import pytest
+import torch
+
+from dashboard.render import render_dashboard
+from ml.datasets import BCDataset
+from ml.networks import Policy, StateEncoder, create_layout, export_weights, load_checkpoint
+from ml.rollout import SubprocessWorkerPool
+from ml.rollout.transport import PROTOCOL
+from ml.sampling import EpisodeSpec
+from ml.train.cli import main
+from ml.train.recipes import starter
+
+
+def cli(algorithm: str, out: Path, *options: str) -> list[str]:
+    return [
+        "--recipe",
+        f"ml/train/recipes/youmu_{algorithm}_v1.json",
+        "--out",
+        str(out),
+        "--override",
+        "device=cpu",
+        "--override",
+        "hiddenDim=8",
+        "--override",
+        "stepsPerUpdate=2",
+        "--override",
+        "epochs=1",
+        *options,
+    ]
+
+
+def test_two_persistent_workers(tmp_path: Path) -> None:
+    assert PROTOCOL.schemaVersion == 2
+    layout = create_layout(("self", "actions", "projectiles"))
+    path = tmp_path / "对手.json"
+    export_weights(Policy(StateEncoder(layout.block_ids, 8)), path)
+    with SubprocessWorkerPool(2, layout, horizon=2, gamma=0.9) as pool:
+        processes = [t.process for t in pool.transports]
+        assert processes[0].pid != processes[1].pid
+        for i, client in enumerate(pool.clients):
+            obs = client.reset({7: EpisodeSpec(i, "lua", "easy"), 8: EpisodeSpec(10, "scripted")})
+            first = obs[7]
+            assert first.round_start and not first.forced and len(first.validity) == 16
+            assert len(first.macro_mask) == len(first.delay_mask) == 55
+            assert set(first.macro_mask) == {0, 1}
+            assert first.macro_mask[1] and first.delay_mask[1] & 1
+            assert max(first.delay_mask) < 64
+            assert client.reset({8: EpisodeSpec(12, str(path))})[8].round_start
+            pool.submit(i, [(7, 1, 0), (8, 1, 0)])
+        for i in (1, 0):
+            rows = pool.receive(i)
+            assert [r.env_id for r in rows] == [7, 8]
+            for r in rows:
+                assert r.duration_frames == 2 and r.discount == pytest.approx(0.81)
+                assert r.truncated and r.final_obs and r.observation.round_start
+                assert len(r.observation.macro_mask) == 55
+            stats = pool.clients[i].telemetry
+            assert stats and stats.episodes_completed == 2 and stats.sim_ms > 0
+    assert all(p.poll() == 0 for p in processes)
+
+
+def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
+    args = cli(
+        "ppo",
+        tmp_path,
+        "--override",
+        "envsPerWorker=1",
+        "--override",
+        'opponentMix={"lua":1}',
+        "--override",
+        "saveEvery=2",
+        "--override",
+        "klCoef=0.1",
+    )
+    start = perf_counter()
+    subprocess.run(
+        [sys.executable, "-m", "ml.train.cli", *args, "--override", "updates=2"],
+        check=True,
+        timeout=45,
+    )
+    print(f"PPO CLI including Python startup: {perf_counter() - start:.3f}s")
+    checkpoint = tmp_path / "checkpoint.pt"
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    assert saved["step"] == 2 and saved["optimizer"]["state"]
+    assert json.loads((tmp_path / "recipe.snapshot.json").read_text())["updates"] == 2
+    assert json.loads((tmp_path / "actor.json").read_text())["arch"] == "gru_macro"
+    # 单独测量已加载 PyTorch 的入口，包括创建、握手与回收两个真实进程。
+    torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], foreach=False)
+    start = perf_counter()
+    main([*args, "--resume", str(checkpoint), "--override", "updates=2"])
+    elapsed = perf_counter() - start
+    print(f"Two PPO updates including worker lifecycle: {elapsed:.3f}s")
+    assert elapsed < 5
+    resumed = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    assert resumed["step"] == 4 and all(
+        state["step"] == 4 for state in resumed["optimizer"]["state"].values()
+    )
+    for name, param in saved["anchor"].items():
+        torch.testing.assert_close(resumed["anchor"][name], param)
+    journal = tmp_path / "updates.jsonl"
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert [row["step"] for row in rows] == [1, 2, 3, 4]
+    for row in rows:
+        metrics = row["metrics"]
+        assert all(
+            math.isfinite(metrics[key])
+            for key in (
+                "loss",
+                "policy_loss",
+                "value_loss",
+                "entropy",
+                "kl",
+                "win_rate",
+                "mean_reward",
+                "fps",
+                "rollout_ms",
+                "worker_sim_ms",
+                "train_cuda_ms",
+            )
+        )
+        assert metrics["worker_sim_ms"] > 0 and metrics["fps"] > 0
+    assert rows[1]["metrics"]["kl"] > 0
+    assert "rollout.worker_sim_ms" in (tmp_path / "metrics.jsonl").read_text()
+    assert '"update": 4' in render_dashboard("ppo", tmp_path, journal)
+
+
+def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
+    torch.manual_seed(17)
+    actor = tmp_path / "input.json"
+    export_weights(Policy(StateEncoder(starter("bc").blockIds, 8)), actor)
+    root, dataset, out = tmp_path / "replays", tmp_path / "dataset", tmp_path / "bc"
+    for seed in (3, 7):
+        subprocess.run(
+            [
+                "node",
+                "tools/export-replay.ts",
+                "--model",
+                str(actor),
+                "--p2-model",
+                str(actor),
+                "--max-frames",
+                "100",
+                "--seed",
+                str(seed),
+                "--verify",
+                "--no-copy-to-game",
+                "--out",
+                str(root / str(seed) / "match.rep"),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    subprocess.run(
+        [
+            "node",
+            "ml/datasets/export-macro-dataset.ts",
+            "--workers",
+            "1",
+            "--replays",
+            str(root),
+            "--out",
+            str(dataset),
+            "--player-filter",
+            "any",
+            "--schema",
+            "v2",
+            "--blocks",
+            "self,actions,projectiles,environment",
+        ],
+        check=True,
+        timeout=45,
+    )
+    all_rows = BCDataset.load(dataset)
+    train = BCDataset.load(dataset, split="train", block_ids=starter("bc").blockIds)
+    val = BCDataset.load(dataset, split="val")
+    assert len(all_rows) == len(train) + len(val)
+    assert train.weights.sum() and val.weights.sum()
+    assert train.dense.shape[1] == 66 and train.tokens.shape[1] == 2
+    assert train.round_index is not None and train.frame_index is not None
+    assert train.frame_index.max() > train.frame_index.min()
+    assert train.macro_mask is not None and train.delay_mask is not None
+    assert train.macro_mask.shape == train.delay_mask.shape == (len(train), 55)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ml.train.cli",
+            *cli(
+                "bc",
+                out,
+                "--quiet",
+                "--override",
+                f"datasetPath={dataset}",
+                "--override",
+                "workers=9",
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=45,
+    )
+    assert not result.stdout
+    recipe = json.loads((out / "recipe.snapshot.json").read_text())
+    assert recipe["workers"] == 4 and recipe["quietCooldownMs"] == 150
+    bc = load_checkpoint(out / "checkpoint.pt")
+    grouped = tmp_path / "grpo"
+    main(
+        cli(
+            "grpo",
+            grouped,
+            "--init-weights",
+            str(out / "checkpoint.pt"),
+            "--override",
+            "workers=1",
+            "--override",
+            "groupSize=2",
+            "--override",
+            "klCoef=0.1",
+            "--override",
+            'opponentMix={"neural":1}',
+            "--override",
+            "frozenOpponents=" + json.dumps([str(out / "actor.json")]),
+        )
+    )
+    policy = load_checkpoint(grouped / "checkpoint.pt")
+    torch.testing.assert_close(bc.value_head.weight, policy.value_head.weight)
+    assert not torch.equal(bc.macro_head.weight, policy.macro_head.weight)

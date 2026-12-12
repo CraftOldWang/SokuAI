@@ -4,6 +4,7 @@
 """
 
 from pathlib import Path
+from collections.abc import Iterator
 
 import torch
 from torch import Tensor
@@ -66,6 +67,36 @@ def bc_loss(model: Policy, batch: BCDataset) -> Tensor:
     return -(logp * batch.weights).sum() / batch.weights.sum()
 
 
+def windows(dataset: BCDataset, run: TrainingRun) -> Iterator[BCDataset]:
+    """打乱窗口，保留窗口内的示范顺序。按轮次派生排列，支持断点续训。"""
+    r = run.recipe
+    if dataset.block_ids is not None and dataset.block_ids != r.blockIds:
+        raise ValueError("Dataset layout mismatch")
+    valid = torch.where(dataset.weights > 0)[0]
+    if not len(valid):
+        raise ValueError("No valid labels")
+    count = (len(valid) + r.batchSize - 1) // r.batchSize
+    cycle, offset = divmod(run.step, count)
+    generator = torch.Generator().manual_seed(r.seed + cycle)
+    for i in torch.randperm(count, generator=generator).tolist()[offset:]:
+        indices = valid[i * r.batchSize : (i + 1) * r.batchSize]
+        batch = dataset.select(indices, run.device)
+        if batch.episode_start is not None:
+            batch.episode_start[1:] |= (indices[1:] != indices[:-1] + 1).to(run.device)
+        yield batch
+
+
+def train_updates(run: TrainingRun, dataset: BCDataset) -> Policy:
+    """每次更新使用一个窗口，耗尽后重新洗牌。"""
+    end = run.step + run.recipe.updates
+    while run.step < end:
+        for batch in windows(dataset, run):
+            run.update(lambda: bc_loss(run.model, batch), epochs=run.recipe.epochs)
+            if run.step == end:
+                break
+    return run.finish()
+
+
 def train(
     recipe: Recipe,
     run_dir: Path,
@@ -78,18 +109,7 @@ def train(
 ) -> Policy:
     """校验数据布局并筛选正权重标签，按 epochs 轮打乱窗口但保留窗口内顺序，保存并交回策略。"""
     run = TrainingRun("bc", recipe, run_dir, model, sink, timer)
-    if dataset.block_ids is not None and dataset.block_ids != recipe.blockIds:
-        raise ValueError("Dataset layout mismatch")
-    valid = torch.where(dataset.weights > 0)[0]
-    if not len(valid):
-        raise ValueError("No valid labels")
     for _ in range(epochs):
-        # Shuffle windows, preserving the decision order within each window.
-        for i in torch.randperm((len(valid) + recipe.batchSize - 1) // recipe.batchSize).tolist():
-            indices = valid[i * recipe.batchSize : (i + 1) * recipe.batchSize]
-            batch = dataset.select(indices, run.device)
-            if batch.episode_start is not None:
-                # A filtered, invalid label may be the first row of the next episode.
-                batch.episode_start[1:] |= (indices[1:] != indices[:-1] + 1).to(run.device)
+        for batch in windows(dataset, run):
             run.update(lambda: bc_loss(run.model, batch))
     return run.finish()

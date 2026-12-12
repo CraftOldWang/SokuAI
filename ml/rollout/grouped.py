@@ -19,7 +19,7 @@ class GroupedRolloutCollector:
     def __init__(
         self,
         model: Policy,
-        branch: Callable[[EpisodeSpec, int], Shard],
+        branch: Callable[[EpisodeSpec, int], Shard] | None,
         gamma: float,
         group_size: int,
         *,
@@ -36,6 +36,8 @@ class GroupedRolloutCollector:
 
     def collect(self, anchors: Sequence[EpisodeSpec], steps: int) -> TransitionBatch:
         """检查每个分支只有一个环境且组内初始观测一致，再按起点和分支顺序采集 steps 步。"""
+        if self.branch is None:
+            raise ValueError("Missing branch factory")
         shards = []
         for anchor in anchors:
             group = [self.branch(anchor, i) for i in range(self.group_size)]
@@ -45,4 +47,14 @@ class GroupedRolloutCollector:
             ):
                 raise ValueError("Grouped rollouts must start at the same anchor")
             shards.extend(group)
+        return self.collect_shards(shards, steps)
+
+    def collect_shards(self, shards: Sequence[Shard], steps: int) -> TransitionBatch:
+        """按分片内环境顺序检查起点，允许一个工作进程承载多个分支。"""
+        observations = [obs for shard in shards for obs in shard.observations.values()]
+        if len(observations) % self.group_size or any(
+            len(set(observations[i : i + self.group_size])) != 1
+            for i in range(0, len(observations), self.group_size)
+        ):
+            raise ValueError("Grouped rollouts must start at the same anchor")
         return RolloutCollector(self.model, shards, self.gamma, sink=self.sink).collect(steps)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Literal
 
@@ -22,6 +22,7 @@ TERMS = {"winLoss", "damage", "spiritGuard", "combat"}
 @dataclass(frozen=True)
 class Recipe:
     """一次训练的配置，包含算法、观测块顺序、循环规则、奖励项、抽样权重与优化参数。"""
+
     schemaVersion: int
     algorithm: Algorithm
     blockIds: tuple[str, ...]
@@ -39,15 +40,32 @@ class Recipe:
     clip: float
     gaeLambda: float
     optimizer: Literal["adamw", "sgd"] = "adamw"
+    updates: int = 1
+    stepsPerUpdate: int = 64
+    workers: int = 2
+    envsPerWorker: int = 2
+    epochs: int = 2
+    device: Literal["auto", "cpu", "cuda"] = "auto"
+    datasetPath: str = ""
+    snapshotPoolPath: str = ""
+    initWeights: str = ""
+    frozenOpponents: tuple[str, ...] = ()
+    horizonFrames: int = 3600
+    entropyCoef: float = 0.01
+    valueCoef: float = 0.5
+    klCoef: float = 0.0
+    saveEvery: int = 10
+    quietCooldownMs: int = 0
 
 
 def parse_recipe(data: object) -> Recipe:
-    """将配置对象校验为 Recipe，schemaVersion 必须是整数 1，仅 optimizer 可省略，默认 adamw。
+    """将配置对象校验为 Recipe，schemaVersion 必须是整数 1，缺省训练选项沿用默认值。
 
     核对观测布局、奖励项、循环规则、抽样权重和超参数范围，未知字段也会报错。
     """
     if isinstance(data, dict):
-        data = {"optimizer": "adamw", **data}
+        defaults = {f.name: f.default for f in fields(Recipe) if f.default is not MISSING}
+        data = {**defaults, "frozenOpponents": [], **data}
     if not isinstance(data, dict) or data.keys() != {f.name for f in fields(Recipe)}:
         raise ValueError("Missing or unknown recipe fields")
     if type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1:
@@ -56,7 +74,12 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Unknown optimizer")
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
-    for key in ("blockIds", "rewardTerms"):
+    if data["device"] not in ("auto", "cpu", "cuda"):
+        raise ValueError("Invalid device")
+    for key in ("datasetPath", "snapshotPoolPath", "initWeights"):
+        if not isinstance(data[key], str):
+            raise ValueError("Invalid " + key)
+    for key in ("blockIds", "rewardTerms", "frozenOpponents"):
         seq = data[key]
         if (
             not isinstance(seq, list)
@@ -64,12 +87,16 @@ def parse_recipe(data: object) -> Recipe:
             or len(set(seq)) != len(seq)
         ):
             raise ValueError("Invalid " + key)
+    if any(not name.endswith(".json") for name in data["frozenOpponents"]):
+        raise ValueError("Expected .json frozen opponents")
     create_layout(tuple(data["blockIds"]))
     if set(data["rewardTerms"]) - TERMS or (data["algorithm"] != "bc" and not data["rewardTerms"]):
         raise ValueError("Invalid reward terms")
     semantics = data["recurrentSemantics"]
-    if semantics != load_worker_protocol_contract().recurrentSemantics or not all(
-        type(x) is bool for x in semantics.values()
+    if (
+        not isinstance(semantics, dict)
+        or semantics.keys() != load_worker_protocol_contract().recurrentSemantics.keys()
+        or not all(type(x) is bool for x in semantics.values())
     ):
         raise ValueError("Incompatible RecurrentSemantics")
     if data["sourceType"] not in ("human_replay", "synthetic_drill", "self_play"):
@@ -82,9 +109,26 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + k)
     OpponentPool(data["opponentMix"])
     lua_difficulties(data["luaDifficulties"])
-    for k in ("seed", "batchSize", "hiddenDim", "groupSize"):
+    for k in ("entropyCoef", "valueCoef", "klCoef"):
+        v = data[k]
+        if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+            raise ValueError("Invalid " + k)
+    for k in (
+        "seed",
+        "batchSize",
+        "hiddenDim",
+        "groupSize",
+        "updates",
+        "stepsPerUpdate",
+        "workers",
+        "envsPerWorker",
+        "epochs",
+        "horizonFrames",
+        "saveEvery",
+        "quietCooldownMs",
+    ):
         if type(data[k]) is not int or data[k] < (
-            0 if k == "seed" else 2 if k == "groupSize" else 1
+            0 if k in ("seed", "quietCooldownMs") else 2 if k == "groupSize" else 1
         ):
             raise ValueError("Invalid " + k)
     for k in ("learningRate", "clip", "gamma", "gaeLambda"):
@@ -96,6 +140,7 @@ def parse_recipe(data: object) -> Recipe:
             or (k in ("clip", "learningRate") and not v)
         ):
             raise ValueError("Invalid " + k)
+    data["frozenOpponents"] = tuple(data["frozenOpponents"])
     return Recipe(
         **{**data, "blockIds": tuple(data["blockIds"]), "rewardTerms": tuple(data["rewardTerms"])}
     )

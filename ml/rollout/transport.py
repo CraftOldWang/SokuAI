@@ -5,12 +5,15 @@ WorkerClient 负责收发时机，本层按网络布局解释小端字节流。
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from collections.abc import Mapping, Sequence
 from struct import Struct, pack, unpack
-from typing import BinaryIO
+from typing import IO
 
 from contracts import RecurrentSemantics, load_worker_protocol_contract
+from ml.sampling import EpisodeSpec
 from ml.networks import Layout, fingerprints
 from ml.networks.policy import DELAYS, MACROS
 
@@ -40,7 +43,7 @@ def step_payload(actions: Sequence[Action]) -> bytes:
     return pack("<I", len(actions)) + b"".join(pack("<IHH", *a) for a in actions)
 
 
-def read_exact(stream: BinaryIO, n: int) -> bytes:
+def read_exact(stream: IO[bytes], n: int) -> bytes:
     """循环读取直到凑齐 n 字节，管道提前关闭时抛出 EOFError。"""
     data = bytearray()
     while len(data) < n:
@@ -54,7 +57,7 @@ def read_exact(stream: BinaryIO, n: int) -> bytes:
 class BinaryTransport:
     """用工作进程编号和递增请求号匹配请求与响应，防止把回包交给错误的环境批次。"""
 
-    def __init__(self, reader: BinaryIO, writer: BinaryIO, worker_id: int):
+    def __init__(self, reader: IO[bytes], writer: IO[bytes], worker_id: int):
         """绑定一对二进制读写流和工作进程编号，首个发送请求从 1 编号。"""
         self.reader = reader
         self.writer = writer
@@ -93,60 +96,120 @@ class BinaryTransport:
         return read_exact(self.reader, size)
 
 
-def decode_result(payload: bytes, layout: Layout, ids: Sequence[int]) -> list[Transition]:
-    """按 ids 的预期顺序和 layout 解码转移，拒绝数量或路由错误、残缺字段和尾部多余字节。"""
-    offset = 0
+DECISION_EXTRA = 2 * MACROS + 2
+SUMMARY = Struct("<fIIIff")
 
-    def take(n: int) -> bytes:
-        """从当前偏移取出 n 字节并推进游标，越过包尾时立即报错。"""
-        nonlocal offset
-        offset += n
-        if offset > len(payload):
+
+@dataclass(frozen=True)
+class Telemetry:
+    """一批环境实际仿真时间及结束对局的统计，超时计入局数。"""
+
+    sim_ms: float
+    episodes_completed: int
+    wins: int
+    losses: int
+    mean_damage_dealt: float
+    mean_damage_taken: float
+
+
+def reset_payload(episodes: Mapping[int, EpisodeSpec]) -> bytes:
+    """按环境编号写入带字节长度的 UTF-8 对局配置。"""
+    data = bytearray(pack("<I", len(episodes)))
+    for env_id, episode in episodes.items():
+        raw = json.dumps(asdict(episode), ensure_ascii=False, allow_nan=False).encode("utf8")
+        data.extend(pack("<II", env_id, len(raw)))
+        data.extend(raw)
+    return bytes(data)
+
+
+class Decoder:
+    """按共享布局和提交顺序解码重置结果与转移。"""
+
+    def __init__(self, payload: bytes, layout: Layout, ids: Sequence[int]):
+        self.data = payload
+        self.offset = 0
+        self.layout = layout
+        if unpack("<I", self.take(4))[0] != len(ids):
+            raise ValueError("Unexpected worker record count")
+
+    def take(self, n: int) -> bytes:
+        self.offset += n
+        if self.offset > len(self.data):
             raise ValueError("Short worker packet")
-        return payload[offset - n : offset]
+        return self.data[self.offset - n : self.offset]
 
-    def boolean() -> bool:
-        """严格按单字节 0 或 1 解码标志，避免将异常值当成真。"""
-        b = take(1)[0]
+    def boolean(self) -> bool:
+        b = self.take(1)[0]
         if b > 1:
             raise ValueError("Invalid boolean")
         return bool(b)
 
-    def observation() -> Observation:
-        """逐块展开数值、编号及实体有效位，拒绝含非有限数值的观测。"""
+    def observation(self) -> Observation:
+        """实体块逐槽交错存放，按模型输入拆成三组。"""
         dense: list[float] = []
         tokens: list[int] = []
         validity: list[int] = []
-        for d, t, n in layout.entries:
+        for d, t, n in self.layout.entries:
             for _ in range(n or 1):
-                dense.extend(unpack(f"<{d}f", take(4 * d)))
-                tokens.extend(unpack(f"<{t}i", take(4 * t)))
+                dense.extend(unpack(f"<{d}f", self.take(4 * d)))
+                tokens.extend(unpack(f"<{t}i", self.take(4 * t)))
                 if n:
-                    validity.append(int(boolean()))
+                    validity.append(int(self.boolean()))
         if not all(map(math.isfinite, dense)):
             raise ValueError("Nonfinite observation")
         return Observation(tuple(dense), tuple(tokens), tuple(validity))
 
-    if unpack("<I", take(4))[0] != len(ids):
-        raise ValueError("Unexpected worker record count")
+    def decision(self, env_id: int) -> Observation:
+        if unpack("<I", self.take(4))[0] != env_id:
+            raise ValueError("Unexpected worker route")
+        obs = self.observation()
+        masks, delays = self.take(MACROS), self.take(MACROS)
+        forced, reset = self.boolean(), self.boolean()
+        if (
+            max(masks) != 1
+            or max(delays) >= 1 << DELAYS
+            or any(m and not d for m, d in zip(masks, delays))
+        ):
+            raise ValueError("Invalid action mask")
+        return Observation(
+            obs.dense, obs.tokens, obs.validity, tuple(masks), tuple(delays), reset, forced
+        )
+
+    def finish(self) -> None:
+        if self.offset != len(self.data):
+            raise ValueError("Trailing bytes")
+
+
+def decode_result(
+    payload: bytes, layout: Layout, ids: Sequence[int]
+) -> tuple[list[Transition], Telemetry]:
+    """校验步进回包，末帧只包含估值所需的特征。"""
+    reader = Decoder(payload, layout, ids)
+    stats = Telemetry(*SUMMARY.unpack(reader.take(SUMMARY.size)))
+    if (
+        stats.wins + stats.losses > stats.episodes_completed
+        or stats.episodes_completed > len(ids)
+        or not all(
+            math.isfinite(x) and x >= 0
+            for x in (stats.sim_ms, stats.mean_damage_dealt, stats.mean_damage_taken)
+        )
+    ):
+        raise ValueError("Invalid worker telemetry")
     rows = []
     for env_id in ids:
-        if unpack("<I", take(4))[0] != env_id:
-            raise ValueError("Unexpected worker route")
-        obs = observation()
-        reward, dt, discount = unpack("<fIf", take(12))
+        obs = reader.decision(env_id)
+        reward, dt, discount = unpack("<fIf", reader.take(12))
         row = Transition(
             env_id,
             obs,
             reward,
             dt,
             discount,
-            boolean(),
-            boolean(),
-            observation() if boolean() else None,
+            reader.boolean(),
+            reader.boolean(),
+            reader.observation() if reader.boolean() else None,
         )
         row.validate()
         rows.append(row)
-    if offset != len(payload):
-        raise ValueError("Trailing bytes")
-    return rows
+    reader.finish()
+    return rows, stats

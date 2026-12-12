@@ -21,6 +21,7 @@ export type { Decision, MacroAction };
 export interface DecisionTransition extends SemiMdpTransition<FeatureBuffers> {
   /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
   readonly next: Decision;
+  readonly summary?: { score: number; dealt: number; taken: number };
 }
 /** 策略只在可选宏动作时交互，两次决策间隔可变。 */
 export interface DecisionEnv {
@@ -35,6 +36,7 @@ export interface DecisionEnv {
 export interface MacroEnvOptions extends Omit<EpisodeOptions, 'autoReset'>, MacroOptions {
   gamma: number;
   recurrent?: RecurrentObserver;
+  emitForced?: boolean;
 }
 
 /** 按决策推进的半马尔可夫环境，内部保留每帧奖励的时间顺序。 */
@@ -44,6 +46,9 @@ export class MacroEnv implements DecisionEnv {
   readonly #options: MacroEnvOptions;
   readonly #episode: Episode;
   #spec!: ResetSpec;
+  #forced = false;
+  #dealt = 0;
+  #taken = 0;
   #controller!: MacroController;
   /** 校验折现率在零到一之间，并统一控制器和环境的观测布局。 */
   constructor(options: MacroEnvOptions) {
@@ -53,16 +58,23 @@ export class MacroEnv implements DecisionEnv {
     this.#options = { ...options, layout: this.layout, semantics: this.semantics };
     this.#episode = new Episode({ ...options, autoReset: false });
   }
+  #inspect() {
+    const view = this.#episode.view;
+    const decision = this.#controller.inspect(view);
+    this.#forced = !decision && !!this.#options.emitForced && this.semantics.observeForcedSpan;
+    return this.#forced ? this.#controller.forcedDecision(view) : decision;
+  }
   /** 跳过开局硬直等无人决策的帧，首个决策前就结束会报错。 */
   reset(spec: ResetSpec): Decision {
     const episode = this.#episode;
     const initial = episode.reset(spec);
     this.#spec = spec;
+    this.#dealt = this.#taken = 0;
     const context = contextFor(initial, episode.side, this.#options.data, spec.seed);
     this.#controller = new MacroController(context, this.#options, this.#options.recurrent);
     // A snapshot may start in hitstop. No policy action owns this leading span.
     for (;;) {
-      const decision = this.#controller.inspect(episode.view);
+      const decision = this.#inspect();
       if (decision) return decision;
       if (episode.step(this.#controller.word()).finalObservation)
         throw Error('Episode ended before first decision');
@@ -75,8 +87,17 @@ export class MacroEnv implements DecisionEnv {
     let reward = 0,
       durationFrames = 0;
     for (;;) {
-      const word = this.#controller.word(durationFrames === 0 ? action : undefined);
+      const word = this.#controller.word(
+        durationFrames === 0 && !this.#forced ? action : undefined,
+      );
+      const before = this.#episode.view;
+      const side = this.#episode.side;
       const tick = this.#episode.step(word);
+      const after = tick.observation;
+      if (before.currentRound === after.currentRound) {
+        this.#taken += Math.max(0, before.players[side].hp - after.players[side].hp);
+        this.#dealt += Math.max(0, before.players[1 - side].hp - after.players[1 - side].hp);
+      }
       reward += gamma ** durationFrames * tick.reward;
       durationFrames++;
       const { terminated, truncated } = tick;
@@ -85,9 +106,16 @@ export class MacroEnv implements DecisionEnv {
         ? this.#controller.observation(tick.finalObservation)
         : null;
       /** 后续交互的决策点，若本步结束或截断则属于重置后的新局。 */
-      const next = finalObservation
-        ? this.reset(this.#spec)
-        : this.#controller.inspect(tick.observation);
+      const summary = finalObservation
+        ? {
+            score: terminated
+              ? after.players[side].roundsWon - after.players[1 - side].roundsWon
+              : 0,
+            dealt: this.#dealt,
+            taken: this.#taken,
+          }
+        : undefined;
+      const next = finalObservation ? this.reset(this.#spec) : this.#inspect();
       if (next)
         return {
           reward,
@@ -96,6 +124,7 @@ export class MacroEnv implements DecisionEnv {
           terminated,
           truncated,
           finalObservation,
+          summary,
           next,
         };
     }

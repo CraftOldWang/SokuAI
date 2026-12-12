@@ -4,6 +4,9 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import Literal
+
+from .replay_split import grouped_split
 
 import torch
 from torch import Tensor
@@ -68,17 +71,32 @@ class BCDataset:
         )
 
     @classmethod
-    def load(cls, path: Path, *, repeat_weight: float = 1.0, demo_weight: float = 1.0) -> BCDataset:
+    def load(
+        cls,
+        path: Path,
+        *,
+        repeat_weight: float = 1.0,
+        demo_weight: float = 1.0,
+        block_ids: Sequence[str] | None = None,
+        split: Literal["all", "train", "val"] = "all",
+        seed: int = 7,
+    ) -> BCDataset:
+        """按导出布局映射列，支持按块重排和按录像组划分训练集、验证集。"""
         meta = json.loads((path / "meta.json").read_text(encoding="utf8"))
         layout = create_layout(tuple(meta["blockIds"]))
         if meta["layoutFingerprint"] != layout.fingerprint or meta["macroCount"] != MACROS:
             raise ValueError("Incompatible BC layout")
         n = int(meta["totalMacroSteps"])
 
+        if n < 1 or split not in ("all", "train", "val"):
+            raise ValueError("Empty dataset or invalid split")
+
         def column(name: str, dtype: torch.dtype, width: int = 1) -> Tensor:
             file = path / name
             if file.stat().st_size != n * width * dtype.itemsize:
                 raise ValueError("Invalid column " + name)
+            if not width:
+                return torch.empty((n, 0), dtype=dtype)
             data = torch.from_file(str(file), size=n * width, dtype=dtype)
             return data if width == 1 else data.view(n, width)
 
@@ -102,19 +120,60 @@ class BCDataset:
             if episode["start"] > 0:
                 repeat[episode["start"] - 1] = False
         weight[1:][repeat] *= repeat_weight
-        return cls(
-            column("dense.f32", torch.float32, layout.dense_dim + layout.capacity),
-            column("tokens.i32", torch.int32, layout.token_dim).long(),
+        dense = column("dense.f32", torch.float32, layout.dense_dim + layout.capacity)
+        tokens = column("tokens.i32", torch.int32, layout.token_dim)
+        requested = layout if block_ids is None else create_layout(tuple(block_ids))
+        if requested != layout:
+            if not set(requested.block_ids).issubset(layout.block_ids):
+                raise ValueError("Missing dataset blocks, re-export with --blocks")
+            offsets: dict[str, tuple[list[int], list[int], list[int]]] = {}
+            d, t, m = 0, 0, layout.dense_dim
+            for key, (dw, tw, slots) in zip(layout.block_ids, layout.entries):
+                end_d, end_t = d + dw * (slots or 1), t + tw * (slots or 1)
+                offsets[key] = (
+                    list(range(d, end_d)),
+                    list(range(t, end_t)),
+                    list(range(m, m + slots)),
+                )
+                d, t, m = end_d, end_t, m + slots
+
+            def indices(i: int) -> list[int]:
+                return [j for key in requested.block_ids for j in offsets[key][i]]
+
+            dense = dense[:, indices(0) + indices(2)]
+            tokens = tokens[:, indices(1)]
+        macro_mask = column("macro_masks.u8", torch.uint8, MACROS)
+        delay_mask = column("delay_masks.u8", torch.uint8, MACROS)
+        chosen = macro[:, None]
+        legal = macro_mask.gather(1, chosen).flatten().bool()
+        buckets = delay_mask.gather(1, chosen).flatten()
+        if (valid & (~legal | ((buckets & (1 << delay)) == 0))).any():
+            raise ValueError("Illegal BC label")
+        dataset = cls(
+            dense,
+            tokens.long(),
             macro,
             delay,
             weight,
             position("round_index"),
             position("frame_index"),
-            column("macro_masks.u8", torch.uint8, MACROS),
-            column("delay_masks.u8", torch.uint8, MACROS),
-            layout.block_ids,
+            macro_mask,
+            delay_mask,
+            requested.block_ids,
             starts,
         )
+        if split == "all":
+            return dataset
+        groups = {str(ep["group"]) for ep in meta["episodes"]}
+        if len(groups) == 1 and split == "train":
+            return dataset
+        partition = grouped_split(groups, seed)
+        selected = set(partition["trainSets"] if split == "train" else partition["valSets"])
+        keep = torch.zeros(n, dtype=torch.bool)
+        for ep in meta["episodes"]:
+            if str(ep["group"]) in selected:
+                keep[ep["start"] : ep["start"] + ep["length"]] = True
+        return dataset.select(torch.where(keep)[0])
 
 
 def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = None) -> BCDataset:

@@ -32,7 +32,7 @@ def test_reward_accounting_threshold():
 
 def test_grouped_rollout_excludes_reset_tail_and_critic(tmp_path):
     torch.manual_seed(3)
-    recipe = replace(starter("grpo"), groupSize=2, hiddenDim=8)
+    recipe = replace(starter("grpo"), groupSize=2, hiddenDim=8, device="cpu")
     model = Policy(StateEncoder(recipe.blockIds, 8))
     anchors = [EpisodeSpec(i, "lua") for i in range(2)]
     batch = GroupedRolloutCollector(model, shard, recipe.gamma, 2).collect(anchors, 4)
@@ -46,7 +46,9 @@ def test_grouped_rollout_excludes_reset_tail_and_critic(tmp_path):
     before = model.value_head.weight.clone()
     grpo.train(recipe, tmp_path / "groups", shard, model=model)
     torch.testing.assert_close(before, model.value_head.weight, rtol=0, atol=0)
-    ppo.train(replace(starter("ppo"), hiddenDim=8), tmp_path / "ordinary", shard, model=model)
+    ppo.train(
+        replace(starter("ppo"), hiddenDim=8, device="cpu"), tmp_path / "ordinary", shard, model=model
+    )
     assert not torch.equal(before, model.value_head.weight)
     assert len((tmp_path / "ordinary/updates.jsonl").read_text().splitlines()) == 2
 

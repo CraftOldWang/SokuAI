@@ -78,7 +78,7 @@ def test_recipe_and_sampling(tmp_path: Path) -> None:
         {"unknown": 1},
         {"rewardTerms": ["unknown"]},
         {"blockIds": ["bad"]},
-        {"recurrentSemantics": {"resetOnRound": False, "observeForcedSpan": False}},
+        {"recurrentSemantics": {"resetOnRound": 0, "observeForcedSpan": False}},
         {"luaDifficulties": {"hard": -1}},
     ):
         with pytest.raises(ValueError):
@@ -192,7 +192,7 @@ def test_cpu_training_smoke(tmp_path: Path) -> None:
         ("grpo", grpo.train, shard),
     ):
         path = tmp_path / name
-        recipe = replace(starter(name), hiddenDim=8)
+        recipe = replace(starter(name), hiddenDim=8, device="cpu")
         net = Policy(StateEncoder(recipe.blockIds, 8))
         before = net.macro_head.weight.detach().clone()
         recurrent = net.encoder.gru.weight_hh.detach().clone()
