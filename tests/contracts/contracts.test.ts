@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  assertContractCompatible,
+  computeContractFingerprint,
+  loadActionContract,
+  loadObservationContract,
+  loadWorkerProtocolContract,
+} from '../../contracts/index.ts';
+import {
+  DELAY_BUCKETS,
+  MACRO_COUNT,
+  MACRO_NAMES,
+  MACRO_OUTCOME,
+} from '../../ml/macro-vocabulary.mjs';
+
+test('action IDs, outcomes and delay buckets match the legacy vocabulary', () => {
+  const actions = loadActionContract();
+  assert.equal(actions.schemaVersion, 1);
+  assert.equal(actions.macroNames.length, MACRO_COUNT);
+  assert.equal(new Set(actions.macroNames).size, MACRO_COUNT);
+  assert.deepEqual(actions.macroNames, MACRO_NAMES);
+  assert.deepEqual(actions.outcomeCodes, MACRO_OUTCOME);
+  assert.deepEqual(actions.delayBuckets, DELAY_BUCKETS);
+});
+
+test('the observation registry specifies dense values, tokens and masked entity slots', () => {
+  const observation = loadObservationContract();
+  assert.equal(observation.schemaVersion, 1);
+  assert.deepEqual(observation.blocks.self, { kind: 'dense', dtype: 'float32', width: 29 });
+  assert.deepEqual(observation.blocks.actions, {
+    kind: 'tokens',
+    dtype: 'int32',
+    tokens: ['selfAct', 'oppAct'],
+  });
+  const entities = observation.blocks.projectiles;
+  assert.ok(entities.kind === 'entities');
+  assert.ok(entities.capacity > 0);
+  assert.equal(entities.dense.width, entities.denseFields.length);
+  assert.deepEqual(entities.validityMask, { dtype: 'uint8', valid: 1, invalid: 0 });
+});
+
+test('the worker contract specifies a versioned header and semi-MDP transitions', () => {
+  const protocol = loadWorkerProtocolContract();
+  assert.equal(protocol.schemaVersion, 1);
+  assert.equal(protocol.byteOrder, 'little-endian');
+  assert.deepEqual(
+    protocol.header.map(({ name }) => name),
+    ['schemaVersion', 'packetType', 'workerId', 'requestId', 'payloadBytes'],
+  );
+  assert.equal(typeof protocol.recurrentSemantics.resetOnRound, 'boolean');
+  assert.equal(typeof protocol.recurrentSemantics.observeForcedSpan, 'boolean');
+  assert.deepEqual(
+    protocol.semiMdpTransition.map(({ name }) => name),
+    ['reward', 'durationFrames', 'discount', 'terminated', 'truncated', 'finalObservation'],
+  );
+});
+
+test('canonical fingerprint ignores object key order and detects incompatible contracts', () => {
+  assert.equal(
+    computeContractFingerprint({ outer: { b: 1, a: ['x', 'y'] }, version: 1 }),
+    computeContractFingerprint({ version: 1, outer: { a: ['x', 'y'], b: 1 } }),
+  );
+  assert.notEqual(computeContractFingerprint([1, 2]), computeContractFingerprint([2, 1]));
+  assert.throws(() => computeContractFingerprint({ value: Number.NaN }), /must be finite/);
+
+  const action = loadActionContract();
+  const expectedHash = computeContractFingerprint(action);
+  assert.match(expectedHash, /^[a-f\d]{64}$/);
+  assert.doesNotThrow(() => assertContractCompatible(action, expectedHash));
+  assert.throws(
+    () => assertContractCompatible(action, { ...action, delayBuckets: [0, 1, 2] }),
+    /Contract fingerprint mismatch/,
+  );
+});

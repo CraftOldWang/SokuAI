@@ -2,6 +2,9 @@
   "name": "sokuai",
   "private": true,
   "devDependencies": {
-    "prettier": "3.10.2"
-  }
+    "@types/node": "^24.19.5",
+    "prettier": "3.10.2",
+    "typescript": "^6.0.2"
+  },
+  "type": "module"
 }
