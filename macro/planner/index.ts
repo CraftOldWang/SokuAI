@@ -18,6 +18,7 @@ export {
 export {
   extractMacroMasks as extractYoumuMacroMasks,
   hasMacroDecision as hasYoumuMacroDecision,
+  createYoumuDecisionPlans,
   createCancelClock,
   didCycleHand,
   type YoumuOptions,

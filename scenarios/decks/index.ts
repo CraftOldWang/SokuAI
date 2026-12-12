@@ -53,14 +53,15 @@ export interface ScenarioSpec extends DeckConfig {
 export function youmuMatchScenario(
   deckPolicy: Exclude<DeckPolicy, 'empty'>,
   neural: boolean,
+  opponentChar = 5,
 ): ScenarioSpec {
-  const characters = [5, 5] as const;
+  const characters = [5, opponentChar] as const;
   if (deckPolicy !== 'mainstream') return { characters, deckPolicy };
   return {
     characters,
     deckPolicy,
     p1Deck: getMainstreamOpponentDeck(5),
-    p2Deck: neural ? getMainstreamOpponentDeck(5) : [...DEFAULT_DECKS[1]],
+    p2Deck: neural ? getMainstreamOpponentDeck(opponentChar) : [...DEFAULT_DECKS[1]],
   };
 }
 

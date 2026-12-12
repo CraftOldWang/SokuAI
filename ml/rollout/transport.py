@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from collections.abc import Mapping, Sequence
 from struct import Struct, pack, unpack
 from typing import IO
@@ -51,7 +52,12 @@ def step_payload(actions: Sequence[Action]) -> bytes:
 
 def read_exact(stream: IO[bytes], n: int) -> bytes:
     """循环读取直到凑齐 n 字节，管道提前关闭时抛出 EOFError。"""
-    data = bytearray()
+    first = stream.read(n)
+    if len(first) == n:
+        return first
+    if not first:
+        raise EOFError("Worker closed the pipe")
+    data = bytearray(first)
     while len(data) < n:
         chunk = stream.read(n - len(data))
         if not chunk:
@@ -128,17 +134,30 @@ def reset_payload(episodes: Mapping[int, EpisodeSpec]) -> bytes:
     return bytes(data)
 
 
+@lru_cache(maxsize=32)
+def _observation_fields(layout: Layout) -> tuple[Struct, Struct, Struct]:
+    """按布局编译三种视图，用填充字节跳过交错槽中属于其他列的数据。"""
+    dense = tokens = validity = "<"
+    for d, t, n in layout.entries:
+        rows = n or 1
+        dense += f"{d}f{4 * t + bool(n)}x" * rows
+        tokens += (f"{4 * d}x{t}i" + ("x" if n else "")) * rows
+        validity += (f"{4 * (d + t)}x" + ("B" if n else "")) * rows
+    return Struct(dense), Struct(tokens), Struct(validity)
+
+
 class Decoder:
     """按共享布局和提交顺序解码重置结果与转移。"""
 
     def __init__(self, payload: bytes, layout: Layout, ids: Sequence[int]):
-        self.data = payload
+        self.data = memoryview(payload)
         self.offset = 0
-        self.layout = layout
+        self.fields = _observation_fields(layout)
         if unpack("<I", self.take(4))[0] != len(ids):
             raise ValueError("Unexpected worker record count")
 
-    def take(self, n: int) -> bytes:
+    def take(self, n: int) -> memoryview:
+        """检查剩余长度，返回原包的只读视图。"""
         self.offset += n
         if self.offset > len(self.data):
             raise ValueError("Short worker packet")
@@ -152,21 +171,19 @@ class Decoder:
 
     def observation(self, *, final: bool = False) -> Observation:
         """实体块逐槽交错存放，按模型输入拆成三组。"""
-        dense: list[float] = []
-        tokens: list[int] = []
-        validity: list[int] = []
-        for d, t, n in self.layout.entries:
-            for _ in range(n or 1):
-                dense.extend(unpack(f"<{d}f", self.take(4 * d)))
-                tokens.extend(unpack(f"<{t}i", self.take(4 * t)))
-                if n:
-                    validity.append(int(self.boolean()))
+        floats, ids, flags = self.fields
+        raw = self.take(floats.size)
+        dense = floats.unpack(raw)
+        tokens = ids.unpack(raw)
+        validity = flags.unpack(raw)
+        if max(validity, default=0) > 1:
+            raise ValueError("Invalid boolean")
         if not all(map(math.isfinite, dense)):
             raise ValueError("Nonfinite observation")
         return Observation(
-            tuple(dense),
-            tuple(tokens),
-            tuple(validity),
+            dense,
+            tokens,
+            validity,
             round_start=self.boolean() if final else False,
         )
 

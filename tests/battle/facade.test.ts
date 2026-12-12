@@ -17,7 +17,7 @@ import {
 import { advance, loadMatchData, startMatch } from '../../battle/engine.ts';
 import { createHeadlessEnv } from '../../env/headless.ts';
 import { extractBattleEvents } from '../../battle/events.ts';
-import { ForecastSession } from '../../battle/forecast/index.ts';
+import { ForecastSession, setForecastAction } from '../../battle/forecast/index.ts';
 import { getInstrumentedEngine } from '../../battle/instrumentation.ts';
 import * as query from '../../battle/queries/index.ts';
 import { LocalSimulatorRuntime, type GameRuntime } from '../../battle/runtime.ts';
@@ -263,6 +263,29 @@ test('forecast receipts and reusable prefixes agree with independent full frames
       }
     }
     assert.deepEqual(state, initial);
+  }
+});
+
+test('灵梦地面和空中攻击的预测分支与独立仿真一致', () => {
+  const { UP, CHANGE_CARD, USE_CARD, D } = INPUT_BITS;
+  const metadata = { normalLocks: { ground: [], air: [] }, moves: new Map() };
+  const initial = startMatch(data, 5, 7, 14, CHARACTER_ID.REIMU);
+  for (const action of [303, 309, 414]) {
+    let state = cloneBattleState(initial);
+    if (action !== 303) state.players[1].positionY = 190;
+    setForecastAction(state, data, 1, action);
+    for (let tick = 0; tick < 24 && state.players[1].actionId === action; tick++) {
+      if (tick % 4 === 0) {
+        const session = new ForecastSession(state, 1, data, metadata);
+        for (const word of [0, A, LEFT | B, DOWN | C, D | RIGHT, UP, CHANGE_CARD, USE_CARD]) {
+          const expected = advance(state, 0, word, data);
+          const receipt = session.receipt(session.root, word);
+          assert.equal(receipt.actionId, expected.players[1].actionId);
+          assert.deepEqual(session.fork(session.root, word).state, expected);
+        }
+      }
+      state = advance(state, 0, 0, data);
+    }
   }
 });
 

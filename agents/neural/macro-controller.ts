@@ -15,6 +15,7 @@ import {
   type FeatureLayout,
 } from '../../features/index.ts';
 import {
+  createYoumuDecisionPlans,
   createCancelClock,
   createGenericMacroExecutor,
   createYoumuMacroExecutor,
@@ -69,10 +70,10 @@ export class MacroController {
   readonly semantics: RecurrentSemantics;
   readonly #observer?: RecurrentObserver;
   readonly #context: AgentContext;
-  readonly #options: MacroOptions;
   readonly #clock = createCancelClock();
   readonly #writer: FeatureWriter;
   readonly #generic: boolean;
+  readonly #settings;
   #executor!: MacroExecutor;
   #round?: number;
   #pendingReset = true;
@@ -85,20 +86,17 @@ export class MacroController {
     this.layout = options.layout ?? createLayout();
     this.#writer = new FeatureWriter(this.layout);
     this.semantics = options.semantics ?? defaultSemantics;
-    this.#options = options;
     this.#generic =
       (options.macroMode ?? (context.charId === 5 ? 'youmu' : 'generic')) === 'generic';
     if (!this.#generic && context.charId !== 5) throw Error('Youmu executor requires character 5');
     this.#observer = observer;
     this.#observer?.reset(this.semantics);
-  }
-  #settings() {
-    const { side, data, charId } = this.#context;
-    return {
-      side,
-      data,
-      charId,
-      holdCadence: this.#options.holdCadence,
+    this.#settings = {
+      side: context.side,
+      data: context.data,
+      charId: context.charId,
+      decisionPlans: this.#generic ? undefined : createYoumuDecisionPlans(),
+      holdCadence: options.holdCadence,
       actionable: true,
       v3: true,
       v4: true,
@@ -129,7 +127,7 @@ export class MacroController {
     this.#view = view;
     this.#decision = undefined;
     const { state, currentRound, frame } = view;
-    const settings = this.#settings();
+    const settings = this.#settings;
     const { side } = settings;
     if (currentRound !== this.#round) {
       if (this.#round !== undefined && this.semantics.resetOnRound) {

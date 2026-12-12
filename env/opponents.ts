@@ -3,13 +3,14 @@
  * 环境提交对手描述，工厂调用相应玩家模块返回统一逐帧接口。
  */
 
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import type { FrameAgent } from '../agents/frame-agent.ts';
+import { createAgent, decodeModel, makeRng } from '../agents/neural/policy.ts';
 import { createGodAgent, createYoumuAgent } from '../agents/lua/index.ts';
 import { ScriptedFrameAgent, type SparringProfile } from '../agents/scripted/index.ts';
 import {
   NeuralFrameAgent,
-  loadMacroModel,
+  decodeMacroModel,
   type InferenceBackend,
   type NeuralOptions,
 } from '../agents/neural/index.ts';
@@ -25,19 +26,54 @@ export type OpponentSpec =
   | ({ type: 'neural'; options?: NeuralOptions } & (
       { backend: InferenceBackend } | { modelPath: string | URL }
     ));
-// Actor JSON is atomically replaced during self-play. Refresh only when the file changes.
-const models = new Map<string, { version: string; backend: ReturnType<typeof loadMacroModel> }>();
-async function cachedOpponent(path: string | URL) {
+/** 新配方按指纹校验，旧版冻结对手沿用原有特征和动作解码器。 */
+async function loadActor(path: string | URL) {
+  const source = JSON.parse(await readFile(path, 'utf8'));
+  if (source?.arch !== 'gru_macro' || source.recipe !== undefined || source.fingerprints)
+    return decodeMacroModel(source);
+  if (!['generic-macro-v3', 'youmu-allchar-macro-v5'].includes(source.macroSchema))
+    throw Error('Unsupported frozen macro schema');
+  const policy = await decodeModel(source);
+  return { policy, charId: Number(policy.charId) };
+}
+
+const models = new Map<string, { version: string; backend: ReturnType<typeof loadActor> }>();
+/** 文件替换时刷新权重，每局独立创建控制器、随机源和循环记忆。 */
+export async function buildFrozenOpponent(path: string | URL, options?: NeuralOptions) {
   const file = await stat(path, { bigint: true });
   const key = String(path);
   const version = [file.ino, file.mtimeNs, file.size].join('/');
   let entry = models.get(key);
   if (entry?.version !== version) {
-    entry = { version, backend: loadMacroModel(path) };
+    entry = { version, backend: loadActor(path) };
     models.set(key, entry);
   }
   try {
-    return (await entry.backend).fork();
+    const actor = await entry.backend;
+    if ('fork' in actor)
+      return { opponent: new NeuralFrameAgent(actor.fork(), options), charId: 5 };
+    const { policy, charId } = actor;
+    let player: ReturnType<typeof createAgent> | undefined;
+    const opponent: FrameAgent = {
+      id: options?.id ?? 'neural',
+      /** 用模型绑定的角色和本局种子重新初始化旧版策略。 */
+      reset(context) {
+        if (context.charId !== charId) throw Error('Frozen opponent character mismatch');
+        player = createAgent(policy, {
+          ...context,
+          rng: options?.rng ?? makeRng(context.seed),
+          temp: options?.temperature ?? 0,
+          delayTemp: options?.delayTemperature ?? options?.temperature ?? 0,
+          lazyMask: policy.macroMode === 'generic' && policy.skipForcedObservation,
+        });
+      },
+      /** 旧版策略直接消费当前帧的完整状态。 */
+      step(view) {
+        if (!player) throw Error('Frozen opponent needs reset');
+        return player.word(view.state);
+      },
+    };
+    return { opponent, charId };
   } catch (error) {
     if (models.get(key) === entry) models.delete(key);
     throw error;
@@ -59,10 +95,9 @@ export async function buildOpponent(spec: OpponentSpec): Promise<FrameAgent> {
     case 'scripted':
       return new ScriptedFrameAgent(spec.profile);
     case 'neural':
-      return new NeuralFrameAgent(
-        'backend' in spec ? spec.backend : await cachedOpponent(spec.modelPath),
-        spec.options,
-      );
+      return 'backend' in spec
+        ? new NeuralFrameAgent(spec.backend, spec.options)
+        : (await buildFrozenOpponent(spec.modelPath, spec.options)).opponent;
     case 'defense-sparring':
       return new ScriptedFrameAgent({ wakeupMix: spec.wakeupMix, whiffPunish: spec.whiffPunish });
     default:

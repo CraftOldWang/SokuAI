@@ -8,6 +8,36 @@ from ml.rollout import Observation, RolloutCollector, Shard, Transition
 from ml.train.recipes import starter
 
 
+def test_log_prob_overlaps_simulation(monkeypatch):
+    """所有分片先开始仿真，联合概率在收包前按原微批次计算。"""
+    from ml.networks import PolicyOutput
+
+    events = []
+    original = PolicyOutput.log_prob
+
+    def record(self, delay):
+        """记录概率计算时机并保留实际计算结果。"""
+        events.append("prob")
+        return original(self, delay)
+
+    class Tracked(Stub):
+        def submit(self, actions):
+            """记录动作提交顺序。"""
+            events.append(f"send{self.branch}")
+            super().submit(actions)
+
+        def receive(self):
+            """记录分片接收顺序。"""
+            events.append(f"receive{self.branch}")
+            return super().receive()
+
+    monkeypatch.setattr(PolicyOutput, "log_prob", record)
+    model = Policy(StateEncoder(starter("ppo").blockIds, 8))
+    shards = [Shard(Tracked(i), {0: OBS}) for i in range(2)]
+    RolloutCollector(model, shards, 0.997, micro_batch=1).collect(1)
+    assert events == ["send0", "send1", "prob", "prob", "receive0", "receive1"]
+
+
 class RefillWorker(Stub):
     def receive(self):
         rows = super().receive()

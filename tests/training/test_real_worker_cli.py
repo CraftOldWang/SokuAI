@@ -77,6 +77,38 @@ def test_two_persistent_workers(tmp_path: Path) -> None:
     assert all(p.poll() == 0 for p in processes)
 
 
+def test_frozen_generic_worker(tmp_path: Path) -> None:
+    """旧版通用对手按角色开局，复用文件时两局记忆独立，学习方仍用配方布局。"""
+    path = tmp_path / "rival.json"
+    subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            "import { recurrentFixture } from './tests/helpers/policy-fixtures.mjs';"
+            "import { writeFileSync } from 'node:fs';"
+            "const m = recurrentFixture({cards:true, charId:0});"
+            "m.skipForcedObservation=true; writeFileSync(process.argv[1],JSON.stringify(m));",
+            str(path),
+        ],
+        check=True,
+    )
+    with SubprocessWorkerPool(
+        1,
+        create_layout(("self", "actions")),
+        worker_script=WORKER_SCRIPT,
+        worker_args=["--deck-policy", "mainstream"],
+        horizon=500,
+        gamma=0.997,
+    ) as pool:
+        worker = pool.clients[0]
+        spec = EpisodeSpec(7, "neural:" + str(path))
+        obs = worker.reset({1: spec, 2: EpisodeSpec(7, "neural", str(path))})
+        assert obs[1] == obs[2]
+        first = [worker.step([(1, 0, 0)])[0].observation for _ in range(6)]
+        assert first == [worker.step([(2, 0, 0)])[0].observation for _ in range(6)]
+
+
 def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
     args = cli(
         "ppo",

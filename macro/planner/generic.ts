@@ -119,12 +119,14 @@ function wordVariants(base: number[]) {
   }
   return variants;
 }
+/** 招式表探测只分叉一帧，复用预测层的按字段复制。 */
 function step(state: BattleState, side: Side, word: number, data: BattleData) {
-  return advance(state, side ? 0 : word, side ? word : 0, data, {});
+  return advance(state, side ? 0 : word, side ? word : 0, data, { cloneFrame: cloneForecastFrame });
 }
 
 // Record the dispatched action, including aliases, with clean input history. Skill
 // levels are copied from the live fighter so alternate cards get their own map.
+/** 用初始战局和当前技能等级建立可复用的招式表。 */
 function profile(data: BattleData, p: PlayerState) {
   let chars = cache.get(data);
   if (!chars) cache.set(data, (chars = new Map()));

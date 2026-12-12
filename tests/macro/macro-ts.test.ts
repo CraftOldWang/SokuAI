@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadMatchData, startMatch, advance } from '../../battle/engine.ts';
+import { setForecastAction } from '../../battle/forecast/index.ts';
 import { loadActionContract } from '../../contracts/index.ts';
 import {
   MACRO_NAMES,
@@ -11,6 +12,8 @@ import {
   CARD_ONLY_CADENCE,
   createGenericMacroExecutor,
   createYoumuMacroExecutor,
+  createYoumuDecisionPlans,
+  extractYoumuMacroMasks,
   labelGenericDecision,
   forcedSpan,
   tapeFor,
@@ -53,6 +56,64 @@ test('both executors agree on hold cadence, normal input and receipt for both se
       }
     }
 });
+test('妖梦执行器只消费本帧本席位的计划，跨帧重新校验', () => {
+  const state = startMatch(data);
+  let reads = 0;
+  const counted = {
+    ...data,
+    /** 统计规划阶段和启动阶段实际查询的动作表次数。 */
+    actionSequences(...args: Parameters<typeof data.actionSequences>) {
+      reads++;
+      return data.actionSequences(...args);
+    },
+  };
+  const options = {
+    side: 0 as const,
+    data: counted,
+    v5: true,
+    decisionPlans: createYoumuDecisionPlans(),
+  };
+  const masks = extractYoumuMacroMasks(state, 0, options);
+  assert.ok(masks.delayMask[28] & 1);
+  assert.ok(reads > 0);
+  // 另一场对局会覆盖共享临时区，不应影响已交给控制器的计划。
+  extractYoumuMacroMasks(state, 1, { data, v5: true });
+  reads = 0;
+  const executor = createYoumuMacroExecutor(options);
+  executor.startMacro(state, 28, 0);
+  assert.equal(reads, 0);
+  assert.equal(executor.nextWord(state), 16);
+  extractYoumuMacroMasks(state, 0, options);
+  state.frame++;
+  state.players[0].hp = 0;
+  assert.throws(() => createYoumuMacroExecutor(options).startMacro(state, 28), /Illegal/);
+});
+
+test('妖梦取消窗口内每个合法延迟桶与单独规划的执行结果一致', () => {
+  const state = startMatch(data);
+  setForecastAction(state, data, 0, 330);
+  state.players[0].collisionType = 2;
+  const options = { data, side: 0 as const, v5: true };
+  const decisionPlans = createYoumuDecisionPlans();
+  const expected = extractYoumuMacroMasks(state, 0, options);
+  let delayed = 0;
+  for (const [macro, bits] of expected.delayMask.entries()) {
+    for (const [bucket, delay] of DELAY_BUCKETS.entries()) {
+      if (!(bits & (1 << bucket))) continue;
+      const cached = { ...options, decisionPlans };
+      assert.deepEqual(extractYoumuMacroMasks(state, 0, cached), expected);
+      const direct = createYoumuMacroExecutor(options);
+      const reused = createYoumuMacroExecutor(cached);
+      direct.startMacro(state, macro, delay);
+      reused.startMacro(state, macro, delay);
+      assert.equal(reused.nextWord(state), direct.nextWord(state));
+      assert.deepEqual(reused.status(), direct.status());
+      delayed += Number(bucket > 0);
+    }
+  }
+  assert.ok(delayed > 0);
+});
+
 test('decision and forced span coordinates refer to the first engine frame', () => {
   const state = startMatch(data);
   state.currentRound = 1;

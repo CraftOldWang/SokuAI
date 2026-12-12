@@ -40,6 +40,23 @@ function model(): ModelSource {
     },
   };
 }
+test('交错权重与逐行点积逐位一致，覆盖尾行和重复推理', async () => {
+  const { interleaveRows, linearInterleaved } = await import('../../agents/neural/kernels.ts');
+  for (const rows of [6, 8, 55, 256]) {
+    const x = Float32Array.from({ length: 37 }, (_, j) => Math.sin(j));
+    const bias = Float32Array.from({ length: rows }, (_, j) => Math.cos(j));
+    const weights = Float32Array.from({ length: rows * x.length }, (_, j) => Math.cos(j / 3));
+    const expected = bias.map((b, i) => {
+      let sum = b;
+      for (let j = 0; j < x.length; j++) sum += weights[i * x.length + j] * x[j];
+      return sum;
+    });
+    const packed = interleaveRows(weights, rows);
+    assert.deepEqual(linearInterleaved(x, packed, bias), expected);
+    assert.deepEqual(linearInterleaved(x, packed, bias, new Float32Array(rows)), expected);
+  }
+});
+
 test('recipe GRU validates contracts, normalization and layout, and resets its hidden state', () => {
   const source = model();
   const backend = decodeMacroModel(source);
@@ -202,6 +219,28 @@ test('opponent factory parses an unchanged actor once and refreshes replaced wei
   const build = () => buildOpponent({ type: 'neural', modelPath });
   assert.notEqual(await build(), await build());
   assert.equal(parse.mock.calls.filter((c) => c.arguments[0] === raw).length, 1);
+  const rival = recurrentFixture({ cards: true, charId: 0 });
+  // 固定首选普通攻击，次帧进入硬直，按键必须随原地推进的战局变化。
+  const bias = (rival.weights as Record<string, number[]>)['macro_head.bias'];
+  bias[28] = 100;
+  const legacy = JSON.stringify({ ...rival, skipForcedObservation: true });
+  await writeFile(modelPath, legacy);
+  const a = await build();
+  const b = await build();
+  assert.equal(parse.mock.calls.filter((c) => c.arguments[0] === legacy).length, 1);
+  const pair = await loadMatchData(5, 0);
+  const runtime = new LocalSimulatorRuntime(startMatch(pair, 5, 7, 14, 0), pair);
+  const context = { data: pair, side: 1 as const, seed: 7, charId: 0 };
+  a.reset(context);
+  b.reset(context);
+  const frame = () => ({ ...runtime.getView(), state: runtime.borrowFrameState() });
+  const word = a.step(frame());
+  assert.equal(word, 16);
+  assert.equal(a.step(frame()), word);
+  assert.equal(b.step(frame()), word);
+  runtime.step(0, word);
+  assert.notEqual(a.step(frame()), word);
+  assert.throws(() => a.reset({ ...context, charId: 5 }), /character mismatch/);
   await writeFile(modelPath, '{}');
   await assert.rejects(build(), /gru_macro/);
 });

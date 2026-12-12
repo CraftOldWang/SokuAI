@@ -1,5 +1,5 @@
 """【ml/rollout/ 批量采集层】
-合并各分片就绪的观测送入策略，先发出所有动作，再按环境顺序收回结果。
+合并各分片观测送入策略，动作发出后与仿真并行计算对数概率，再按环境顺序收回结果。
 从工作进程取得奖励和帧数，为训练器准备旧策略概率、估值和隐藏状态。
 """
 
@@ -14,7 +14,7 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink, NoopMetricSink
-from ml.networks import Policy
+from ml.networks import Policy, PolicyOutput
 from ml.sampling import EpisodeSpec
 
 from .staging import stage
@@ -121,12 +121,18 @@ class RolloutCollector:
                 return x.new_full((size, *x.shape[1:]), fill).index_copy_(0, indices, x)
 
             def add(key: str, x: Tensor, fill: int = 0) -> None:
+                """将当前时间步的数据按原始环境列号写入批次。"""
                 history.setdefault(key, []).append(full(x, fill))
 
             reset = self.pending_reset if indices is None else self.pending_reset[indices]
+            flags = torch.tensor(
+                [[o.round_start for o in obs], [o.forced for o in obs]],
+                dtype=torch.bool,
+                pin_memory=device.type == "cuda",
+            ).to(device, non_blocking=True)
             if self.model.encoder.semantics["resetOnRound"]:
-                reset = reset | torch.tensor([o.round_start for o in obs], device=device)
-            forced = torch.tensor([o.forced for o in obs], device=device)
+                reset = reset | flags[0]
+            forced = flags[1]
             hidden = self.hidden if indices is None else self.hidden[indices]
             hidden = hidden.masked_fill(reset[:, None], 0)
             add("dense", batch.dense)
@@ -138,6 +144,7 @@ class RolloutCollector:
                 add("macro_mask", batch.macro_mask, 1)
             if batch.delay_mask is not None:
                 add("delay_mask", batch.delay_mask, 1)
+            predictions: list[tuple[PolicyOutput, Tensor]] = []
             parts: dict[str, list[Tensor]] = {}
             with self.timer.record():
                 for start in range(0, len(obs), self.micro_batch):
@@ -155,7 +162,7 @@ class RolloutCollector:
                     delay = torch.multinomial(out.delay_logits.softmax(-1), 1).squeeze(1)
                     parts.setdefault("macro", []).append(out.macro)
                     parts.setdefault("delay", []).append(delay)
-                    parts.setdefault("log_prob", []).append(out.log_prob(delay))
+                    predictions.append((out, delay))
                     parts.setdefault("state", []).append(out.hidden)
                     if not grouped:
                         parts.setdefault("value", []).append(out.value)
@@ -171,6 +178,12 @@ class RolloutCollector:
             ready = [s for s in self.shards if id(s) in requests]
             for shard in ready:
                 shard.worker.submit(requests[id(shard)])
+            # 动作已经送出，保留原有微批次和采样顺序，在工作进程仿真时补算联合概率。
+            probabilities = [prediction.log_prob(bucket) for prediction, bucket in predictions]
+            add(
+                "log_prob",
+                probabilities[0] if len(probabilities) == 1 else torch.cat(probabilities),
+            )
             rows: list[Transition] = []
             for shard in ready:
                 reply = shard.worker.receive()
@@ -206,9 +219,11 @@ class RolloutCollector:
                 ("terminated", torch.bool),
                 ("truncated", torch.bool),
             ):
-                add(
-                    name, torch.tensor([getattr(r, name) for r in rows], dtype=dtype, device=device)
+                # 同一流上的后续计算按序读取，避免每列单独等待主机到设备的传输。
+                column = torch.tensor(
+                    [getattr(r, name) for r in rows], dtype=dtype, pin_memory=device.type == "cuda"
                 )
+                add(name, column.to(device, non_blocking=True))
             self.pending_reset = history["terminated"][-1] | history["truncated"][-1]
             self.hidden = full(state).masked_fill(self.pending_reset[:, None], 0)
             if not grouped:

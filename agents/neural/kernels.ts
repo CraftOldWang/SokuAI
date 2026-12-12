@@ -64,3 +64,63 @@ export function gruStep(
   }
   return hNext;
 }
+
+/** 将连续八行的同列系数相邻存放，尾部不足八行时保留原行序。 */
+export function interleaveRows(weights: Float32Array, rows: number) {
+  const cols = weights.length / rows;
+  const packed = new Float32Array(weights.length);
+  let offset = 0;
+  for (let r = 0; r + 7 < rows; r += 8) {
+    for (let c = 0; c < cols; c++) {
+      for (let k = 0; k < 8; k++) packed[offset++] = weights[(r + k) * cols + c];
+    }
+  }
+  packed.set(weights.subarray(offset), offset);
+  return packed;
+}
+
+/** 八个输出共享一次输入读取，每行保持从左到右的双精度累加顺序。 */
+export function linearInterleaved(
+  x: Float32Array,
+  weights: Float32Array,
+  bias: Float32Array,
+  out = new Float32Array(bias.length),
+) {
+  let i = 0,
+    r = 0;
+  for (; r + 7 < bias.length; r += 8) {
+    let a = bias[r],
+      b = bias[r + 1],
+      c = bias[r + 2],
+      d = bias[r + 3],
+      e = bias[r + 4],
+      f = bias[r + 5],
+      g = bias[r + 6],
+      h = bias[r + 7];
+    for (let j = 0; j < x.length; j++, i += 8) {
+      const v = x[j];
+      a += weights[i] * v;
+      b += weights[i + 1] * v;
+      c += weights[i + 2] * v;
+      d += weights[i + 3] * v;
+      e += weights[i + 4] * v;
+      f += weights[i + 5] * v;
+      g += weights[i + 6] * v;
+      h += weights[i + 7] * v;
+    }
+    out[r] = a;
+    out[r + 1] = b;
+    out[r + 2] = c;
+    out[r + 3] = d;
+    out[r + 4] = e;
+    out[r + 5] = f;
+    out[r + 6] = g;
+    out[r + 7] = h;
+  }
+  for (; r < bias.length; r++) {
+    let sum = bias[r];
+    for (let j = 0; j < x.length; j++) sum += weights[i++] * x[j];
+    out[r] = sum;
+  }
+  return out;
+}

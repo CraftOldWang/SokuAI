@@ -91,8 +91,10 @@ export function createGenericMacroExecutor(
     startMacro(state, m, delay: DelayBucket = 0) {
       observe(state);
       character(state.players[side], options.charId);
-      const accepted = framePlans(state, options.data).accepted[side];
-      const row = accepted?.m === m ? accepted.row : plansFor(state, side, options).rows[m];
+      const { sides, accepted } = framePlans(state, options.data);
+      const selected = accepted[side];
+      const row =
+        selected?.m === m ? selected.row : (sides[side] ?? plansFor(state, side, options)).rows[m];
       const plan = row?.[DELAY_BUCKETS.indexOf(delay)];
       if (active || !plan)
         throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);

@@ -58,7 +58,7 @@ import { resolveHits } from '../core/resolve-hits.mjs';
 // actor references and cards are immutable records. Their containers are not.
 type Memory = Uint8Array | Uint32Array | Float32Array;
 interface ReceiptArena {
-  fighters: Uint8Array[];
+  fighters?: Uint8Array[];
   objects: [Uint8Array[], Uint8Array[]];
   rng: Uint32Array[];
   ground: Float32Array[];
@@ -329,6 +329,7 @@ const dispatchLockCharacters: readonly number[] = [
   CHARACTER_ID.REMILIA,
   CHARACTER_ID.YUYUKO,
 ];
+/** 在输入分派时按实际姿势、接触和角色规则求出必须完整试走的输入类别。 */
 function lockedDispatch(ctx: BattleContext, p: PlayerState, metadata: ForecastMetadata) {
   const id = p.actionId;
   if (
@@ -343,6 +344,11 @@ function lockedDispatch(ctx: BattleContext, p: PlayerState, metadata: ForecastMe
   const seq = ring[p.sequenceId % ring.length];
   const pose = seq.poses[p.framePoseId ?? p.poseId];
   if (!pose.cancellable && !pose.highJumpCancellable) return CLOSED;
+  if (p.characterId === CHARACTER_ID.REIMU) {
+    // 灵梦攻击未接触时，普通攻击、技能和冲刺都不能取消。
+    // 仍逐项检查换牌、用卡、高跳和剧情指令；接触后交回完整分派。
+    return p.collisionType === 0 || p.collisionType === 3 ? STORY | CARD | UP : 0;
+  }
   if (p.characterId !== CHARACTER_ID.SAKUYA) return 0;
   const ground = grounded(ctx, p);
   const lock = seq.actionLock;
@@ -633,6 +639,7 @@ export interface ForecastNode {
   shareDispatch: boolean;
 }
 
+/** 分支保留独立状态，末帧只保留回执所需字段，临时战局按会话复用。 */
 function createForecastTree(
   state: BattleState,
   side: Side,
@@ -643,12 +650,14 @@ function createForecastTree(
   // Generic terminal recipes keep only their selected fighter's receipt.
   // Checkpoints and continuations own their memory, so this arena can be reused
   // even when the next terminal starts from a different wait or command prefix.
-  const arena: ReceiptArena | undefined = compactReceipts
-    ? { fighters: [], objects: [[], []], rng: [], ground: [] }
-    : undefined;
-  const cloneTerminal = arena
-    ? (s: BattleState) => forkForecastFrame(s, true, arena)
-    : cloneReceiptFrame;
+  // 完整回执保留角色内存，物件、随机数和地形都不会离开本次末帧推演。
+  const arena: ReceiptArena = {
+    fighters: compactReceipts ? [] : undefined,
+    objects: [[], []],
+    rng: [],
+    ground: [],
+  };
+  const cloneTerminal = (s: BattleState) => forkForecastFrame(s, true, arena);
   function node(
     state: BattleState,
     shareDispatch: boolean,
@@ -726,12 +735,10 @@ function createForecastTree(
               trace = recordInput(s.players[side]);
             }
           : undefined;
+      /** 只在输入字段吻合时复用分派前的战局，否则调用原始判定。 */
       function dispatch(ctx: BattleContext, p: PlayerState) {
         if (trace && p === ctx.state.players[side] && !trace.writes.length) {
-          if (
-            (metadata ? parent.shareDispatch : parent === root && side === 1) &&
-            !parent.checkpoint
-          ) {
+          if ((metadata ? parent.shareDispatch : parent === root) && !parent.checkpoint) {
             const reads = trace.reads.slice();
             trace.finish();
             parent.checkpoint = {
@@ -792,8 +799,8 @@ function createForecastTree(
       }
       trace?.finish();
       if (receiptOnly) {
-        const players: ReceiptFrame['players'] = arena ? [] : after.players;
-        if (arena) players[side] = projectReceipt(after.players[side]);
+        const players: ReceiptFrame['players'] = compactReceipts ? [] : after.players;
+        if (compactReceipts) players[side] = projectReceipt(after.players[side]);
         const state = { players };
         if (trace)
           parent.receipts.push({
@@ -910,6 +917,11 @@ export {
 
 /** Prepare a detached fighter for a move probe. */
 /** 在分离的预测状态上直接切换动作，供招式探测使用。 */
-export function setForecastAction(state: BattleState, data: BattleData, side: Side, action: number) {
+export function setForecastAction(
+  state: BattleState,
+  data: BattleData,
+  side: Side,
+  action: number,
+) {
   setAction(frameContext(state, data, {}), state.players[side], action);
 }

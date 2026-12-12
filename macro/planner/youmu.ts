@@ -46,6 +46,8 @@ export interface YoumuOptions {
   myonDeliveryGate?: boolean;
   advanceOptions?: AdvanceOptions;
   defensePlanVersion?: number;
+  /** 同一控制器在生成掩码与启动宏时共享，下一次检查会覆盖。 */
+  decisionPlans?: ReturnType<typeof createYoumuDecisionPlans>;
   macroMask?: Uint8Array;
   delayMask?: Uint8Array;
 }
@@ -332,6 +334,26 @@ export function createScratch() {
 }
 
 const shared = createScratch();
+
+/** 每个控制器持有一份时间轴和按宏分开的输出槽，避免在选中后再次预测。 */
+export function createYoumuDecisionPlans() {
+  return {
+    scratch: createScratch(),
+    context: undefined as Context | undefined,
+    frame: -1,
+    round: -1,
+    gate: false,
+    rows: Array.from({ length: MACRO_COUNT }, () => ({
+      accepted: new Int16Array(DELAY_COUNT),
+      expected: new Int16Array(DELAY_COUNT),
+      lengths: new Uint8Array(DELAY_COUNT),
+      planWords: new Uint16Array(DELAY_COUNT * 5),
+      instant: false,
+      replayPlan: null as Context['replayPlan'],
+      legal: false,
+    })),
+  };
+}
 
 // Predict the poses seen by input dispatch, which runs after animation update.
 // Stop at an action ring exit. Live execution revalidates branch/landing changes.
@@ -855,9 +877,15 @@ export function makeRecipe(
   return 0;
 }
 
+/** 顺序寻找首次接受帧，此后仅检查延迟表中的时点。 */
 function compileForecast(ctx: Context, macro: number) {
   ctx.accepted.fill(-1);
   const { p, id, cancel, freeze: frozen } = ctx;
+  // 未接触的攻击无法转入普通技、必杀或用卡。边界帧仍由 compileInstant 试走。
+  if (macro >= 28 && macro !== 52 && id >= 300 && !ctx.contact) return false;
+  if ((macro < 21 || macro > 27) && macro !== 52 && (HIT(id) || (ctx.guard && macro !== 51)))
+    return false;
+  if (isFlight(macro) && ctx.ground) return false;
   let earliest = -1;
   const nearGround = ctx.ground && ctx.free;
   if (
@@ -881,13 +909,15 @@ function compileForecast(ctx: Context, macro: number) {
   const timeline =
     macro >= 25 && macro <= 27 && GROUND_TECH(id) ? Math.max(1, ctx.timeline) : ctx.timeline;
   const last = Math.min(timeline, cancel ? TIMELINE : 5);
+  let bucket = 0;
   for (let tick = 0; tick < last; tick++) {
+    if (earliest >= 0) {
+      if (++bucket >= DELAY_COUNT) break;
+      tick = earliest + DELAY_BUCKETS[bucket];
+      if (tick >= last) break;
+    }
     const target = targetAt(ctx, macro, tick);
     if (!target) continue;
-    // 首个可接受时点定义桶 0。后续桶相对它计时，生成实际按键序列时再加回冻结帧。
-    const delay = earliest === -1 ? 0 : tick - earliest;
-    const bucket = DELAY_BUCKETS.findIndex((value) => value === delay);
-    if (bucket < 0 || (!cancel && earliest >= 0) || (macro === 52 && bucket !== 0)) continue;
     const wall = tick + frozen;
     const length = makeRecipe(ctx, macro, target, wall, tick);
     if (!length) continue;
@@ -1181,16 +1211,24 @@ export function extractMacroMasks(state: BattleState, side: Side, options: Youmu
   delayMask.fill(0);
   macroMask[0] = delayMask[0] = 1;
   const v4 = options.v4 || options.v5;
+  const gate = options.myonDeliveryGate ?? Boolean(options.v3 || v4);
+  const plans = options.decisionPlans;
   const ctx = prepare(
     state,
     side,
     options.data ?? defaultData,
-    shared,
+    plans?.scratch ?? shared,
     options.actionable ?? (options.v3 || v4),
     options.advanceOptions,
     v4,
     options.defensePlanVersion,
   );
+  if (plans) {
+    plans.context = ctx;
+    plans.frame = state.frame;
+    plans.round = state.currentRound;
+    plans.gate = gate;
+  }
   let isCancelContext = false;
   let legalMacroCount = 1;
   if (ctx.fighting) {
@@ -1201,7 +1239,21 @@ export function extractMacroMasks(state: BattleState, side: Side, options: Youmu
         continue;
       }
       if (isHold(macro)) continue;
-      if (!compile(ctx, macro, options.myonDeliveryGate ?? (options.v3 || v4))) continue;
+      // 直接写入该宏独占的延迟槽。后续宏只复用时间轴和临时输入。
+      const row = plans?.rows[macro];
+      if (row) {
+        ctx.accepted = row.accepted;
+        ctx.expected = row.expected;
+        ctx.lengths = row.lengths;
+        ctx.planWords = row.planWords;
+        row.legal = false;
+      }
+      if (!compile(ctx, macro, gate)) continue;
+      if (row) {
+        row.legal = true;
+        row.instant = ctx.instant;
+        row.replayPlan = ctx.replayPlan;
+      }
       macroMask[macro] = 1;
       legalMacroCount++;
       for (let bucket = 0; bucket < DELAY_COUNT; bucket++) {

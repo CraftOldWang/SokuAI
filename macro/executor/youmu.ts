@@ -119,6 +119,7 @@ export function createYoumuMacroExecutor({
   exactHold = true,
   advanceOptions,
   defensePlanVersion,
+  decisionPlans,
 }: YoumuOptions & { side: Side; holdCadence?: number; exactHold?: boolean }): MacroExecutor {
   if (side !== 0 && side !== 1) throw new RangeError('side must be 0 or 1');
   if (!Number.isInteger(holdCadence) || holdCadence < 1)
@@ -270,26 +271,36 @@ export function createYoumuMacroExecutor({
       throw new RangeError('Unknown macro ID or delay offset');
     }
     if (plan) throw new Error('A macro is already active');
-    const ctx = prepare(
-      state,
-      side,
-      data,
-      scratch,
-      actionable,
-      advanceOptions,
-      v4,
-      defensePlanVersion,
-    );
+    const saved = decisionPlans?.context;
+    const cached =
+      decisionPlans &&
+      saved &&
+      saved.state === state &&
+      decisionPlans.frame === state.frame &&
+      decisionPlans.round === state.currentRound &&
+      saved.data === data &&
+      saved.side === side &&
+      saved.actionable === actionable &&
+      saved.advanceOptions === advanceOptions &&
+      saved.v4 === v4 &&
+      saved.defensePlanVersion === (defensePlanVersion ?? 2) &&
+      decisionPlans.gate === myonDeliveryGate;
+    const ctx = cached
+      ? saved
+      : prepare(state, side, data, scratch, actionable, advanceOptions, v4, defensePlanVersion);
+    const row = cached ? decisionPlans.rows[macroId] : undefined;
     const hold = holdAllowed(ctx, macroId);
     const legal = hold
       ? bucket === 0
       : ctx.fighting &&
         !isHold(macroId) &&
-        compile(ctx, macroId, myonDeliveryGate) &&
-        ctx.accepted[bucket] >= 0;
+        (row
+          ? row.legal && row.accepted[bucket] >= 0
+          : compile(ctx, macroId, myonDeliveryGate) && ctx.accepted[bucket] >= 0);
     if (!legal) {
       throw new RangeError(`Illegal macro ${MACRO_NAMES[macroId]} at delay ${delayBucket}`);
     }
+    if (cached) decisionPlans.context = undefined;
     const steering = hold && isFlight(macroId);
     plan = {
       macro: macroId,
@@ -312,14 +323,17 @@ export function createYoumuMacroExecutor({
       instant: false,
     };
     if (!hold) {
-      const command = ctx.replayPlan?.row[bucket];
+      const selected = row ?? ctx;
+      const command = selected.replayPlan?.row[bucket];
       if (command && !command.hold) plan.command = command;
-      plan.expected = ctx.expected[bucket];
-      plan.acceptAt = ctx.accepted[bucket];
-      plan.words = Array.from(ctx.planWords.subarray(bucket * 5, bucket * 5 + ctx.lengths[bucket]));
+      plan.expected = selected.expected[bucket];
+      plan.acceptAt = selected.accepted[bucket];
+      plan.words = Array.from(
+        selected.planWords.subarray(bucket * 5, bucket * 5 + selected.lengths[bucket]),
+      );
       plan.card = macroId === 51 || (macroId === 52 && !v4) || macroId === 54 ? ctx.card : null;
       plan.dashStart = isDashAttack(macroId) && ctx.id <= 5;
-      plan.instant = ctx.instant;
+      plan.instant = selected.instant;
     }
     emitted = undefined;
   }

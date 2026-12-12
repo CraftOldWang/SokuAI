@@ -4,7 +4,6 @@
  */
 import { once } from 'node:events';
 import { parseArgs } from 'node:util';
-import { NeuralFrameAgent } from '../../agents/neural/index.ts';
 import { loadMatchData } from '../../battle/engine.ts';
 import { createLayout } from '../../features/index.ts';
 import { inputPath, readJson, snapshotSource } from '../../scenarios/snapshots/provenance.ts';
@@ -14,6 +13,7 @@ import {
   MacroEnv,
   WorkerRuntime,
   buildOpponent,
+  buildFrozenOpponent,
   serveWorker,
   type EpisodeSpec,
   createTrainingSampler,
@@ -21,7 +21,7 @@ import {
 import { rewardFromRecipe } from './rewards/index.ts';
 
 /** 从对局配置解析对手，神经对手使用独立的推理状态。 */
-function opponentFor({ opponent, difficulty }: EpisodeSpec) {
+async function opponentFor({ opponent, difficulty }: EpisodeSpec) {
   if (opponent === 'lua') {
     const level = difficulty ?? 'normal';
     if (
@@ -32,15 +32,15 @@ function opponentFor({ opponent, difficulty }: EpisodeSpec) {
       level !== 'human'
     )
       throw Error('Invalid Lua difficulty');
-    return buildOpponent({ type: 'lua', difficulty: level });
+    return { opponent: await buildOpponent({ type: 'lua', difficulty: level }) };
   }
   if (opponent === 'scripted' || opponent === 'masher')
-    return buildOpponent({ type: 'scripted', profile: 'masher' });
+    return { opponent: await buildOpponent({ type: 'scripted', profile: 'masher' }) };
   if (opponent === 'always-tech' || opponent === 'patient_punisher' || opponent === 'iron_turtle')
-    return buildOpponent({ type: 'scripted', profile: opponent });
+    return { opponent: await buildOpponent({ type: 'scripted', profile: opponent }) };
   const path = opponent === 'neural' ? difficulty : opponent.replace(/^neural:/, '');
   if (!path?.endsWith('.json')) throw Error('Unknown opponent');
-  return buildOpponent({ type: 'neural', modelPath: inputPath(path) });
+  return buildFrozenOpponent(inputPath(path));
 }
 
 /** 同一进程共享只读战斗数据和快照池，各环境独立持有计分和循环状态。 */
@@ -117,11 +117,13 @@ async function main() {
   );
   const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
-    const opponent = await opponentFor(spec);
+    const rival = await opponentFor(spec);
+    const { opponent } = rival;
     const { reset, characters, side } = sample(
       spec.seed,
       spec.anchor,
-      opponent instanceof NeuralFrameAgent,
+      'charId' in rival,
+      'charId' in rival ? rival.charId : 5,
     );
     const key = characters.join(',');
     if (!matches.has(key)) matches.set(key, loadMatchData(characters));

@@ -5,7 +5,7 @@
 
 // 链路 1｜从角色动作、效果和卡表资源构建模拟器数据。startMatch 返回开战状态，advance 接收双方输入推进一帧。
 import { readFile } from 'node:fs/promises';
-import { advanceFrame as advance } from './core/advance-frame.mjs';
+import { advanceFrame as advance, replayStepper } from './core/advance-frame.mjs';
 import {
   Ha as fighting,
   La as initialize,
@@ -155,10 +155,11 @@ export function startMatch(
   stageId = 14,
   character2 = 5,
 ) {
-  let start = initialize({ character1, character2, seed, stageId }, data, {});
+  const start = initialize({ character1, character2, seed, stageId }, data, {});
   // 开场阶段双方使用空输入；调用方取得的第一帧已进入 fighting。
+  const tick = replayStepper(start, data);
   for (let i = 0; i < 900 && start.matchState !== fighting; i++) {
-    start = advance(start, 0, 0, data, {});
+    tick(0, 0);
   }
   if (start.matchState !== fighting) throw new Error('Match did not reach the fighting phase');
   return start;

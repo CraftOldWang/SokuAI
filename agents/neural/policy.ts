@@ -235,6 +235,7 @@ export function createMacroRanking(count: number, temp: number, rng: () => numbe
   };
 }
 
+/** 按帧号和回合识别原地推进的战局，重复询问同一帧时复用按键。 */
 function createMacroAgent(
   policy: Record<string, any>,
   {
@@ -265,6 +266,7 @@ function createMacroAgent(
   const v4 = !!(policy.v4 || policy.v5);
   const v3 = policy.v3 || v4;
   const options = {
+    decisionPlans: policy.macroRuntime.createYoumuDecisionPlans?.(),
     cancelContactAge: 0,
     data,
     charId: policy.charId,
@@ -287,6 +289,8 @@ function createMacroAgent(
   const selfExtra = self.subarray(SELF_DIM_V2);
   const rankMacros = lazyMask && createMacroRanking(MACRO_COUNT, temp, rng);
   let previous: BattleState | undefined,
+    previousFrame = -1,
+    previousRound = -1,
     previousWord = 0,
     observingForced = false;
   const agent = {
@@ -296,11 +300,13 @@ function createMacroAgent(
     ...decisionCounters(),
     /** 按策略节奏决定是否重新采样，返回当前世界方向的按键。 */
     word(state: BattleState) {
-      if (state === previous) return previousWord;
       if (
-        previous &&
-        (state.currentRound !== previous.currentRound || state.frame < previous.frame)
-      ) {
+        state === previous &&
+        state.frame === previousFrame &&
+        state.currentRound === previousRound
+      )
+        return previousWord;
+      if (previous && (state.currentRound !== previousRound || state.frame < previousFrame)) {
         executor = createMacroExecutor(executorOptions);
         hidden.fill(0);
         observingForced = false;
@@ -311,9 +317,16 @@ function createMacroAgent(
       if (executor.needsDecision(state)) {
         let maskStart = profiler && performance.now();
         const knownForced = actionable && isKnownForcedTick?.(state, side, policy.charId, data);
+        // 贪心冻结对手在无决策帧既不采样也不更新记忆，可先验明有选择再运行网络。
+        const precheck =
+          !knownForced && lazyMask && actionable && policy.skipForcedObservation && temp === 0
+            ? createLazyPlanSession(state, side, options)
+            : undefined;
         const masks = knownForced || lazyMask ? null : extractMacroMasks(state, side, options);
         let forced =
-          knownForced || (!lazyMask && actionable && !hasMacroDecision(state, side, masks));
+          knownForced ||
+          (precheck && !precheck.hasDecision()) ||
+          (!lazyMask && actionable && !hasMacroDecision(state, side, masks));
         const observeForced = !observingForced && !policy.skipForcedObservation;
         if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
         if (!forced || observeForced) {
@@ -338,9 +351,9 @@ function createMacroAgent(
           if (lazyMask && !knownForced) {
             const candidates = rankMacros(result.macroLogits);
             maskStart = profiler && performance.now();
-            const session = createLazyPlanSession(state, side, options);
+            const session = precheck ?? createLazyPlanSession(state, side, options);
             macroId = candidates.find(session.planSingleMacro);
-            forced = actionable && !session.hasDecision(macroId);
+            forced = !precheck && actionable && !session.hasDecision(macroId);
             if (!forced) ({ bits, cancel } = session.completeMacro(macroId));
             if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
           }
@@ -376,6 +389,8 @@ function createMacroAgent(
         observingForced = forced;
       }
       previous = state;
+      previousFrame = state.frame;
+      previousRound = state.currentRound;
       previousWord = executor.nextWord(state);
       const action = encodeEgoAction(previousWord, player.direction);
       agent.dir9 = action.dir9;

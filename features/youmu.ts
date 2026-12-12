@@ -8,6 +8,7 @@ export * from '../macro/vocabulary.ts';
 export {
   extractMacroMasks,
   hasMacroDecision,
+  createYoumuDecisionPlans,
   createCancelClock,
   didCycleHand,
 } from '../macro/planner/youmu.ts';

@@ -3,7 +3,14 @@
  * 接收特征缓冲区，更新 GRU 记忆并给采样器提供两组分数。
  */
 
-import { layerNorm, siluInPlace, erf, gruStep } from './kernels.ts';
+import {
+  layerNorm,
+  siluInPlace,
+  erf,
+  gruStep,
+  interleaveRows,
+  linearInterleaved,
+} from './kernels.ts';
 import type { FeatureBuffers, FeatureLayout } from '../../features/index.ts';
 import type { RecurrentSemantics } from '../../contracts/index.ts';
 import { MACRO_COUNT, DELAY_COUNT } from '../../macro/vocabulary.ts';
@@ -99,42 +106,19 @@ export class JsMacroBackend implements InferenceBackend {
     const input = new Float32Array(
       d + capacity + embeddings.reduce((n, e) => n + e.rows[0].length, 0),
     );
+    /** 装载时交错权重，临时层共用工作区，返回给调用者的分数单独持有。 */
     function linear(weight: string, bias: string, width: number, n: number) {
       const rows = matrix(w[weight], n, weight);
       if (rows[0].length !== width) throw Error('Invalid input width ' + weight);
       const b = vector(w[bias], n, bias);
-      return (x: Float32Array) => {
-        const out = new Float32Array(n);
-        // 四行共用一次输入读取，保留每行原有的浮点累加顺序。
-        let i = 0;
-        for (; i + 3 < n; i += 4) {
-          const r0 = rows[i],
-            r1 = rows[i + 1],
-            r2 = rows[i + 2],
-            r3 = rows[i + 3];
-          let s0 = b[i],
-            s1 = b[i + 1],
-            s2 = b[i + 2],
-            s3 = b[i + 3];
-          for (let j = 0; j < width; j++) {
-            const v = x[j];
-            s0 += r0[j] * v;
-            s1 += r1[j] * v;
-            s2 += r2[j] * v;
-            s3 += r3[j] * v;
-          }
-          out[i] = s0;
-          out[i + 1] = s1;
-          out[i + 2] = s2;
-          out[i + 3] = s3;
-        }
-        for (; i < n; i++) {
-          let sum = b[i];
-          for (let j = 0; j < width; j++) sum += rows[i][j] * x[j];
-          out[i] = sum;
-        }
-        return out;
-      };
+      const flat = new Float32Array(n * width);
+      for (let i = 0; i < n; i++) flat.set(rows[i], i * width);
+      const packed = interleaveRows(flat, n);
+      const scratch =
+        weight === 'macro_head.weight' || weight === 'delay_head.2.weight'
+          ? undefined
+          : new Float32Array(n);
+      return (x: Float32Array) => linearInterleaved(x, packed, b, scratch);
     }
     const layer = (name: string, width: number, n = w[name + '.bias']?.length) =>
       linear(name + '.weight', name + '.bias', width, n);
