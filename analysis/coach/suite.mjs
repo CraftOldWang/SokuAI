@@ -113,8 +113,8 @@ export async function collectSuite({ model, opponent, matches = 2, seed = 101 } 
 // Locate the two historical damage receipts that changed class under the strict hitstun gate.
 // 重查旧记录中受严格受击判定影响的两个伤害事件。
 export async function noStunReceipts() {
-  const { measureForensics } = await import('../forensic-v4-2.mjs');
-  const { dataFor } = await import('../forensic-v4-3.mjs');
+  const { measureForensics } = await import('../forensics-core.mjs');
+  const { dataFor } = await import('../match-data.mjs');
   const { playerMetadata } = await import('../../ml/export-replay.mjs');
   const cases = [];
   for (const [tag, seed, spell, start] of [

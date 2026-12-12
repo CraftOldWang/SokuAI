@@ -385,8 +385,8 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   });
   test('Typhoon spell damage preserves the defender action and scores one damage-only cast', async () => {
     const { readFile } = await import('node:fs/promises');
-    const { measureForensics } = await import('../../analysis/forensic-v4-2.mjs');
-    const { dataFor } = await import('../../analysis/forensic-v4-3.mjs');
+    const { measureForensics } = await import('../../analysis/forensics-core.mjs');
+    const { dataFor } = await import('../../analysis/match-data.mjs');
     const replay = parseReplayBinary(
       await readFile(
         new URL('../../showcases/53_ppo_macro_v5_1_vs_iku_god_ai_bo3_deck20.rep', import.meta.url),
@@ -443,7 +443,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
 {
   const { default: assert } = await import('node:assert/strict');
   const { default: test } = await import('node:test');
-  const { extraGate, group } = await import('../../analysis/coach/v52-report.mjs');
+  const { extraGate, group } = await import('../../analysis/coach/report-helpers.mjs');
   const { escapeObserver } = await import('../../analysis/coach/normal-play.mjs');
   test('repeat count includes successive qualifying loops in the same pressure episode', () => {
     const counts = {},

@@ -1,7 +1,6 @@
-// V4.2 逐帧取证模块。
 // measureForensics 从指定录像视角累计攻防事件。
 import assert from 'node:assert/strict';
-import { initialize, fighting, guard, crush, live, stepper } from './pressure/pressure-engine.mjs';
+import { initialize, fighting, guard, crush, stepper } from './pressure/pressure-engine.mjs';
 const { Ip: animation, Hm: signedLimit } = await import('../battle/game-rules.mjs');
 
 const SPELLS = new Set([600, 601, 602, 603, 604, 605, 606, 607, 608, 612]);
@@ -52,7 +51,7 @@ const tallies = [
   'otherGapped',
   'unconnectedJ6C',
 ];
-export const counters = () => Object.fromEntries(tallies.map((k) => [k, 0]));
+const counters = () => Object.fromEntries(tallies.map((k) => [k, 0]));
 
 function bulletVisible(state, data, side) {
   const camera = state.camera;

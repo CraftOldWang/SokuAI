@@ -224,7 +224,7 @@ await import('../../analysis/pressure/pressure-engine.mjs');
   const { join } = await import('node:path');
   const { pack, loadTrainingPool, loadSharedTrainingPool, attachTrainingPool } =
     await import('../../analysis/pressure/training-snapshot-pool.mjs');
-  const { controlled } = await import('../../analysis/pressure/build-normal-rival-snapshots.mjs');
+  const { controlled } = await import('../../analysis/pressure/controlled-states.mjs');
   const { createEpisodeSampler } = await import('../../ml/pressure-episodes.mjs');
 
   function fixture(opponent, frame, side) {

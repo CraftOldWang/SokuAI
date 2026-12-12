@@ -1,16 +1,10 @@
-// V4.3 历史对局取证模块，仍有现行调用方。
-// V5.3 教练的 output/analysis/v5-3-youmu/coach-tapes.mjs 仍导入 dataFor，修改或迁移时须保留此入口。
-import assert from 'node:assert/strict';
-import { guard, crush, loadMatchData } from './pressure/pressure-engine.mjs';
-import { measureForensics } from './forensic-v4-2.mjs';
-const { playerMetadata } = await import('../ml/export-replay.mjs');
+import { guard, crush } from './pressure/pressure-engine.mjs';
 const { cloneWindows, cloneSpell } = await import('../ml/youmu-combat-audit.mjs');
 const { hasCoverShot } = await import('../ml/myon.mjs');
 
 const isAttack = (id) => id >= 300 && id < 690;
 const isKnockedDown = (id) => id >= 90 && id <= 99;
 const isTech = (id) => [180, 181, 197, 198, 199].includes(id);
-export const forensicRevision = 7;
 
 export function forensicExtension({ includeFollowups = false } = {}) {
   const crushingSpells = new WeakSet();
@@ -311,63 +305,4 @@ export function forensicExtension({ includeFollowups = false } = {}) {
       });
     },
   };
-}
-
-export function currentAudit(row) {
-  return (
-    row.forensicRevision === forensicRevision &&
-    row.extension.every((side) => side.remilia.every((move) => Object.hasOwn(move, 'blockFrame')))
-  );
-}
-
-const loaded = new Map();
-export async function dataFor(ids) {
-  const key = [...new Set(ids)].sort().join(',');
-  if (!loaded.has(key)) {
-    if (loaded.size >= 2) loaded.delete(loaded.keys().next().value);
-    loaded.set(key, await loadMatchData(ids));
-  }
-  return loaded.get(key);
-}
-
-export function audit(replay, data, sides, last) {
-  const extra = forensicExtension();
-  const normal = measureForensics(replay, data, sides, last, extra);
-  const chars = [replay.player1.character.id, replay.player2.character.id];
-  return { ...normal, forensicRevision, extension: extra.collect(normal.sides, chars) };
-}
-
-export async function auditCombat(row) {
-  const { p1Char, oppChar, decks } = row;
-  const data = await dataFor([p1Char, oppChar]);
-  return row.matchResults.map((match) => {
-    const { inputPairs } = match;
-    const replay = {
-      player1: { ...playerMetadata(decks[0], 0, p1Char), inputWords: inputPairs.map((p) => p[0]) },
-      player2: { ...playerMetadata(decks[1], 1, oppChar), inputWords: inputPairs.map((p) => p[1]) },
-      frameCount: inputPairs.length,
-      postPlayer: 1,
-      stageId: 14,
-      musicId: 43,
-      randomSeed: match.seed,
-    };
-    const key = row.opponent + ' seed ' + match.seed;
-    const result = audit(replay, data, [0], match.finalFrame);
-    assert.equal(result.consumedInputs, inputPairs.length, key);
-    assert.deepEqual(result.score, match.rounds.at(-1).score, key);
-    const c = result.sides[0].counts,
-      p = match.neutralCounts.projectile;
-    assert.deepEqual(
-      [c.fightingFrames, c.bulletBlocks, c.bulletGrazes],
-      [p.frames, p.blocks, p.grazes],
-      key,
-    );
-    assert.equal(c.fightingFrames, match.fightingFrames, key);
-    assert.equal(
-      result.extension[0].crushes.length,
-      match.p2Spirit.selfGuardCrushes,
-      key + ' guard crushes',
-    );
-    return { seed: match.seed, ...result };
-  });
 }
