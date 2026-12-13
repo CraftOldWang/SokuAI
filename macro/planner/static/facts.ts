@@ -1,4 +1,4 @@
-import type { BattleData, BattleState, Side } from '../../../battle/types.ts';
+import type { BattleData, BattleState, Side, PlayerState } from '../../../battle/types.ts';
 import {
   getCollisionAnimation,
   getRemainingCollisions,
@@ -12,6 +12,8 @@ import {
   moveSequences,
   readActorInt16,
 } from '../../../battle/queries/index.ts';
+import { myonFacts, persistentMyon, type MyonFacts } from '../../mechanics/myon.ts';
+import { chargeButton, meaningfulCharge } from '../../mechanics/youmu.ts';
 import { charge } from '../../mechanics/generic.ts';
 
 interface Rect {
@@ -55,6 +57,17 @@ function projectiles(state: BattleState, data: BattleData, side: Side) {
 
 /** Value snapshot. A live adapter needs neither a simulator nor references to player memory. */
 export interface PlannerFacts {
+  youmu?: {
+    myon: MyonFacts | null;
+    held: number;
+    fresh: number;
+    spellcard: number;
+    vaporShuffled: boolean;
+    chordsDisabled: boolean;
+    charge: number;
+    meaningfulCharge: number;
+    sequenceLength: number;
+  };
   characterId: number;
   fighting: boolean;
   actionId: number;
@@ -132,6 +145,19 @@ export function extractBattleFacts(state: BattleState, side: Side, data: BattleD
     opponent?.[q.sequenceId % opponent.length]?.poses[q.framePoseId ?? q.poseId]?.hurtBoxes ?? [];
   const seq = moveSequences(data, p.characterId, p.actionId);
   return {
+    youmu:
+      p.characterId === 5
+        ? {
+            myon: myonFacts(p, persistentMyon(state, side)),
+            ...buttonFacts(p.inputManager),
+            spellcard: input.keyInput.spellcard,
+            vaporShuffled: !!p.mem[1228],
+            chordsDisabled: !!p.simultaneousButtonsOff,
+            charge: chargeButton(p),
+            meaningfulCharge: meaningfulCharge(p),
+            sequenceLength: p.sequenceLength,
+          }
+        : undefined,
     characterId: p.characterId,
     fighting: isFighting(state) && p.hp > 0,
     actionId: p.actionId,
@@ -201,5 +227,20 @@ export function extractBattleFacts(state: BattleState, side: Side, data: BattleD
       (keys.d ? 128 : 0) |
       (keys.spellcard ? 512 : 0),
     changeCard: input.keyInput.changeCard,
+  };
+}
+
+function buttonFacts(
+  k: Pick<PlayerState['inputManager'], 'a' | 'b' | 'c' | 'd' | 'changeCard' | 'spellcard'>,
+) {
+  return {
+    held:
+      (k.a ? 16 : 0) |
+      (k.b ? 32 : 0) |
+      (k.c ? 64 : 0) |
+      (k.d ? 128 : 0) |
+      (k.changeCard ? 256 : 0) |
+      (k.spellcard ? 512 : 0),
+    fresh: (k.a === 1 ? 16 : 0) | (k.b === 1 ? 32 : 0) | (k.c === 1 ? 64 : 0),
   };
 }

@@ -4,7 +4,8 @@
  */
 
 import type { BattleState } from '../../battle/types.ts';
-import type { DelayBucket, MacroState } from '../../contracts/index.ts';
+import type { MacroState } from '../../contracts/index.ts';
+import type { PlannerMode } from './macro-controller.ts';
 import {
   ENV_DIM_V2,
   GENERIC_MACRO_V3_SCHEMA,
@@ -25,10 +26,11 @@ import {
 import { sampleMasked } from '../random.ts';
 import { loadPolicy, loadGRUPolicy, readModelSource, sampleDir } from './checkpoint.ts';
 import { decodeMacroModel, type ModelSource } from './loader.ts';
-import { recipeDriver, decisionCounters } from './recipe-driver.ts';
+import { recipeDriver, decisionCounters, type MacroCallbacks } from './recipe-driver.ts';
 import * as vocabulary from '../../macro/vocabulary.ts';
 import { isStaticForcedTick } from '../../macro/mechanics/generic.ts';
 import { genericStaticMask } from '../../macro/planner/static/generic.ts';
+import { planYoumuStaticFromState } from '../../macro/planner/static/youmu.ts';
 export {
   loadPolicy,
   loadGRUPolicy,
@@ -92,9 +94,9 @@ export async function decodeModel(model: Record<string, any>) {
   return { ...policy, actionRepeat: model.actionRepeat ?? 1 };
 }
 
-export type OpponentPlannerMode = 'forecast' | 'static';
+export type OpponentPlannerMode = PlannerMode;
 
-interface AgentOptions {
+interface AgentOptions extends MacroCallbacks {
   side: import('../../battle/types.ts').Side;
   data: import('../../battle/types.ts').BattleData;
   rng: () => number;
@@ -108,9 +110,7 @@ interface AgentOptions {
   profiler?: { p2MaskMs: number; p2NnMs: number };
   lazyMask?: boolean;
   opponentPlannerMode?: OpponentPlannerMode;
-  onMacro?: (side: 0 | 1, state: BattleState, macroId: number, delay: DelayBucket) => void;
-  /** 每个通用宏结算时回报一次实战结果。 */
-  onMacroOutcome?: (side: 0 | 1, state: BattleState, outcome: MacroState) => void;
+  youmuPlannerMode?: PlannerMode;
 }
 /** 把已加载的策略绑定到席位和随机源，返回按帧给出输入的玩家。 */
 export function createAgent(
@@ -129,6 +129,7 @@ export function createAgent(
     profiler,
     lazyMask = false,
     opponentPlannerMode = 'forecast',
+    youmuPlannerMode = 'forecast',
     onMacro,
     onMacroOutcome,
   }: AgentOptions,
@@ -138,6 +139,8 @@ export function createAgent(
   }
   if (opponentPlannerMode !== 'forecast' && opponentPlannerMode !== 'static')
     throw RangeError('Invalid opponent planner mode');
+  if (youmuPlannerMode !== 'forecast' && youmuPlannerMode !== 'static')
+    throw RangeError('Invalid Youmu planner mode');
   if (
     lazyMask &&
     (policy.arch !== 'gru_macro' || policy.macroMode !== 'generic' || !policy.macroMaskIndependent)
@@ -153,7 +156,9 @@ export function createAgent(
         data,
         temp,
         delayTemp,
+        youmuPlannerMode,
         onMacro,
+        onMacroOutcome,
         charId: policy.charId,
       });
     return createMacroAgent(policy, {
@@ -165,11 +170,12 @@ export function createAgent(
       advanceOptions,
       profiler,
       lazyMask,
-      staticPlanner:
+      staticGeneric:
         opponentPlannerMode === 'static' &&
         policy.macroMode === 'generic' &&
         policy.macroSchema === GENERIC_MACRO_V3_SCHEMA &&
         Number(policy.charId) !== 5,
+      staticYoumu: youmuPlannerMode === 'static' && policy.macroMode !== 'generic',
       onMacro,
       onMacroOutcome,
     });
@@ -269,7 +275,8 @@ function createMacroAgent(
     advanceOptions,
     profiler,
     lazyMask,
-    staticPlanner,
+    staticGeneric,
+    staticYoumu,
     onMacro,
     onMacroOutcome,
   }: Record<string, any>,
@@ -290,7 +297,8 @@ function createMacroAgent(
   const v4 = !!(policy.v4 || policy.v5);
   const v3 = policy.v3 || v4;
   const options = {
-    decisionPlans: policy.macroRuntime.createYoumuDecisionPlans?.(),
+    decisionPlans: staticYoumu ? undefined : policy.macroRuntime.createYoumuDecisionPlans?.(),
+    youmuPlannerMode: staticYoumu ? 'static' : 'forecast',
     cancelContactAge: 0,
     data,
     charId: policy.charId,
@@ -304,17 +312,16 @@ function createMacroAgent(
     macroMask: new Uint8Array(MACRO_COUNT),
     delayMask: new Uint8Array(MACRO_COUNT),
   };
-  const reportOutcome =
-    policy.macroMode === 'generic' && onMacroOutcome
-      ? (state: BattleState, outcome: MacroState) => onMacroOutcome(side, state, outcome)
-      : undefined;
+  const reportOutcome = onMacroOutcome
+    ? (state: BattleState, outcome: MacroState) => onMacroOutcome(side, state, outcome)
+    : undefined;
   const executorOptions = {
     ...options,
     side,
     exactHold: v3,
     holdCadence: policy.holdCadence,
     basicHoldCadence: policy.basicHoldCadence,
-    plannerMode: staticPlanner ? 'static' : 'forecast',
+    plannerMode: staticGeneric || staticYoumu ? 'static' : 'forecast',
     onOutcome: reportOutcome,
   };
   let executor = createMacroExecutor(executorOptions);
@@ -324,7 +331,7 @@ function createMacroAgent(
   const selfBase = self.subarray(0, SELF_DIM_V2);
   const selfExtra = self.subarray(SELF_DIM_V2);
   const rankMacros = lazyMask && createMacroRanking(MACRO_COUNT, temp, rng);
-  const lazyForecast = lazyMask && !staticPlanner;
+  const lazyForecast = lazyMask && !staticGeneric;
   let previous: BattleState | undefined,
     previousFrame = -1,
     previousRound = -1,
@@ -356,7 +363,7 @@ function createMacroAgent(
         let maskStart = profiler && performance.now();
         const knownForced =
           actionable &&
-          (staticPlanner
+          (staticGeneric
             ? policy.skipForcedObservation && isStaticForcedTick(state, side, policy.charId)
             : isKnownForcedTick?.(state, side, policy.charId, data));
         // 跳过强制观察时，攻击硬直帧可先判断能否出招，再决定是否运行网络。
@@ -368,11 +375,14 @@ function createMacroAgent(
           (temp === 0 || (player.actionId >= 300 && player.actionId < 600))
             ? createLazyPlanSession(state, side, options)
             : undefined;
-        const staticMasks =
-          staticPlanner && !knownForced ? genericStaticMask(state, side, data) : undefined;
         const masks =
-          staticMasks ??
-          (knownForced || lazyForecast ? null : extractMacroMasks(state, side, options));
+          knownForced || lazyForecast
+            ? undefined
+            : staticGeneric
+              ? genericStaticMask(state, side, data)
+              : staticYoumu
+                ? planYoumuStaticFromState(state, side, data, options)
+                : extractMacroMasks(state, side, options);
         let forced =
           knownForced ||
           (precheck && !precheck.hasDecision()) ||
@@ -432,8 +442,8 @@ function createMacroAgent(
             const index =
               bits === 1 ? 0 : sampleMasked(logits, (i) => (bits & (1 << i)) !== 0, delayTemp, rng);
             const delay = DELAY_BUCKETS[index];
-            executor.startMacro(state, macroId, delay, staticMasks?.plans);
-            onMacro?.(side, state, macroId, delay);
+            executor.startMacro(state, macroId, delay, masks?.plans);
+            onMacro?.(side, state, macroId, delay, masks);
             agent.macroDecisions++;
             agent.macroCounts[macroId]++;
             if (macroId === 51 && player.hand.cards[0]?.id >= 100) agent.attackCardChoices++;

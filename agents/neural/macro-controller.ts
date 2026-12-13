@@ -7,7 +7,9 @@ import {
   loadWorkerProtocolContract,
   type RecurrentSemantics,
   type MacroMasks,
+  type MacroState,
 } from '../../contracts/index.ts';
+import type { BattleState } from '../../battle/types.ts';
 import {
   FeatureWriter,
   createLayout,
@@ -21,6 +23,7 @@ import {
   createYoumuMacroExecutor,
   extractGenericMacroMasks,
   extractYoumuMacroMasks,
+  planYoumuStaticFromState,
   hasGenericMacroDecision,
   hasYoumuMacroDecision,
   DELAY_BUCKETS,
@@ -30,6 +33,7 @@ import type { AgentContext, FrameView } from '../frame-agent.ts';
 import { isFighting } from '../../battle/queries/index.ts';
 
 export const defaultSemantics = Object.freeze(loadWorkerProtocolContract().recurrentSemantics);
+export type PlannerMode = 'forecast' | 'static';
 /** 宏编号与延迟桶下标配对，实际等待帧数查 DELAY_BUCKETS。 */
 export interface MacroAction {
   readonly macroId: number;
@@ -42,6 +46,8 @@ export interface MacroOptions {
   layout?: FeatureLayout;
   semantics?: RecurrentSemantics;
   macroMode?: 'generic' | 'youmu';
+  youmuPlannerMode?: PlannerMode;
+  onOutcome?: (state: BattleState, outcome: MacroState) => void;
   /** 其他持续动作的节奏。基础动作和续按前冲每帧结束。 */
   holdCadence?: number;
 }
@@ -90,20 +96,26 @@ export class MacroController {
     this.#generic =
       (options.macroMode ?? (context.charId === 5 ? 'youmu' : 'generic')) === 'generic';
     if (!this.#generic && context.charId !== 5) throw Error('Youmu executor requires character 5');
+    const plannerMode = this.#generic ? 'forecast' : (options.youmuPlannerMode ?? 'forecast');
+    if (plannerMode !== 'forecast' && plannerMode !== 'static')
+      throw RangeError('Invalid Youmu planner mode');
     this.#observer = observer;
     this.#observer?.reset(this.semantics);
     this.#settings = {
       side: context.side,
       data: context.data,
       charId: context.charId,
-      decisionPlans: this.#generic ? undefined : createYoumuDecisionPlans(),
+      plannerMode,
+      onOutcome: options.onOutcome,
+      decisionPlans:
+        this.#generic || plannerMode === 'static' ? undefined : createYoumuDecisionPlans(),
       holdCadence: options.holdCadence,
       actionable: true,
       exactHold: true,
       v3: true,
       v4: true,
       v5: true,
-    };
+    } as const;
   }
   /** 复制三组特征数组，保留结果时不会被下一帧写入覆盖。 */
   observation({ state, hitHistory }: FrameView) {
@@ -113,6 +125,7 @@ export class MacroController {
       side,
       data,
       hitHistory,
+      youmuPlannerMode: this.#settings.plannerMode,
       cancelContactAge: this.#clock(state, side),
     });
     return { dense: dense.slice(), tokens: tokens.slice(), validityMask: validityMask.slice() };
@@ -147,7 +160,9 @@ export class MacroController {
     if (this.#executor.needsDecision(state)) {
       const masks = this.#generic
         ? extractGenericMacroMasks(state, side, settings)
-        : extractYoumuMacroMasks(state, side, settings);
+        : settings.plannerMode === 'static'
+          ? planYoumuStaticFromState(state, side, settings.data, settings)
+          : extractYoumuMacroMasks(state, side, settings);
       if ((this.#generic ? hasGenericMacroDecision : hasYoumuMacroDecision)(state, side, masks)) {
         const observation = this.observation(view);
         this.#decision = {
@@ -190,7 +205,7 @@ export class MacroController {
     if (this.#decision) {
       if (!action) throw Error('Expected a macro decision');
       const { macroId, delayBucket } = action;
-      const { macroMask, delayMask } = this.#decision.masks;
+      const { macroMask, delayMask, plans } = this.#decision.masks;
       if (
         !Number.isInteger(macroId) ||
         !macroMask[macroId] ||
@@ -199,7 +214,7 @@ export class MacroController {
         !(delayMask[macroId] & (1 << delayBucket))
       )
         throw RangeError('Illegal macro or delay bucket');
-      this.#executor.startMacro(state, macroId, DELAY_BUCKETS[delayBucket]);
+      this.#executor.startMacro(state, macroId, DELAY_BUCKETS[delayBucket], plans);
       this.#decision = undefined;
     } else if (action) throw Error('Forced frame does not accept actions');
     return isFighting(state) ? this.#executor.nextWord(state) : 0;

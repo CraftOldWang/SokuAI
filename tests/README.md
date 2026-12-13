@@ -60,3 +60,18 @@ python -m tools.route2_static_rollout_benchmark --report-only
 ```
 
 `score` 按输入录像重放，检查全量合法集合和延迟位。每个分片的 `*.score.json` 按宏和动作列出差异与样例。`live` 用另一组种子运行静态策略，按执行器实际回执统计成功、拒绝、中断和未结算次数。两者都在静态调用范围内监测仿真操作。汇总脚本校验源码指纹、采样量、分组覆盖和门槛，明细见 `summary.json`。
+
+## 妖梦静态规划器实测
+
+在项目根目录依次运行以下命令。验证脚本用单进程重放 240 份训练录像，并用 v5.3 镜像逐帧核对执行回执。也可分别指定 `--shards 2 --shard 0` 和 `--shards 2 --shard 1`，完成后用 `--shards 2 --merge` 汇总。
+
+```powershell
+$env:OMP_NUM_THREADS='2'
+$env:MKL_NUM_THREADS='2'
+$env:OPENBLAS_NUM_THREADS='2'
+node tools/route2-youmu-validation.ts
+python -m tools.route2_youmu_rollout_benchmark
+python -m tools.route2_youmu_report
+```
+
+报告与原始结果位于 `output/route2/bench/youmu_static_mask/`。三组 PPO 采样均为 4 个 worker，每个 8 个环境。每组按决策数固定妖梦、Generic 和 Lua 对手占比为 28%、42%、30%。

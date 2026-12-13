@@ -30,6 +30,7 @@ export function extractMacroExtraFeatures(
     actionable = v3,
     data = defaultData,
     cancelContactAge = 0,
+    youmuPlannerMode,
   }: {
     v5?: boolean;
     v4?: boolean;
@@ -37,6 +38,7 @@ export function extractMacroExtraFeatures(
     actionable?: boolean;
     data?: import('../battle/types.ts').BattleData;
     cancelContactAge?: number;
+    youmuPlannerMode?: 'forecast' | 'static';
   } = {},
   out?: Float32Array,
 ) {
@@ -46,7 +48,16 @@ export function extractMacroExtraFeatures(
 
   if (out && v3) out.fill(0, MACRO_EXTRA_DIM, legacyDim);
   writeMacroContext(result, state, side, data, false, actionable);
-  if (v3) writeMyonFeatures(result, MACRO_EXTRA_DIM, state, side, data, cancelContactAge);
+  if (v3)
+    writeMyonFeatures(
+      result,
+      MACRO_EXTRA_DIM,
+      state,
+      side,
+      data,
+      cancelContactAge,
+      youmuPlannerMode,
+    );
   if (v4) writeMacroV4CardFeatures(result, legacyDim, state, side);
   if (v5) writeCloneFeatures(result, legacyDim + MACRO_V4_CARD_DIM, p);
   return boundDense(result);

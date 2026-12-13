@@ -17,6 +17,7 @@ import {
   persistentMyon,
   nearestCoverShot,
   myonBusyFrames,
+  myonBusyFramesStatic,
   cloneTimer,
 } from '../../macro/mechanics/myon.ts';
 
@@ -32,6 +33,7 @@ export function writeMyonFeatures(
   side: Side,
   data: BattleData,
   cancelContactAge: number,
+  mode: 'forecast' | 'static' = 'forecast',
 ) {
   const p = state.players[side],
     q = state.players[1 - side],
@@ -46,6 +48,7 @@ export function writeMyonFeatures(
   ];
   if (m) {
     const s = m.sequenceId;
+    const busy = mode === 'static' ? myonBusyFramesStatic : myonBusyFrames;
     out.set(
       [
         1,
@@ -59,7 +62,7 @@ export function writeMyonFeatures(
         +[8, 9, 10].includes(s),
         +(s === 6),
         boundFeature(m.currentFrame / 90, 0, 2),
-        boundFeature(myonBusyFrames(state, side, data, m) / 90, 0, 2),
+        boundFeature(busy(state, side, data, m) / 90, 0, 2),
       ],
       at,
     );
@@ -84,9 +87,9 @@ export function writeCloneFeatures(out: Float32Array, offset: number, p: PlayerS
 export const myon: FeatureBlock = {
   id: 'myon',
   /** 妖梦席位依次写半灵和分身信息，其他角色保留预先清零的槽位。 */
-  write({ state, side, data, cancelContactAge = 0 }, { dense }) {
+  write({ state, side, data, cancelContactAge = 0, youmuPlannerMode }, { dense }) {
     if (state.players[side].characterId !== 5) return;
-    writeMyonFeatures(dense, 0, state, side, data, cancelContactAge);
+    writeMyonFeatures(dense, 0, state, side, data, cancelContactAge, youmuPlannerMode);
     writeCloneFeatures(dense, MYON_FEATURES, state.players[side]);
   },
 };

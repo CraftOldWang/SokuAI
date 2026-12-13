@@ -54,6 +54,12 @@ BC 按监督行数均衡打乱的连续窗口，默认 `bcLanes=64`、`bcWindowS
 
 `--init-weights` 加载相同网络结构的权重，`klCoef` 大于零时在线训练以起始策略为冻结参考。每隔 `saveEvery` 次更新及结束时写入 `checkpoint.pt` 和 `actor.json`。`--resume` 恢复相同算法的权重、AdamW 或 SGD 状态、更新编号和冻结参考，重新开局。看板读取 `updates.jsonl` 和 `metrics.jsonl`。胜率按已决出胜负的比赛计算，尚无结果时显示 0，可同时查看 wins 和 losses。
 
+### 妖梦静态规划
+
+在线训练配方设置 `"youmuPlannerMode": "static"`，同时启用学习方、妖梦冻结模型及自博弈对手的静态规划。五名 Generic v3.4 对手另设 `"opponentPlannerMode": "static"`。两项默认值均为 `"forecast"`。训练命令可追加 `--override youmuPlannerMode=static --override opponentPlannerMode=static`。评测入口 `ml/eval/benchmarks/eval-bot.ts` 使用 `--youmu-planner-mode static --opponent-planner-mode static`。
+
+`planYoumuStatic(facts, data)` 读取值快照和 PAT 数据，返回每个宏与延迟桶的按键计划。直接调用执行器时，传入 `plannerMode: 'static'`，再调用 `startMacro(state, macroId, DELAY_BUCKETS[index], masks.plans)`。静态模式的半灵计时按当前物件和分身状态估计。后续碰撞、受击或时停可能改变归还时间。
+
 ### 采集性能
 
 在线 PPO 会先推进已返回结果的进程。每个环境仍采满同样的决策步数，补局按原步号和环境编号抽样。首次分配和同一步有多个空位时，优先均分通用角色。GRPO 按存活分支压缩批次，逐步同步以保留原采样顺序。

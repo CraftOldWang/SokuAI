@@ -4,7 +4,12 @@
  */
 
 import type { BattleState, Side } from '../../battle/types.ts';
-import type { MacroExecutor, MacroState, DelayBucket } from '../../contracts/index.ts';
+import type {
+  MacroExecutor,
+  MacroState,
+  MacroPlanTable,
+  DelayBucket,
+} from '../../contracts/index.ts';
 import { byte, freeze, chargeButton, meaningfulCharge } from '../mechanics/youmu.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import { isOnGround as onGround } from '../../battle/queries/index.ts';
@@ -19,6 +24,8 @@ import {
   BASIC_HOLD_CADENCE,
   holdNeedsNextFrame,
 } from '../vocabulary.ts';
+import { extractBattleFacts } from '../planner/static/facts.ts';
+import { staticAirAttackOpen } from '../planner/static/youmu.ts';
 import type { Command } from '../planner/generic.ts';
 import {
   type YoumuOptions,
@@ -123,11 +130,15 @@ export function createYoumuMacroExecutor({
   advanceOptions,
   defensePlanVersion,
   decisionPlans,
+  plannerMode = 'forecast',
+  onOutcome,
 }: YoumuOptions & {
   side: Side;
   holdCadence?: number;
   basicHoldCadence?: number;
   exactHold?: boolean;
+  plannerMode?: 'static' | 'forecast';
+  onOutcome?: (state: BattleState, result: MacroState) => void;
 }): MacroExecutor {
   if (side !== 0 && side !== 1) throw new RangeError('side must be 0 or 1');
   if (!Number.isInteger(holdCadence) || holdCadence < 1)
@@ -154,6 +165,7 @@ export function createYoumuMacroExecutor({
       interruptReason: reason,
     };
     plan = null;
+    onOutcome?.(observed!, outcome);
   }
 
   // 每个观察只结算一次。elapsed 计经过的帧，activeTicks 只计未冻结的输入判定；发出按键后仍须核对动作或卡牌反馈。
@@ -204,6 +216,19 @@ export function createYoumuMacroExecutor({
     }
     if (state.matchState !== fighting || state.currentRound !== emitted.currentRound)
       return finish('round-change');
+    // Verify a hold receipt on the first active tick, including a successful
+    // block or a natural landing/tumble. A new hit still interrupts the input.
+    if (
+      plannerMode === 'static' &&
+      hold &&
+      !wasFrozen &&
+      p.prevWord === word &&
+      ((plan.macro === 0 && HIT(old.actionId) && HIT(p.actionId)) ||
+        ((plan.macro === 2 || plan.macro === 4) && GUARD(p.actionId)) ||
+        p.actionId === 10 ||
+        p.actionId === 215)
+    )
+      plan.committed = true;
     if (p.hitstop > old.hitstop && GUARD(p.actionId)) return finish('guardstun');
     if (p.actionId !== old.actionId) {
       if (HIT(p.actionId) && !(isTech && p.actionId === 98 && old.actionId === 97))
@@ -222,12 +247,33 @@ export function createYoumuMacroExecutor({
     }
     if (hold) {
       plan.committed ||= !wasFrozen;
+      // Do not retire a static hold entirely inside hitstop. It needs
+      // at least one real dispatch before the next policy decision.
+      if (
+        plannerMode === 'static' &&
+        !plan.activeTicks &&
+        wasFrozen &&
+        p.direction === old.direction
+      )
+        return;
       if (holdNeedsNextFrame(plan.macro) && plan.elapsed >= basicHoldCadence) return finish();
       if (exactHold) {
         const ground = onGround({ state, data }, p);
         if (plan.awaitAirAttack && !ground) {
-          using ctx = prepare(state, side, data, scratch, actionable, advanceOptions);
-          if (airAttackOpen(ctx)) return finish();
+          if (plannerMode === 'static') {
+            if (
+              staticAirAttackOpen(extractBattleFacts(state, side, data), data, {
+                v3,
+                v4,
+                v5,
+                actionable,
+              })
+            )
+              return finish();
+          } else {
+            using ctx = prepare(state, side, data, scratch, actionable, advanceOptions);
+            if (airAttackOpen(ctx)) return finish();
+          }
         }
         if (
           actionable &&
@@ -268,20 +314,70 @@ export function createYoumuMacroExecutor({
     )
       return finish('card-changed');
     if (!hold && plan.source >= 300 && old.collisionType !== p.collisionType && !plan.triggered) {
-      return finish('contact-change');
+      // Youmu writes collisionType=1 on projectile release. This
+      // predictable transition opens the planned high-jump window.
+      const release =
+        plannerMode === 'static' &&
+        plan.macro >= 8 &&
+        plan.macro <= 10 &&
+        [510, 511, 560, 561].includes(plan.source) &&
+        p.actionId === plan.source &&
+        old.collisionType === 0 &&
+        p.collisionType === 1;
+      if (!release) return finish('contact-change');
     }
     if (opp.hp <= 0) finish('round-change');
   }
 
   // Accept an offset in active frames. Use DELAY_BUCKETS[index] for a mask bit.
   /** delayBucket 传入桶对应的有效帧数，冻结帧只计入实际经过时间。 */
-  function startMacro(state: BattleState, macroId: number, delayBucket: DelayBucket = 0) {
+  function startMacro(
+    state: BattleState,
+    macroId: number,
+    delayBucket: DelayBucket = 0,
+    plans?: MacroPlanTable,
+  ) {
     sync(state);
     const bucket = DELAY_BUCKETS.indexOf(delayBucket);
     if (!Number.isInteger(macroId) || macroId < 0 || macroId >= MACRO_COUNT || bucket < 0) {
       throw new RangeError('Unknown macro ID or delay offset');
     }
     if (plan) throw new Error('A macro is already active');
+    if (plannerMode === 'static') {
+      const selected = plans?.[macroId]?.[bucket];
+      if (!selected)
+        throw new RangeError(
+          'Missing static Youmu plan for ' + MACRO_NAMES[macroId] + ' at ' + delayBucket,
+        );
+      const p = state.players[side];
+      const hold = !!selected.hold;
+      plan = {
+        macro: macroId,
+        delay: delayBucket,
+        source: p.actionId,
+        hold,
+        steering: hold && isFlight(macroId),
+        elapsed: 0,
+        activeTicks: 0,
+        committed: false,
+        triggered: false,
+        expected: selected.expected ?? 0,
+        awaitAirAttack: hold && exactHold && isJumpStartup(p.actionId),
+        startedPrefix: false,
+        words: [],
+        acceptAt: 0,
+        card:
+          macroId === 51 || (macroId === 52 && !v4) || macroId === 54
+            ? (p.hand.cards[0]?.id ?? -1)
+            : null,
+        handSize: p.hand.cards.length,
+        dashStart: false,
+        instant: false,
+        command: selected.hold ? undefined : selected,
+      };
+      emitted = undefined;
+      return;
+    }
     const saved = decisionPlans?.context;
     const cached =
       decisionPlans &&
@@ -329,7 +425,7 @@ export function createYoumuMacroExecutor({
       words: [],
       acceptAt: 0,
       card: null,
-      handSize: ctx.hand.length,
+      handSize: ctx.handSize,
       dashStart: false,
       instant: false,
     };
@@ -390,11 +486,15 @@ export function createYoumuMacroExecutor({
     }
     if (macro >= 25 && macro <= 27 && GROUND_TECH(p.actionId)) {
       plan.triggered = true;
-      return (word = world(plan.words.at(-1)!, p.direction));
+      return (word = plan.command?.words.at(-1) ?? world(plan.words.at(-1)!, p.direction));
     }
     if (plan.command) {
       const { wait, waitWord, words } = plan.command;
       if (plan.elapsed < wait) return (word = waitWord ?? 0);
+      if (plannerMode === 'static' && freeze(p, opp) > words.length - 1 - (plan.elapsed - wait)) {
+        plan.command = { ...plan.command, wait: wait + 1 };
+        return word;
+      }
       const index = plan.elapsed - wait;
       plan.triggered = index === words.length - 1;
       return (word = words[index] ?? 0);

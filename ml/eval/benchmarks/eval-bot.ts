@@ -84,7 +84,12 @@ function parseArgs(argv: string[]) {
     const t = argv[i];
     if (t === '--model') args.model = resolve(argv[++i]);
     else if (t === '--mode') args.mode = argv[++i];
-    else if (t === '--out') args.out = resolve(argv[++i]);
+    else if (t === '--youmu-planner-mode' || t === '--opponent-planner-mode') {
+      const mode = argv[++i];
+      if (mode !== 'forecast' && mode !== 'static') throw Error('Invalid ' + t);
+      if (t === '--youmu-planner-mode') args.youmuPlannerMode = mode;
+      else args.opponentPlannerMode = mode;
+    } else if (t === '--out') args.out = resolve(argv[++i]);
     else if (t === '--matches') args.matches = Number(argv[++i]);
     else if (t === '--seed') args.seed = Number(argv[++i]);
     else if (t === '--max-frames') args.maxFrames = Number(argv[++i]);
@@ -260,6 +265,8 @@ export async function main(argv = process.argv.slice(2)) {
     const { fightingFrames } = economy;
     const summary: Record<string, any> = {
       mode: 'bo3',
+      youmuPlannerMode: args.youmuPlannerMode,
+      opponentPlannerMode: args.opponentPlannerMode,
       model: portablePath(args.model),
       opponent,
       p1Char,
@@ -342,6 +349,8 @@ export async function main(argv = process.argv.slice(2)) {
     const p2: Record<string, any> = oppPolicy
       ? createAgent(oppPolicy, {
           side: 1,
+          youmuPlannerMode: args.youmuPlannerMode,
+          opponentPlannerMode: args.opponentPlannerMode,
           rng: makeRng(seed * 1315423911),
           temp: args.oppTemp,
           btnTemp: args.oppBtnTemp,
@@ -455,6 +464,8 @@ export async function main(argv = process.argv.slice(2)) {
     opponent,
     difficulty: oppPolicy ? null : args.difficulty,
     version: policy.version,
+    youmuPlannerMode: args.youmuPlannerMode,
+    opponentPlannerMode: args.opponentPlannerMode,
     featureVersion,
     ...(policy.v3 || policy.v4 || policy.v5
       ? { macroSchema: policy.macroSchema, myonDeliveryGate: policy.myonDeliveryGate }

@@ -12,6 +12,7 @@ export interface ObservationInput {
   side: Side;
   data: BattleData;
   cancelContactAge?: number;
+  youmuPlannerMode?: 'forecast' | 'static';
   /** 截至当前帧的命中和跨身历史。单帧查询可省略。 */
   hitHistory?: HitHistorySnapshot;
 }

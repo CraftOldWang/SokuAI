@@ -72,7 +72,7 @@ test('the frozen v3 rival factory opts into a zero-simulation decision path', as
   assert.ok(spy.counts['forecast/index.ts:advance'] > 0);
 });
 
-test('the frozen Youmu policy uses forecast under both planner settings', async (t) => {
+test('changing only the Generic opponent planner leaves frozen Youmu on forecast', async (t) => {
   const { loadMatchData, startMatch } = await import('../../battle/engine.ts');
   const { LocalSimulatorRuntime } = await import('../../battle/runtime.ts');
   const { buildFrozenOpponent } = await import('../../env/opponents.ts');

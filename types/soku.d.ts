@@ -845,11 +845,12 @@ export interface MacroMasks {
   legalMacroCount: number;
   isCancelContext: boolean;
   comboCardDecision?: boolean;
+  plans?: MacroPlanTable;
 }
 
 export interface MacroExecutor {
   needsDecision(state: BattleState): boolean;
-  startMacro(state: BattleState, macroId: MacroIndex, delayBucket?: DelayBucket): void;
+  startMacro(state: BattleState, macroId: MacroIndex, delayBucket?: DelayBucket, plans?: MacroPlanTable): void;
   nextWord(state: BattleState): InputWord;
   outcomeCode(): MacroOutcomeCode;
   status(): MacroState;

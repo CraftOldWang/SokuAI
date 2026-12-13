@@ -500,6 +500,7 @@ class TrainingRun:
             **({"demo_sampler": self.demo_sampler.state_dict()} if self.demo_sampler else {}),
             algorithm=self.recipe.algorithm,
             opponent_planner_mode=self.recipe.opponentPlannerMode,
+            youmu_planner_mode=self.recipe.youmuPlannerMode,
             optimizer_name=self.recipe.optimizer,
             optimizer=self.optimizer.state_dict(),
             rng=torch.get_rng_state(),

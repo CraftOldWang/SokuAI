@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { loadMatchData } from '../../battle/engine.ts';
 import { createGodAgent, trainingOpponents } from '../../agents/lua/index.ts';
 import { createLayout } from '../../features/index.ts';
-import type { OpponentPlannerMode } from '../../agents/neural/policy.ts';
+import type { PlannerMode } from '../../agents/neural/macro-controller.ts';
 import {
   inputPath,
   readJson,
@@ -34,7 +34,8 @@ async function opponentFor(
   { opponent, difficulty }: EpisodeSpec,
   temperature: number,
   profiler: StepTiming,
-  opponentPlannerMode: OpponentPlannerMode,
+  opponentPlannerMode: PlannerMode,
+  youmuPlannerMode: PlannerMode,
   luaCharacter = 5,
 ) {
   if (opponent === 'lua') {
@@ -62,7 +63,12 @@ async function opponentFor(
     return { opponent: await buildOpponent({ type: 'scripted', profile: opponent }) };
   const path = opponent === 'neural' ? difficulty : opponent.replace(/^neural:/, '');
   if (!path?.endsWith('.json')) throw Error('Unknown opponent');
-  return buildFrozenOpponent(inputPath(path), { temperature, profiler, opponentPlannerMode });
+  return buildFrozenOpponent(inputPath(path), {
+    temperature,
+    profiler,
+    opponentPlannerMode,
+    youmuPlannerMode,
+  });
 }
 
 /** 同一进程共享只读战斗数据和快照池，各环境独立持有计分和循环状态。 */
@@ -82,6 +88,7 @@ async function main() {
       'snapshot-lua-fallback': { type: 'boolean' },
       'opponent-temperature': { type: 'string', default: '0.55' },
       'opponent-planner-mode': { type: 'string', default: 'forecast' },
+      'youmu-planner-mode': { type: 'string', default: 'forecast' },
       'opponent-paths': { type: 'string' },
       'snapshot-category': { type: 'string' },
       'snapshot-max-frames': { type: 'string' },
@@ -93,6 +100,9 @@ async function main() {
   const opponentPlannerMode = values['opponent-planner-mode'];
   if (opponentPlannerMode !== 'forecast' && opponentPlannerMode !== 'static')
     throw Error('Invalid opponent planner mode');
+  const youmuPlannerMode = values['youmu-planner-mode'];
+  if (youmuPlannerMode !== 'forecast' && youmuPlannerMode !== 'static')
+    throw Error('Invalid Youmu planner mode');
   if (values['snapshot-metadata']) {
     const poolBytes = values.snapshots ? await readFile(inputPath(values.snapshots)) : null;
     const { snapshots, targetChar } = poolBytes
@@ -171,7 +181,14 @@ async function main() {
       values['snapshot-lua-fallback'] && spec.opponent === 'lua' && spec.anchor != null
         ? (pool?.rows[Number(spec.anchor)]?.opponent ?? 5)
         : 5;
-    const rival = await opponentFor(spec, temperature, timing, opponentPlannerMode, luaCharacter);
+    const rival = await opponentFor(
+      spec,
+      temperature,
+      timing,
+      opponentPlannerMode,
+      youmuPlannerMode,
+      luaCharacter,
+    );
     const { opponent } = rival;
     const neural = 'charId' in rival;
     const charId = neural ? rival.charId : luaCharacter;
@@ -196,6 +213,7 @@ async function main() {
     const data = await matches.get(key)!;
     const env = new MacroEnv({
       data,
+      youmuPlannerMode,
       layout,
       semantics,
       gamma,

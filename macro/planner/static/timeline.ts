@@ -27,6 +27,11 @@ export interface StaticTimeline {
 function duration(seq?: ActionSequence) {
   return seq?.poses.reduce((n, p) => n + Math.max(1, p.duration), 0) ?? 0;
 }
+export function freezeTicks(f: Pick<PlannerFacts, 'hitstop' | 'timeStop'>) {
+  const spell = Math.max(0, f.timeStop);
+  return f.hitstop + spell - Number(f.hitstop > 0 && spell > 0);
+}
+
 // The knockdown bounce uses gravity 2. Solve the return to the floor directly,
 // then add the prone animation. No long wait loop for a held recovery input.
 function wakeFrames(f: PlannerFacts, data: BattleData, ring: ActionSequence[]) {
@@ -65,6 +70,27 @@ function intersects(
   }
   return false;
 }
+// Collision precedes input dispatch. While a non-invulnerable attack
+// is locked, overlapping live boxes can interrupt even a one-tick cancel.
+export function incomingContact(f: PlannerFacts, data: BattleData) {
+  if (f.hitstop || f.timeStop || (f.opponentAction < 300 && !f.projectiles.length)) return false;
+  const self = moveSequences(data, f.characterId, f.actionId);
+  const hurt = self?.[f.sequenceId % self.length]?.poses[f.framePoseId ?? f.poseId]?.hurtBoxes;
+  if (!hurt?.length) return false;
+  if (!f.opponentCollision && f.opponentAction >= 300) {
+    const other = moveSequences(data, f.opponentCharacter, f.opponentAction);
+    const hit = other?.[f.opponentSequence % other.length]?.poses[f.opponentPose]?.hitBoxes;
+    if (
+      hit?.length &&
+      intersects(f.facing, hurt, f.relativeX, f.opponentY - f.positionY, f.opponentFacing, hit)
+    )
+      return true;
+  }
+  return f.projectiles.some((b) =>
+    intersects(f.facing, hurt, b.x - f.positionX, b.y - f.positionY, b.face, b.boxes),
+  );
+}
+
 // Estimate contact only while a PAT melee box is active. The opponent's
 // current hurt boxes are projected with its observed velocity, at most five.
 function overlaps(
@@ -86,7 +112,7 @@ function overlaps(
 export function buildTimeline(f: PlannerFacts, data: BattleData): StaticTimeline {
   const id = f.actionId;
   const ring = moveSequences(data, f.characterId, id) ?? [];
-  const freeze = f.hitstop + f.timeStop - Number(f.hitstop > 0 && f.timeStop > 0);
+  const freeze = freezeTicks(f);
   const ticks: PoseTick[] = [];
   const wake = wakeFrames(f, data, ring);
   let s = f.sequenceId % ring.length,

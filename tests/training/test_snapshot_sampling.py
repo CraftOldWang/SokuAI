@@ -30,16 +30,23 @@ def test_temperature_and_ratio_validation():
             parse_recipe({**data, key: value})
 
 
-def test_opponent_planner_mode():
+@pytest.mark.parametrize(
+    "key, flag",
+    [
+        ("opponentPlannerMode", "--opponent-planner-mode"),
+        ("youmuPlannerMode", "--youmu-planner-mode"),
+    ],
+)
+def test_planner_mode(key, flag):
     data = json.loads(json.dumps(asdict(starter("ppo"))))
-    del data["opponentPlannerMode"]
-    assert parse_recipe(data).opponentPlannerMode == "forecast"
+    del data[key]
+    assert getattr(parse_recipe(data), key) == "forecast"
     for mode in ("forecast", "static"):
-        recipe = parse_recipe(dict(data, opponentPlannerMode=mode))
+        recipe = parse_recipe({**data, key: mode})
         _, args = online_curriculum(recipe)
-        assert args[args.index("--opponent-planner-mode") + 1] == mode
-    with pytest.raises(ValueError, match="opponentPlannerMode"):
-        parse_recipe(dict(data, opponentPlannerMode="other"))
+        assert args[args.index(flag) + 1] == mode
+    with pytest.raises(ValueError, match=key):
+        parse_recipe({**data, key: "other"})
 
 
 def test_character_first_sampling_and_explicit_fresh_match(tmp_path):

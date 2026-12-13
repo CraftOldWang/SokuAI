@@ -15,6 +15,7 @@ import { matchAudits } from './audits/combat-audit.ts';
 import { loadGodDriver } from '../../agents/lua/god-ai.ts';
 import { loadYoumuDriver } from '../../agents/lua/youmu-ai.ts';
 import { createAgent, makeRng } from '../../agents/neural/policy.ts';
+import type { PlannerMode } from '../../agents/neural/macro-controller.ts';
 
 export function playerMetadata(deck: readonly number[], side: Side, id = 5) {
   return { character: { id }, palette: side, deck: [...deck], side, trailingZero: 1, unknown: 1 };
@@ -36,6 +37,8 @@ export interface SimulationOptions {
   combatStats?: boolean;
   audit?: boolean;
   actionRepeat?: number;
+  youmuPlannerMode?: PlannerMode;
+  opponentPlannerMode?: PlannerMode;
   temp?: number;
   btnTemp?: number;
   delayTemp?: number;
@@ -120,6 +123,7 @@ export async function simulate(
       if (!keepPlayer || !playerAgent) {
         const basePlayer = createAgent(policy, {
           side: 0,
+          youmuPlannerMode: args.youmuPlannerMode,
           rng: makeRng(seed * 9973),
           actionRepeat:
             args.actionRepeat ?? (policy.arch === 'gru_macro' ? 1 : policy.actionRepeat),
@@ -136,6 +140,8 @@ export async function simulate(
         baseOpponent = opponentPolicy
           ? createAgent(opponentPolicy, {
               side: 1,
+              youmuPlannerMode: args.youmuPlannerMode,
+              opponentPlannerMode: args.opponentPlannerMode,
               rng: makeRng(seed * 1315423911),
               temp: args.oppTemp,
               btnTemp: args.oppBtnTemp,

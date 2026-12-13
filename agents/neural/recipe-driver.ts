@@ -7,7 +7,8 @@ import { createBattleView } from '../../battle/view.ts';
 import type { HitHistorySnapshot } from '../../battle/queries/index.ts';
 import type { BattleData, BattleState, Side } from '../../battle/types.ts';
 import { MACRO_COUNT, DELAY_COUNT, DELAY_BUCKETS } from '../../macro/vocabulary.ts';
-import type { DelayBucket } from '../../contracts/index.ts';
+import type { DelayBucket, MacroMasks, MacroState } from '../../contracts/index.ts';
+import type { PlannerMode } from './macro-controller.ts';
 import { decodeMacroModel, type ModelSource } from './loader.ts';
 import { NeuralFrameAgent } from './neural-agent.ts';
 import { encodeEgoAction } from '../../features/frame.ts';
@@ -22,20 +23,32 @@ export function decisionCounters() {
     multiCancelDelayCounts: new Uint32Array(DELAY_COUNT),
   };
 }
-interface Options {
+export interface MacroCallbacks {
+  /** 完整规划时附带本帧掩码，懒规划只提供已选动作。 */
+  onMacro?: (
+    side: Side,
+    state: BattleState,
+    macro: number,
+    delay: DelayBucket,
+    masks?: MacroMasks,
+  ) => void;
+  onMacroOutcome?: (side: Side, state: BattleState, outcome: MacroState) => void;
+}
+interface Options extends MacroCallbacks {
   side: Side;
   data: BattleData;
   charId: number;
   rng: () => number;
   temp?: number;
   delayTemp?: number;
-  onMacro?: (side: Side, state: BattleState, macro: number, delay: DelayBucket) => void;
+  youmuPlannerMode?: PlannerMode;
 }
 
 /** 按模型配方建立玩家并绑定本方，逐帧调用时同步记录决策。 */
 export function recipeDriver(source: ModelSource, options: Options) {
-  const { side, data, charId, rng, temp, delayTemp, onMacro } = options;
+  const { side, data, charId, rng, temp, delayTemp, onMacro, onMacroOutcome } = options;
   let current: BattleState | undefined;
+  let previousFrame = -1;
   /** 把当前状态交给神经玩家，保留本步决策统计并返回按键。 */
   let word = 0;
   const counters = decisionCounters();
@@ -46,8 +59,9 @@ export function recipeDriver(source: ModelSource, options: Options) {
     selfAction: 0,
     /** 把当前状态交给神经玩家，保留本步决策统计并返回按键。 */
     word(state: BattleState, _frame?: number, hitHistory?: HitHistorySnapshot) {
-      if (state === current) return word;
+      if (state === current && state.frame === previousFrame) return word;
       current = state;
+      previousFrame = state.frame;
       const p = state.players[side];
       driver.selfAction = p.actionId;
       word = agent.step({ ...createBattleView(state), state, hitHistory });
@@ -57,6 +71,10 @@ export function recipeDriver(source: ModelSource, options: Options) {
   };
   const agent = new NeuralFrameAgent(decodeMacroModel(source), {
     rng,
+    youmuPlannerMode: options.youmuPlannerMode,
+    onOutcome: onMacroOutcome
+      ? (state, outcome) => onMacroOutcome(side, state, outcome)
+      : undefined,
     temperature: temp,
     delayTemperature: delayTemp,
     onDecision({ masks }, { macroId, delayBucket }) {
@@ -69,7 +87,7 @@ export function recipeDriver(source: ModelSource, options: Options) {
         const bits = masks.delayMask[macroId];
         if (bits & (bits - 1)) driver.multiCancelDelayCounts[delayBucket]++;
       }
-      onMacro?.(side, current!, macroId, DELAY_BUCKETS[delayBucket]);
+      onMacro?.(side, current!, macroId, DELAY_BUCKETS[delayBucket], masks);
     },
   });
   agent.reset({ data, side, charId, seed: 0 });

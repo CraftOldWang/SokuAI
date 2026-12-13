@@ -23,3 +23,5 @@ export {
   didCycleHand,
   type YoumuOptions,
 } from './youmu.ts';
+export { planYoumuStatic, planYoumuStaticFromState } from './static/youmu.ts';
+export { extractBattleFacts, type PlannerFacts } from './static/facts.ts';

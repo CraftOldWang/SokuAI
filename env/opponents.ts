@@ -38,6 +38,7 @@ export type OpponentSpec =
       options?: FrozenOpponentOptions;
       opponentTemperature?: number;
       opponentPlannerMode?: OpponentPlannerMode;
+      youmuPlannerMode?: NeuralOptions['youmuPlannerMode'];
     } & ({ backend: InferenceBackend } | { modelPath: string | URL }));
 /** 新配方按指纹校验，旧版冻结对手沿用原有特征和动作解码器。 */
 async function loadActor(path: string | URL) {
@@ -83,6 +84,10 @@ export async function buildFrozenOpponent(path: string | URL, options?: FrozenOp
           delayTemp: options?.delayTemperature ?? options?.temperature ?? 0,
           lazyMask: policy.macroMode === 'generic' && policy.skipForcedObservation,
           opponentPlannerMode: options?.opponentPlannerMode,
+          youmuPlannerMode: options?.youmuPlannerMode,
+          onMacroOutcome: options?.onOutcome
+            ? (_side, state, result) => options.onOutcome?.(state, result)
+            : undefined,
         });
       },
       /** 旧版策略直接消费当前帧的完整状态。 */
@@ -120,6 +125,7 @@ export async function buildOpponent(spec: OpponentSpec): Promise<FrameAgent> {
         ...spec.options,
         temperature,
         opponentPlannerMode: spec.opponentPlannerMode ?? spec.options?.opponentPlannerMode,
+        youmuPlannerMode: spec.youmuPlannerMode ?? spec.options?.youmuPlannerMode,
       };
       return 'backend' in spec
         ? new NeuralFrameAgent(spec.backend, options)

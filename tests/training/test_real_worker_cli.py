@@ -46,8 +46,12 @@ def cli(algorithm: str, out: Path, *options: str, variant: str = "v1") -> list[s
     ]
 
 
-@pytest.mark.parametrize("route2", [False, True], ids=["compact", "route2"])
-def test_two_persistent_workers(tmp_path: Path, route2: bool) -> None:
+@pytest.mark.parametrize(
+    "route2, static",
+    [(False, False), (True, False), (True, True)],
+    ids=["compact", "route2", "route2-static-youmu"],
+)
+def test_two_persistent_workers(tmp_path: Path, route2: bool, static: bool) -> None:
     """验证常驻进程按新版协议返回两路战斗帧。"""
     assert PROTOCOL.schemaVersion == 6
     ids = (
@@ -62,7 +66,11 @@ def test_two_persistent_workers(tmp_path: Path, route2: bool) -> None:
         2,
         layout,
         worker_script=WORKER_SCRIPT,
-        worker_args=["--deck-policy", "mainstream"],
+        worker_args=[
+            "--deck-policy",
+            "mainstream",
+            *(["--youmu-planner-mode", "static"] if static else []),
+        ],
         horizon=2,
         gamma=0.9,
     ) as pool:

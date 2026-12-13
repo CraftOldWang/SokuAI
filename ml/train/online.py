@@ -103,6 +103,8 @@ def online_curriculum(
         str(recipe.opponentTemperature),
         "--opponent-planner-mode",
         recipe.opponentPlannerMode,
+        "--youmu-planner-mode",
+        recipe.youmuPlannerMode,
     ]
     rows: list[dict[str, str]] = []
     characters: dict[str, int] = {}

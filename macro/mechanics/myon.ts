@@ -117,6 +117,100 @@ export function myonBusyFrames(
 
 const busyEnd: Partial<Record<number, number>> = { 2: 90, 5: 90, 9: 120, 10: 150 };
 
+/** Values available to a replay or live adapter. Trails (899/1, 899/4) are excluded. */
+export interface MyonFacts {
+  sequence: number;
+  frame: number;
+  hitstop: number;
+  hp: number;
+  x: number;
+  facing: number;
+  angle: number;
+  speed: number;
+  timer: number;
+  ownerStop: number;
+}
+
+export function myonFacts(p: PlayerState, m: BattleObject | null): MyonFacts | null {
+  return (
+    m && {
+      sequence: m.sequenceId,
+      frame: m.currentFrame,
+      hitstop: m.hitstop,
+      hp: m.hp,
+      x: m.positionX,
+      facing: m.direction,
+      angle: m.customData[0],
+      speed: m.customData[1],
+      timer: cloneTimer(p),
+      ownerStop: getTimeStopFrames(p),
+    }
+  );
+}
+
+interface MyonOwner {
+  actionId: number;
+  sequenceId: number;
+  currentFrame: number;
+  hitstop: number;
+  timeStop: number;
+}
+
+/** Object time continues during owner hitstop. Ordinary objects pause for either spell stop. */
+export function staticMyonBusy(m: MyonFacts | null, p: MyonOwner, data: BattleData) {
+  if (!m?.sequence) return 0;
+  const stop = Math.max(0, p.timeStop);
+  const spell = p.actionId === 602 || p.actionId === 605;
+  if (m.sequence === 7) {
+    const cancelled = p.actionId >= 600 && p.actionId < 700 && (!spell || !p.sequenceId);
+    return Math.min(600, Math.max(stop + 1, cancelled ? 1 : m.timer));
+  }
+  if (spell && p.sequenceId < 3) {
+    // The short spell loops sequence 1 through frame 40. Both spells start
+    // the clone timer on entry to sequence 3. The reference caps at 600.
+    if (p.actionId === 605) return 600;
+    const ring = moveSequences(data, 5, p.actionId);
+    let ticks = 240 + p.hitstop + stop - p.currentFrame;
+    for (let i = p.sequenceId; i < 3; i++)
+      ticks += i === 1 ? 41 : (ring?.[i].poses.reduce((sum, pose) => sum + pose.duration, 0) ?? 0);
+    return Math.min(600, ticks);
+  }
+  const wait = Math.max(m.ownerStop, stop) + m.hitstop;
+  const hurt = p.actionId >= 50 && p.actionId < 150;
+  const end = busyEnd[m.sequence];
+  if (end) return wait + (hurt ? 1 : Math.max(1, end + 1 - m.frame));
+  if (m.sequence !== 3 && m.sequence !== 8) return wait + 1;
+  // 6C and 22B/C test the old position before moving. Stop at the
+  // first out-of-bounds sample, or after the 14th travelling frame.
+  let travel = hurt || m.hp < 0 || m.x < -100 || m.x > 1380 ? 0 : Math.max(0, 14 - m.frame);
+  const vx = Math.fround(Math.cos((m.angle * Math.PI) / 180) * m.speed) * m.facing;
+  if (vx && travel)
+    travel = Math.min(travel, 1 + Math.floor((vx > 0 ? 1380 - m.x : m.x + 100) / Math.abs(vx)));
+  // 22 loses four units of speed on each subsequent tick, including the last.
+  return wait + travel + (m.sequence === 8 ? Math.max(1, Math.ceil(m.speed / 4)) : 1);
+}
+
+export function myonBusyFramesStatic(
+  state: BattleState,
+  side: Side,
+  data: BattleData,
+  m = persistentMyon(state, side),
+) {
+  if (!m?.sequenceId) return 0;
+  const p = state.players[side];
+  return staticMyonBusy(
+    myonFacts(p, m),
+    {
+      actionId: p.actionId,
+      sequenceId: p.sequenceId,
+      currentFrame: p.currentFrame,
+      hitstop: p.hitstop,
+      timeStop: getTimeStopFrames(state.players[1 - side]),
+    },
+    data,
+  );
+}
+
 // Player writes after advancing the move to this pose (or to sequence 1).
 const releasePose = new Map([
   [410, -1],
@@ -166,10 +260,21 @@ export function deliveryAllowed(
 ) {
   const pose = releasePose.get(target);
   if (pose === undefined) return true;
-  const { present, busy } = delivery ?? myonDelivery(ctx);
+  return canDeliverMyon(ctx.data, ctx.freeze, target, tick, delivery ?? myonDelivery(ctx));
+}
+
+export function canDeliverMyon(
+  data: BattleData,
+  freeze: number,
+  target: number,
+  tick: number,
+  { present, busy }: MyonDelivery,
+) {
+  const pose = releasePose.get(target);
+  if (pose === undefined) return true;
   if (!present) return false;
   if (!busy) return true;
-  const startup = deliveryStartup(ctx.data, target, pose);
+  const startup = deliveryStartup(data, target, pose);
   // tick zero commits on the next live input. A write on the return tick is erased.
-  return startup >= 0 && ctx.freeze + tick + 1 + startup > busy;
+  return startup >= 0 && freeze + tick + 1 + startup > busy;
 }
