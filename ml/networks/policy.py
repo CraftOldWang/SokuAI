@@ -153,14 +153,17 @@ class Policy(nn.Module):
         sample: bool = False,
         auxiliary: bool = True,
         critic: bool = True,
+        macro_noise: Tensor | None = None,
     ) -> PolicyOutput:
         """指定 macro 可重放标签，否则按 sample 采样或取最高分动作。
 
         macro_mask 标记可选动作，delay_mask 中每个动作的位集标记可选延迟。
-        输出包含延迟分数，具体档位由调用方选择。
+        输出包含延迟分数，具体档位由调用方选择。macro_noise 为按环境预采的指数噪声。
         """
         x, h = self.encoder(dense, tokens, hidden, round_start=round_start, forced=forced)
-        return self.heads(x, h, macro, macro_mask, delay_mask, sample, auxiliary, critic)
+        return self.heads(
+            x, h, macro, macro_mask, delay_mask, sample, auxiliary, critic, macro_noise
+        )
 
     def heads(
         self,
@@ -172,15 +175,21 @@ class Policy(nn.Module):
         sample: bool = False,
         auxiliary: bool = False,
         critic: bool = False,
+        macro_noise: Tensor | None = None,
     ) -> PolicyOutput:
         """采样和示范学习只计算选中宏的延迟分布。"""
         logits: Tensor = self.macro_head(x)
         if macro_mask is not None:
             logits = logits.masked_fill(~macro_mask.bool(), -torch.inf)
         if macro is None:
-            macro = (
-                torch.multinomial(logits.softmax(-1), 1).squeeze(1) if sample else logits.argmax(-1)
-            )
+            if macro_noise is not None:
+                macro = (logits.softmax(-1) / macro_noise).argmax(-1)
+            else:
+                macro = (
+                    torch.multinomial(logits.softmax(-1), 1).squeeze(1)
+                    if sample
+                    else logits.argmax(-1)
+                )
         delay: Tensor = self.delay_head(x, macro)
         if delay_mask is not None:
             bits = delay_mask.gather(1, macro[:, None])
@@ -219,6 +228,7 @@ class Policy(nn.Module):
         delay_mask: Tensor | None = None,
         sample: bool = False,
         critic: bool = True,
+        macro_noise: Tensor | None = None,
     ) -> PolicyOutput:
         """关闭梯度并跳过 aux_heads，保留宏动作、延迟分数、估值和下一步隐藏状态。"""
         return self.forward(
@@ -232,4 +242,5 @@ class Policy(nn.Module):
             sample=sample,
             auxiliary=False,
             critic=critic,
+            macro_noise=macro_noise,
         )

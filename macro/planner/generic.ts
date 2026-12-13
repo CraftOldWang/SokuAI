@@ -66,6 +66,10 @@ type AllPlans = {
 };
 type FramePlans = {
   frame: number;
+  round: number;
+  inputIndex: number;
+  contacts: readonly [number, number];
+  hitstop: readonly [number, number];
   data: BattleData;
   sides: AllPlans[];
   accepted: { m: number; row: Plan['row'] }[];
@@ -372,11 +376,30 @@ export function receipt(
 }
 
 const plansCache = new WeakMap<BattleState, FramePlans>();
-/** 按战局帧和数据复用双方计划，让掩码计算和执行取到同一组结果。 */
+/** 按回合、战局帧和输入进度复用计划，让掩码计算和执行取得同一组结果。 */
 export function framePlans(state: BattleState, data: BattleData) {
   let cached = plansCache.get(state);
-  if (cached?.frame !== state.frame || cached.data !== data) {
-    cached = { frame: state.frame, data, sides: [], accepted: [], lockedCycles: [] };
+  if (
+    cached?.frame !== state.frame ||
+    cached.round !== state.currentRound ||
+    cached.inputIndex !== state.inputIndex ||
+    cached.contacts[0] !== state.players[0].collisionType ||
+    cached.contacts[1] !== state.players[1].collisionType ||
+    cached.hitstop[0] !== state.players[0].hitstop ||
+    cached.hitstop[1] !== state.players[1].hitstop ||
+    cached.data !== data
+  ) {
+    cached = {
+      frame: state.frame,
+      round: state.currentRound,
+      inputIndex: state.inputIndex,
+      contacts: [state.players[0].collisionType, state.players[1].collisionType],
+      hitstop: [state.players[0].hitstop, state.players[1].hitstop],
+      data,
+      sides: [],
+      accepted: [],
+      lockedCycles: [],
+    };
     plansCache.set(state, cached);
   }
   return cached;
@@ -466,12 +489,14 @@ export function createLazyPlanSession(
   const projectsNormals = p.characterId === 2;
   const checked: (Plan | null | undefined)[] = [];
   const missedImmediate: boolean[] = [];
+  const recipes: (ReturnType<typeof prepareRecipe> | undefined)[] = [];
   let metadata: Profile | undefined,
     table: Table,
     timeline: Timeline,
     waits: Wait[],
     guardWait: ReturnType<typeof guardEscapeWaits>;
   let reachedEnd = false;
+  let decision: boolean | undefined;
   // 延迟桶按有效帧推进；计划另存实际等待帧数 wall，供执行器逐帧重放。
   function delayed(bucket: number) {
     while (waits.length <= bucket) {
@@ -552,15 +577,8 @@ export function createLazyPlanSession(
     } else now = timeline.receipt(node, word).players[side];
     return receipt(m, old, now, ids) ? { words, elapsed, expected: now.actionId, ids } : null;
   }
-  function scan(m: number, first: boolean, plan?: Plan | null, immediate = false): Plan | null {
-    if (m === 0) return holdPlan;
-    if (unavailable) return null;
-    if (locked) {
-      if (m === 53 && charge(p)) return holdPlan;
-      const cycle = m === 52 && lockedCycle(state, side, data);
-      return cycle ? { bits: 1, row: [cycle], cancel: false } : null;
-    }
-    if (isHold(m, p, ground)) return holdPlan;
+  /** 每个会话只整理一次指令变体和静态合法条件，失败也在本帧内复用。 */
+  function prepareRecipe(m: number) {
     if (m <= 4 || m === 53 || (m >= 5 && m <= 10 && !ground)) return null;
     const attack = inRange(m, 28, 50);
     const escape = inRange(m, 21, 24);
@@ -598,6 +616,44 @@ export function createLazyPlanSession(
     }
     const wake = ground && inRange(m, 25, 27);
     const delayedCancel = guardEscape || (cancel && m !== 52);
+    return {
+      ids,
+      words,
+      base,
+      wake,
+      card,
+      escape,
+      highJump,
+      guardJump,
+      guardEscape,
+      delayedCancel,
+    };
+  }
+
+  function scan(m: number, first: boolean, plan?: Plan | null, immediate = false): Plan | null {
+    if (m === 0) return holdPlan;
+    if (unavailable) return null;
+    if (locked) {
+      if (m === 53 && charge(p)) return holdPlan;
+      const cycle = m === 52 && lockedCycle(state, side, data);
+      return cycle ? { bits: 1, row: [cycle], cancel: false } : null;
+    }
+    if (isHold(m, p, ground)) return holdPlan;
+    if (recipes[m] === undefined) recipes[m] = prepareRecipe(m);
+    const spec = recipes[m];
+    if (!spec) return null;
+    const {
+      ids,
+      words,
+      base,
+      wake,
+      card,
+      escape,
+      highJump,
+      guardJump,
+      guardEscape,
+      delayedCancel,
+    } = spec;
     const offsets = delayedCancel && !immediate ? DELAY_BUCKETS : IMMEDIATE;
     if (!timeline) {
       timeline = forecastTimeline(state, side, data, metadata);
@@ -665,12 +721,11 @@ export function createLazyPlanSession(
       return true;
     // An immediate receipt on a second recipe can avoid forecasting every
     // delay on the first recipe just to establish that this is a boundary.
-    return (
+    return (decision ??=
       decisionProbes.some(canStartNow) ||
       (cancel && decisionProbes.some(planSingleMacro)) ||
       remainingDecisionProbes.some(planSingleMacro) ||
-      (cardOnlyDecision(state, side, p) && planSingleMacro(52))
-    );
+      (cardOnlyDecision(state, side, p) && planSingleMacro(52)));
   }
 
   return {

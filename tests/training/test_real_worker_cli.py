@@ -40,7 +40,7 @@ def cli(algorithm: str, out: Path, *options: str) -> list[str]:
 
 
 def test_two_persistent_workers(tmp_path: Path) -> None:
-    assert PROTOCOL.schemaVersion == 3
+    assert PROTOCOL.schemaVersion == 4
     layout = create_layout(("self", "actions", "projectiles"))
     path = tmp_path / "对手.json"
     export_weights(Policy(StateEncoder(layout.block_ids, 8)), path)
@@ -184,6 +184,24 @@ def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
             )
         )
         assert metrics["worker_sim_ms"] > 0 and metrics["fps"] > 0
+        assert metrics["rollout.fps"] == metrics["fps"] > metrics["train.total_fps"] > 0
+        assert 1 <= metrics["rollout.worker_imbalance_ratio"] <= 2
+        assert metrics["worker.advance_ms"] > 0 and metrics["worker.p1_plan_ms"] > 0
+        assert metrics["worker.opp_plan_ms"] > 0 and metrics["worker.opp_infer_ms"] == 0
+    events = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    for key in (
+        "rollout.fps",
+        "train.total_fps",
+        "rollout.worker_imbalance_ratio",
+        "worker.advance_ms",
+        "worker.p1_plan_ms",
+        "worker.opp_plan_ms",
+        "worker.opp_infer_ms",
+        "train.cuda_ms",
+    ):
+        assert [e["value"] for e in events if e["name"] == key] == [
+            row["metrics"][key] for row in rows
+        ]
     assert rows[1]["metrics"]["kl"] > 0
     assert "rollout.worker_sim_ms" in (tmp_path / "metrics.jsonl").read_text()
     assert '"update": 4' in render_dashboard("ppo", tmp_path, journal)

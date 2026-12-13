@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "byteOrder": "little-endian",
   "header": [
     { "name": "schemaVersion", "encoding": "uint16" },
@@ -56,6 +56,10 @@
         { "name": "losses", "encoding": "uint32" },
         { "name": "meanDamageDealt", "encoding": "float32" },
         { "name": "meanDamageTaken", "encoding": "float32" },
+        { "name": "advanceMs", "encoding": "float32" },
+        { "name": "p1PlanMs", "encoding": "float32" },
+        { "name": "oppPlanMs", "encoding": "float32" },
+        { "name": "oppInferMs", "encoding": "float32" },
         { "name": "transitions", "encoding": "(envId:u32,decisionPayload,semiMdpTransition)[]" }
       ]
     }

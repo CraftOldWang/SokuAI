@@ -326,6 +326,48 @@ for (const [charId, model] of rivals) {
   });
 }
 
+test('正温度下攻击硬直跳过网络时仍按原顺序消耗全部宏的随机数', async () => {
+  const data = await loadMatchData(7, 5);
+  const state = startMatch(data, 7, 7, 14, 5);
+  const tick = replayStepper(state, data);
+  const policy = await decodeModel(recurrentFixture({ cards: true, charId: 7 }));
+  const random = makeRng(23);
+  let draws = 0,
+    forwards = 0,
+    skipped = 0;
+  const agent = createAgent(
+    {
+      ...policy,
+      skipForcedObservation: true,
+      forward(...args) {
+        forwards++;
+        return policy.forward(...args);
+      },
+    },
+    {
+      data,
+      side: 0,
+      temp: 0.55,
+      lazyMask: true,
+      rng() {
+        draws++;
+        return random();
+      },
+    },
+  );
+  for (let frame = 0; frame < 120; frame++) {
+    const previous = forwards;
+    draws = 0;
+    agent.word(state);
+    if (draws && forwards === previous) {
+      assert.equal(draws, GENERIC_NAMES.length);
+      skipped++;
+    }
+    tick([8, 2, 42][frame - 16] ?? 0, 0);
+  }
+  assert.ok(skipped > 0 && forwards > 0);
+});
+
 test('Gumbel-Max matches masked softmax on real Sakuya states', async (t) => {
   const { replay, data, side, policy } = await rivalReplay(...rivals[0]);
   const runtime = policy.macroRuntime;

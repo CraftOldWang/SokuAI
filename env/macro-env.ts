@@ -13,7 +13,7 @@ import {
   type Decision,
   type MacroAction,
 } from '../agents/neural/macro-controller.ts';
-import { Episode, type EpisodeOptions } from './episode.ts';
+import { Episode, type EpisodeOptions, type StepTiming } from './episode.ts';
 import { contextFor, type CompactView } from './match.ts';
 import type { ResetSpec } from './reset/index.ts';
 export type { Decision, MacroAction };
@@ -27,6 +27,7 @@ export interface DecisionTransition extends SemiMdpTransition<
 }
 /** 策略只在可选宏动作时交互，两次决策间隔可变。 */
 export interface DecisionEnv {
+  readonly timing?: StepTiming;
   readonly layout?: FeatureLayout;
   readonly semantics?: RecurrentSemantics;
   /** 从指定场景推进到首个可决策帧。 */
@@ -49,6 +50,7 @@ export type MacroEnvOptions = (
 
 /** 按决策推进的半马尔可夫环境，内部保留每帧奖励的时间顺序。 */
 export class MacroEnv implements DecisionEnv {
+  readonly timing?: StepTiming;
   readonly layout: FeatureLayout;
   readonly semantics: RecurrentSemantics;
   readonly #options: MacroEnvOptions;
@@ -61,6 +63,7 @@ export class MacroEnv implements DecisionEnv {
   /** 校验折现率在零到一之间，并统一控制器和环境的观测布局。 */
   constructor(options: MacroEnvOptions) {
     if (!(options.gamma >= 0 && options.gamma <= 1)) throw RangeError('Invalid gamma');
+    this.timing = options.timing;
     this.layout = options.layout ?? createLayout();
     this.semantics = options.semantics ?? defaultSemantics;
     this.#options = { ...options, layout: this.layout, semantics: this.semantics };
@@ -68,7 +71,9 @@ export class MacroEnv implements DecisionEnv {
   }
   #inspect() {
     const view = this.#episode.view;
+    const start = this.timing ? performance.now() : 0;
     const decision = this.#controller.inspect(view);
+    if (this.timing) this.timing.p1PlanMs += performance.now() - start;
     this.#forced = !decision && !!this.#options.emitForced && this.semantics.observeForcedSpan;
     return this.#forced ? this.#controller.forcedDecision(view) : decision;
   }
@@ -91,7 +96,8 @@ export class MacroEnv implements DecisionEnv {
   /** 逐帧折现累加奖励，经过 dt 帧后折现为 gamma^dt，终止置零，截断保留重置前的 finalObservation。 */
   step(action: MacroAction): DecisionTransition {
     if (!this.#controller) throw Error('Decision environment needs reset');
-    const { gamma } = this.#options;
+    const { gamma, timing } = this.#options;
+    if (timing) timing.advanceMs = timing.p1PlanMs = timing.p2MaskMs = timing.p2NnMs = 0;
     let reward = 0,
       durationFrames = 0;
     for (;;) {

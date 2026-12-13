@@ -141,7 +141,7 @@ class PacketSpec(TypedDict):
 class WorkerProtocolContract:
     """汇总小端包头、握手规则、循环状态约定和每次决策的转移格式。"""
 
-    schemaVersion: Literal[3]
+    schemaVersion: Literal[4]
     decisionPayload: tuple[WireField, ...]
     byteOrder: Literal["little-endian"]
     header: tuple[WireField, ...]
@@ -191,9 +191,9 @@ def load_observation_contract() -> ObservationContract:
 
 def load_worker_protocol_contract() -> WorkerProtocolContract:
     """读取 worker-protocol.json，将包头和转移字段按协议顺序保存为元组。"""
-    document = _read_contract("worker-protocol.json", 3)
+    document = _read_contract("worker-protocol.json", 4)
     return WorkerProtocolContract(
-        schemaVersion=3,
+        schemaVersion=4,
         decisionPayload=tuple(cast(list[WireField], document["decisionPayload"])),
         byteOrder=cast(Literal["little-endian"], document["byteOrder"]),
         header=tuple(cast(list[WireField], document["header"])),

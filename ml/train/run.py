@@ -168,6 +168,16 @@ class TrainingRun:
         metrics["train_ms"] = (perf_counter() - started) * 1000
         for key in (*totals, "train_cuda_ms", "train_ms"):
             self.sink.observe("train." + key.removeprefix("train_"), metrics[key])
+        # 两个日志使用同一指标名。总吞吐按采集和优化用时合计，排除存档和冷却。
+        if rollout and "frames" in rollout:
+            elapsed_ms = metrics["rollout_ms"] + metrics["train_ms"]
+            metrics["train.total_fps"] = 1000 * metrics["frames"] / max(elapsed_ms, 1e-6)
+            self.sink.observe("train.total_fps", metrics["train.total_fps"])
+            metrics["train.cuda_ms"] = metrics["train_cuda_ms"]
+            metrics["rollout.fps"] = metrics["fps"]
+            metrics["rollout.worker_imbalance_ratio"] = metrics["worker_imbalance_ratio"]
+            for key in ("advance_ms", "p1_plan_ms", "opp_plan_ms", "opp_infer_ms"):
+                metrics["worker." + key] = metrics[key]
         if evaluate is not None:
             for key, score in evaluate().items():
                 metrics[key] = score

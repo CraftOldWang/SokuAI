@@ -9,6 +9,7 @@ from ml.networks import Policy, export_weights
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
 from ml.rollout.transitions import TransitionBatch
 from ml.sampling import EpisodeSpec
+from ml.sampling.opponents import OpponentAssignment
 
 from .curricula import BalancedCurriculum
 from .grpo import trainer as grpo
@@ -37,10 +38,11 @@ def online_curriculum(
             args.extend(["--snapshot-sha256", recipe.snapshotPoolSha256])
         if recipe.snapshotCategory:
             args.extend(["--snapshot-category", recipe.snapshotCategory])
-        paths = [
-            *recipe.frozenOpponents,
-            *(k.removeprefix("neural:") for k in recipe.opponentMix if k.endswith(".json")),
-        ]
+    paths = [
+        *recipe.frozenOpponents,
+        *(k.removeprefix("neural:") for k in recipe.opponentMix if k.endswith(".json")),
+    ]
+    if recipe.snapshotPoolPath or (paths and recipe.workers > 1):
         metadata = json.loads(
             subprocess.check_output(
                 [
@@ -55,7 +57,7 @@ def online_curriculum(
             )
         )
         rows, characters = metadata["rows"], metadata["characters"]
-        if not rows:
+        if recipe.snapshotPoolPath and not rows:
             raise ValueError("Empty training pool")
     return BalancedCurriculum(recipe, rows, characters), args
 
@@ -71,8 +73,8 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
     if "selfplay" in r.opponentMix and not r.frozenOpponents:
         export_weights(run.model, actor)
 
-    def sample() -> EpisodeSpec:
-        spec = curriculum.schedule(1).take(1)[0]
+    def resolve(spec: EpisodeSpec) -> EpisodeSpec:
+        """将自博弈名称绑定到本次训练导出的模型。"""
         if spec.opponent == "selfplay":
             return replace(spec, opponent="neural:" + str(actor.resolve()))
         if spec.opponent in ("neural", "frozen"):
@@ -99,21 +101,29 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
         creationflags=creationflags,
     ) as pool:
         if r.algorithm == "ppo":
-            shards = pool.reset([sample() for _ in range(count)])
+            specs = [resolve(spec) for spec in curriculum.schedule(count).take(count)]
+            assignment = OpponentAssignment(
+                [spec.opponent for spec in specs], curriculum.characters, r.workers
+            )
+            shards = pool.reset([specs[i] for i in assignment.order])
+
             collector = RolloutCollector(
                 run.model,
                 shards,
                 r.gamma,
                 micro_batch=r.batchSize,
                 sink=run.sink,
-                refill=sample,
+                refill=lambda: resolve(curriculum.schedule(1).take(1)[0]),
+                lane_order=assignment.order,
+                rebalance=assignment.assign,
             )
             for _ in range(r.updates):
                 ppo.optimize(run, reported(collector.collect(r.stepsPerUpdate)), r.epochs)
         else:
             grouped = GroupedRolloutCollector(run.model, None, r.gamma, r.groupSize, sink=run.sink)
+            groups = count // r.groupSize
             for _ in range(r.updates):
-                anchors = [sample() for _ in range(count // r.groupSize)]
+                anchors = [resolve(s) for s in curriculum.schedule(groups).take(groups)]
                 shards = pool.reset([spec for spec in anchors for _ in range(r.groupSize)])
                 grpo.optimize(
                     run, reported(grouped.collect_shards(shards, r.stepsPerUpdate)), r.epochs

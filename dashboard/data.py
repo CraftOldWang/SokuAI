@@ -46,7 +46,20 @@ def read_report(directory: Path) -> Record:
         if name not in ("bc", "ppo", "grpo") or (algorithm and name != algorithm):
             raise ValueError("Invalid training algorithm")
         algorithm = name
-        rows[step] = {**values, "update": step}
+        row = {**values, "update": step}
+        # 统一看板用嵌套路径绘图。旧版训练记录缺少分项时不补零。
+        if "rollout.worker_imbalance_ratio" in values:
+            row["pipeline"] = {
+                "fps": values.get("rollout.fps"),
+                "totalFps": values.get("train.total_fps"),
+                "imbalance": values["rollout.worker_imbalance_ratio"],
+                "imbalanced": values["rollout.worker_imbalance_ratio"] > 1.5,
+                "cudaMs": values.get("train.cuda_ms"),
+                "worker": {k[7:]: v for k, v in values.items() if k.startswith("worker.")},
+            }
+        if "rollout_ms" in values and "train_ms" in values:
+            row["updateSec"] = (values["rollout_ms"] + values["train_ms"]) / 1000
+        rows[step] = row
 
     journal = directory / "updates.jsonl"
     latest = directory / "report.json"

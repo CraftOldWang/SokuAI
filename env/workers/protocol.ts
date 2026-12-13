@@ -48,12 +48,16 @@ export type Telemetry = {
   losses: number;
   meanDamageDealt: number;
   meanDamageTaken: number;
+  advanceMs: number;
+  p1PlanMs: number;
+  oppPlanMs: number;
+  oppInferMs: number;
 };
 export type TransitionRecord = SemiMdpTransition<FeatureBuffers & { roundReset: boolean }> &
   DecisionPayload;
 const MACROS = 55;
 const FLAGS = MACROS * 2 + 2;
-const TELEMETRY = 24;
+const TELEMETRY = 40;
 /** 用工作端和请求编号配对消息，type 决定后续载荷。 */
 export type Packet = { workerId: number; requestId: number } & (
   | { type: 'hello'; hello: Hello }
@@ -272,6 +276,10 @@ class Cursor {
       losses: this.u32(v?.losses),
       meanDamageDealt: this.float(v?.meanDamageDealt),
       meanDamageTaken: this.float(v?.meanDamageTaken),
+      advanceMs: this.float(v?.advanceMs),
+      p1PlanMs: this.float(v?.p1PlanMs),
+      oppPlanMs: this.float(v?.oppPlanMs),
+      oppInferMs: this.float(v?.oppInferMs),
     };
   }
   mask(max: number, values?: Uint8Array) {

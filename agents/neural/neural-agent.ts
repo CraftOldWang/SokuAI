@@ -19,6 +19,8 @@ export interface NeuralOptions extends MacroOptions {
   temperature?: number;
   delayTemperature?: number;
   rng?: () => number;
+  /** 每局由采集端注入，区分规划和网络前向。 */
+  profiler?: { p2MaskMs: number; p2NnMs: number };
   onDecision?: (decision: Decision, action: MacroAction) => void;
 }
 /** 为一方管理模型记忆、宏采样和强制执行帧。 */
@@ -48,7 +50,10 @@ export class NeuralFrameAgent implements FrameAgent {
     this.#controller = new MacroController(context, this.#options, {
       reset: (semantics) => this.#backend.reset(semantics),
       observe: (observation) => {
+        const timer = this.#options.profiler;
+        const start = timer ? performance.now() : 0;
         this.#result = this.#backend.infer(observation);
+        if (timer) timer.p2NnMs += performance.now() - start;
       },
     });
   }
@@ -56,13 +61,18 @@ export class NeuralFrameAgent implements FrameAgent {
   step(view: FrameView) {
     const controller = this.#controller;
     if (!controller) throw Error('Neural agent needs reset');
+    const timer = this.#options.profiler;
+    const start = timer ? performance.now() : 0;
+    const previous = timer?.p2NnMs ?? 0;
     const decision = controller.inspect(view);
+    if (timer) timer.p2MaskMs += Math.max(0, performance.now() - start - (timer.p2NnMs - previous));
     if (!decision) return controller.word();
     const { macroMask, delayMask } = decision.masks;
     const temp = this.#options.temperature ?? 0;
     const { macroLogits, delayLogits } = this.#result!;
     const macroId = sampleMasked(macroLogits, (i) => !!macroMask[i], temp, this.#random);
     const bits = delayMask[macroId];
+    const delayStart = timer && bits !== 1 ? performance.now() : 0;
     const delayBucket =
       bits === 1
         ? 0
@@ -72,6 +82,7 @@ export class NeuralFrameAgent implements FrameAgent {
             this.#options.delayTemperature ?? temp,
             this.#random,
           );
+    if (timer && bits !== 1) timer.p2NnMs += performance.now() - delayStart;
     this.#options.onDecision?.(decision, { macroId, delayBucket });
     return controller.word({ macroId, delayBucket });
   }

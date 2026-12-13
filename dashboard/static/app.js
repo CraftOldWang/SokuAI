@@ -299,6 +299,30 @@ function pipelineConfigs(updates) {
     fields.map(([key, label], i) => series('pipeline.' + path + '.' + key, label, i + start, side));
   const configs = [
     {
+      title: '采集与训练吞吐',
+      left: 'FPS',
+      floor: 0,
+      series: [series('pipeline.fps', '采集', 0), series('pipeline.totalFps', '含训练', 1)],
+    },
+    {
+      title: '工作进程负载与训练耗时',
+      left: '最慢 / 平均',
+      right: 'ms / 更新',
+      baselines: [{ label: '失衡阈值 1.5×', value: 1.5, color: palette[4] }],
+      series: [series('pipeline.imbalance', '耗时比', 0), series('pipeline.cudaMs', '训练 CUDA', 2, 'right')],
+    },
+    {
+      title: '工作进程耗时合计',
+      left: 'ms / 更新',
+      floor: 0,
+      series: lines('worker', [
+        ['advance_ms', '战斗推进'],
+        ['p1_plan_ms', '己方规划'],
+        ['opp_plan_ms', '对手规划'],
+        ['opp_infer_ms', '对手推理'],
+      ]),
+    },
+    {
       title: 'Python Update Phase Breakdown',
       left: 'ms per update',
       floor: 0,
@@ -767,7 +791,11 @@ function overview(runs) {
     奖励: last.reward ?? last.rollingAvgReward,
     总耗时: run.elapsedTime,
     每轮耗时: run.avgUpdateTime,
-    吞吐: last.fps,
+    [last.pipeline?.totalFps != null ? '采集 FPS' : '吞吐']: last.fps,
+    '含训练 FPS': last.pipeline?.totalFps,
+    '最慢 / 平均': Number.isFinite(last.pipeline?.imbalance)
+      ? last.pipeline.imbalance.toFixed(2) + '×' + (last.pipeline.imbalanced ? ' · 负载失衡' : '')
+      : null,
   };
   const rate = last.winRate ?? last.rollingWinRate;
   if (Number.isFinite(rate)) stats.胜率 = format(rate * 100) + '%';
@@ -775,6 +803,7 @@ function overview(runs) {
   for (const [title, value] of Object.entries(stats)) {
     if (value == null || value === '—') continue;
     const card = element(cards, 'article', 'card');
+    if (title === '最慢 / 平均' && last.pipeline.imbalanced) card.classList.add('alert');
     element(card, 'h2', '', title);
     element(card, 'strong', '', format(value));
   }

@@ -22,7 +22,7 @@ def test_loads_all_three_contracts() -> None:
     observation = load_observation_contract()
     protocol = load_worker_protocol_contract()
     assert actions.schemaVersion == observation.schemaVersion == 1
-    assert protocol.schemaVersion == 3
+    assert protocol.schemaVersion == 4
     assert protocol.packets["reset"]["direction"] == "collector-to-worker"
     assert [f["name"] for f in protocol.decisionPayload] == [
         "observation",

@@ -320,9 +320,13 @@ function createMacroAgent(
       if (executor.needsDecision(state)) {
         let maskStart = profiler && performance.now();
         const knownForced = actionable && isKnownForcedTick?.(state, side, policy.charId, data);
-        // 贪心冻结对手在无决策帧既不采样也不更新记忆，可先验明有选择再运行网络。
+        // 跳过强制观察时，攻击硬直帧可先判断能否出招，再决定是否运行网络。
         const precheck =
-          !knownForced && lazyMask && actionable && policy.skipForcedObservation && temp === 0
+          !knownForced &&
+          lazyMask &&
+          actionable &&
+          policy.skipForcedObservation &&
+          (temp === 0 || (player.actionId >= 300 && player.actionId < 600))
             ? createLazyPlanSession(state, side, options)
             : undefined;
         const masks = knownForced || lazyMask ? null : extractMacroMasks(state, side, options);
@@ -331,6 +335,8 @@ function createMacroAgent(
           (precheck && !precheck.hasDecision()) ||
           (!lazyMask && actionable && !hasMacroDecision(state, side, masks));
         const observeForced = !observingForced && !policy.skipForcedObservation;
+        // 旧版在负结果上仍为每个宏抽一次 Gumbel 噪声。保留随机序列和后续延迟采样。
+        if (precheck && forced && temp > 0) for (let i = 0; i < MACRO_COUNT; i++) rng();
         if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
         if (!forced || observeForced) {
           writeSelfFeaturesV2(state, side, selfBase, data);

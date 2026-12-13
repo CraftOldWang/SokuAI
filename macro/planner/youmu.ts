@@ -369,7 +369,9 @@ function fillTimeline(ctx: Context) {
   let availableSpirit = p.spirit;
   const releasePose = RELEASE_POSE[p.actionId];
   const releaseSequence = RELEASE_SEQUENCE.has(p.actionId);
-  for (let index = 0; index < TIMELINE; index++) {
+  // 非取消动作只查询前五帧，取消动作保留完整延迟窗口。
+  const horizon = ctx.cancel ? TIMELINE : 5;
+  for (let index = 0; index < horizon; index++) {
     const oldPose = ring[sequence].poses[pose];
     if (!oldPose) return index;
     // Phosphoric Slash charges at the start of the update, before X advances.
@@ -418,7 +420,7 @@ function fillTimeline(ctx: Context) {
     sequences[index] = sequence;
     spirit[index] = Math.max(0, availableSpirit);
   }
-  return TIMELINE;
+  return horizon;
 }
 
 /** 识别动画结束、飞行释放或即将落地等边界，提示需要实际试走。 */
@@ -1078,6 +1080,8 @@ function receiptMatches(ctx: Context, macro: number, next: OneTick) {
 function compileInstant(ctx: Context, macro: number) {
   if (!ctx.actionable || !ctx.fighting || ctx.freeze || (macro >= 21 && macro <= 27)) return false;
   const { p, id } = ctx;
+  // 没有恢复边界时，只有可取消姿势能复用缓冲输入。
+  if (!ctx.checkRecovery && !(ctx.flags[0] & 1) && !p.poseCancellable) return false;
   let egoWord = 0;
   if (macro >= 28 && macro <= 39) egoWord = NORMAL_WORD[macro - 28];
   else if (isDashAttack(macro)) egoWord = FORWARD | (A << (macro - 40));
@@ -1134,6 +1138,8 @@ function compileInstant(ctx: Context, macro: number) {
 export function compile(ctx: Context, macro: number, myonDeliveryGate: boolean = false) {
   ctx.instant = false;
   ctx.replayPlan = null;
+  // 结界和受身只在防御或受击动作上有目标，也不参与即时试走。
+  if (macro >= 21 && macro <= 27 && !(macro <= 24 ? ctx.guard : HIT(ctx.id))) return false;
   const cardHeld = ctx.p.inputData.keyInput.spellcard || ctx.p.inputData.bufferedKeyInput.spellcard;
   if (
     ctx.v4 &&

@@ -16,12 +16,17 @@ import {
   buildFrozenOpponent,
   serveWorker,
   type EpisodeSpec,
+  type StepTiming,
   createTrainingSampler,
 } from '../../env/index.ts';
 import { rewardFromRecipe } from './rewards/index.ts';
 
 /** 从对局配置解析对手，神经对手使用独立的推理状态。 */
-async function opponentFor({ opponent, difficulty }: EpisodeSpec, temperature: number) {
+async function opponentFor(
+  { opponent, difficulty }: EpisodeSpec,
+  temperature: number,
+  profiler: StepTiming,
+) {
   if (opponent === 'lua') {
     const level = difficulty ?? 'normal';
     if (
@@ -40,7 +45,7 @@ async function opponentFor({ opponent, difficulty }: EpisodeSpec, temperature: n
     return { opponent: await buildOpponent({ type: 'scripted', profile: opponent }) };
   const path = opponent === 'neural' ? difficulty : opponent.replace(/^neural:/, '');
   if (!path?.endsWith('.json')) throw Error('Unknown opponent');
-  return buildFrozenOpponent(inputPath(path), { temperature });
+  return buildFrozenOpponent(inputPath(path), { temperature, profiler });
 }
 
 /** 同一进程共享只读战斗数据和快照池，各环境独立持有计分和循环状态。 */
@@ -66,11 +71,9 @@ async function main() {
     },
   });
   if (values['snapshot-metadata']) {
-    if (!values.snapshots) throw Error('Missing snapshot path');
-    const { snapshots, targetChar } = await readJson<{
-      snapshots: LegacyRow[];
-      targetChar?: number;
-    }>(values.snapshots);
+    const { snapshots, targetChar } = values.snapshots
+      ? await readJson<{ snapshots: LegacyRow[]; targetChar?: number }>(values.snapshots)
+      : { snapshots: [], targetChar: undefined };
     const characters: Record<string, number> = {};
     for (const path of JSON.parse(values['opponent-paths'] ?? '[]') as string[]) {
       const model = await readJson<{ recipe?: unknown; charId?: number }>(path);
@@ -133,7 +136,8 @@ async function main() {
   const freshMatch = createTrainingSampler(deckPolicy);
   const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
-    const rival = await opponentFor(spec, temperature);
+    const timing = { advanceMs: 0, p1PlanMs: 0, p2MaskMs: 0, p2NnMs: 0 };
+    const rival = await opponentFor(spec, temperature, timing);
     const { opponent } = rival;
     const neural = 'charId' in rival;
     const charId = neural ? rival.charId : 5;
@@ -165,6 +169,8 @@ async function main() {
       emitForced: true,
       autoReset: !values['external-reset'],
       opponent,
+      timing,
+      profiledOpponent: neural,
       retainFrames: false,
       rewards: [rewardFromRecipe({ rewardTerms }, side)],
     });

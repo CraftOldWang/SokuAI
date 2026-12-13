@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 from contracts import RecurrentSemantics
@@ -38,6 +39,14 @@ class Worker(Protocol):
     def receive(self) -> list[Transition]:
         """按提交时的环境顺序交付每个动作对应的转移。"""
         ...
+
+
+@dataclass
+class Shard:
+    """一个工作进程及其观测，环境字典的顺序决定训练批次的列序。"""
+
+    worker: Worker
+    observations: dict[int, Observation]
 
 
 class WorkerClient:

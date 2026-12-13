@@ -109,7 +109,7 @@ class BinaryTransport:
 
 
 DECISION_EXTRA = 2 * MACROS + 2
-SUMMARY = Struct("<fIIIff")
+SUMMARY = Struct("<fIIIffffff")
 
 
 @dataclass(frozen=True)
@@ -122,6 +122,10 @@ class Telemetry:
     losses: int
     mean_damage_dealt: float
     mean_damage_taken: float
+    advance_ms: float
+    p1_plan_ms: float
+    opp_plan_ms: float
+    opp_infer_ms: float
 
 
 def reset_payload(episodes: Mapping[int, EpisodeSpec]) -> bytes:
@@ -219,7 +223,15 @@ def decode_result(
         or stats.episodes_completed > len(ids)
         or not all(
             math.isfinite(x) and x >= 0
-            for x in (stats.sim_ms, stats.mean_damage_dealt, stats.mean_damage_taken)
+            for x in (
+                stats.sim_ms,
+                stats.mean_damage_dealt,
+                stats.mean_damage_taken,
+                stats.advance_ms,
+                stats.p1_plan_ms,
+                stats.opp_plan_ms,
+                stats.opp_infer_ms,
+            )
         )
     ):
         raise ValueError("Invalid worker telemetry")

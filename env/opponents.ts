@@ -61,6 +61,7 @@ export async function buildFrozenOpponent(path: string | URL, options?: NeuralOp
         if (context.charId !== charId) throw Error('Frozen opponent character mismatch');
         player = createAgent(policy, {
           ...context,
+          profiler: options?.profiler,
           rng: options?.rng ?? makeRng(context.seed),
           temp: options?.temperature ?? 0,
           delayTemp: options?.delayTemperature ?? options?.temperature ?? 0,

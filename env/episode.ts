@@ -27,10 +27,20 @@ export interface RewardTerm<B extends FrameView | CompactView = FrameView> {
   /** 返回当前帧对本方的奖励增量，各项相加得到帧奖励。 */
   reward(frame: FrameStep<B>, side: Side): number;
 }
+/** 每个环境独享计时器，按宏决策清零。神经网络前向与对手选招分别计时。 */
+export interface StepTiming {
+  advanceMs: number;
+  p1PlanMs: number;
+  p2MaskMs: number;
+  p2NnMs: number;
+}
 /** 指定对手、帧数上限和额外结束条件，默认结束后自动重开。 */
 export interface EpisodeOptions<B extends FrameView | CompactView = FrameView> {
   data: BattleData;
   opponent: FrameAgent;
+  timing?: StepTiming;
+  /** 神经对手自带规划和前向计时，脚本对手以完整选招耗时计入规划。 */
+  profiledOpponent?: boolean;
   horizon: number;
   observers?: readonly BattleObserver<B>[];
   rewards?: readonly RewardTerm<B>[];
@@ -92,8 +102,10 @@ export class Episode {
   step(input: number) {
     if (this.#done) throw Error('Episode needs reset');
     const options = this.#options;
-    const { opponent } = options;
+    const { opponent, timing, profiledOpponent } = options;
+    const start = timing && !profiledOpponent ? performance.now() : 0;
     const other = opponent.step(this.#view);
+    if (timing && !profiledOpponent) timing.p2MaskMs += performance.now() - start;
     const inputs: FrameStep['inputs'] = !isFighting(this.#view)
       ? [0, 0]
       : this.#side === 0
@@ -114,6 +126,7 @@ export class Episode {
     borrow: boolean,
   ) {
     const { opponent, observers, rewards, metrics, horizon, terminate, autoReset = true } = options;
+    const start = options.timing ? performance.now() : 0;
     const frame = advanceFrame(
       this.#runtime,
       before,
@@ -123,6 +136,7 @@ export class Episode {
       metrics,
       borrow ? (view) => borrowedFrame(this.#runtime, view) : undefined,
     );
+    if (options.timing) options.timing.advanceMs += performance.now() - start;
     this.#view = frame.after;
     this.#elapsed++;
     const reward = (rewards ?? []).reduce((sum, term) => sum + term.reward(frame, this.#side), 0);

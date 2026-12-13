@@ -40,6 +40,49 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual([row["update"] for row in changes["youmu_bc"]["updates"]], [1, 2])
         self.assertIn("75.00%", changes["youmu_bc"]["cards"])
 
+    def test_rollout_timing_and_imbalance_threshold(self):
+        """对照两侧阈值，核实新版日志的工作进程及训练耗时均可绘制。"""
+        from dashboard.data import read_report
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            values = {
+                "rollout.fps": 4800,
+                "train.total_fps": 4450,
+                "worker.advance_ms": 31,
+                "worker.p1_plan_ms": 29,
+                "worker.opp_plan_ms": 42,
+                "worker.opp_infer_ms": 0,
+                "train.cuda_ms": 12,
+            }
+            with (root / "updates.jsonl").open("w") as f:
+                for step, ratio in enumerate((1.5, 1.51), 1):
+                    report = dict(
+                        schemaVersion=1,
+                        algorithm="ppo",
+                        step=step,
+                        metrics={**values, "rollout.worker_imbalance_ratio": ratio},
+                    )
+                    print(json.dumps(report), file=f)
+            rows = read_report(root)["updates"]
+            self.assertEqual([r["pipeline"]["imbalanced"] for r in rows], [False, True])
+            script = (Path(__file__).resolve().parents[2] / "dashboard/static/app.js").read_text(
+                "utf8"
+            )
+            script = script.split("const palette =", 1)[1].split("const initial =", 1)[0]
+            code = (
+                "const palette ="
+                + script
+                + "\nconst rows="
+                + json.dumps(rows)
+                + ";console.log(JSON.stringify(pipelineConfigs(rows).flatMap(c=>"
+                "c.series.map(line=>valueAt(rows[1],line)))))"
+            )
+            self.assertEqual(
+                json.loads(subprocess.check_output(["node", "-e", code])),
+                [4800, 4450, 1.51, 12, 31, 29, 42, 0],
+            )
+
     def test_behavior_charts_support_mixed_records(self):
         rows = [
             {"update": 1},

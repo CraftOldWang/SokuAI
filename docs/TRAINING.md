@@ -48,6 +48,17 @@ BC 按监督行数均衡打乱的连续窗口，默认 `bcLanes=64`、`bcWindowS
 
 `--init-weights` 加载相同网络结构的权重，`klCoef` 大于零时在线训练以起始策略为冻结参考。每隔 `saveEvery` 次更新及结束时写入 `checkpoint.pt` 和 `actor.json`。`--resume` 恢复相同算法的权重、AdamW 或 SGD 状态、更新编号和冻结参考，重新开局。看板读取 `updates.jsonl` 和 `metrics.jsonl`。胜率按已决出胜负的比赛计算，尚无结果时显示 0，可同时查看 wins 和 losses。
 
+### 采集性能
+
+在线 PPO 会先推进已返回结果的进程。每个环境仍采满同样的决策步数，补局按原步号和环境编号抽样。首次分配和同一步有多个空位时，优先均分通用角色。GRPO 按存活分支压缩批次，逐步同步以保留原采样顺序。
+
+看板按更新展示以下指标。比较两次运行时，固定配方、起始权重和种子，跳过预热更新，用总帧数除以对应的累计秒数。
+
+- `rollout.fps` 统计采集阶段每秒推进的战斗帧数。`train.total_fps` 的分母为 `rollout_ms + train_ms`，不计启动、存档和冷却。
+- `rollout.worker_imbalance_ratio` 是各进程本次更新步进耗时的最大值除以均值。超过 1.5 倍时看板标红。
+- `worker.advance_ms`、`worker.p1_plan_ms`、`worker.opp_plan_ms` 和 `worker.opp_infer_ms` 分别汇总战斗推进、己方决策检查、对手规划和对手网络前向耗时。脚本对手的选招计入规划。各进程并行工作，毫秒数跨进程求和。
+- `train.cuda_ms` 用 CUDA 事件记录优化耗时。CPU 训练时为零。
+
 ```sh
 python -m dashboard.render --metrics output/tutorial/bc/updates.jsonl --out output/tutorial/bc.html
 python -m dashboard.server --models-dir output/tutorial

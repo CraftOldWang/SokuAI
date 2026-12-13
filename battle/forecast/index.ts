@@ -328,7 +328,31 @@ const dispatchLockCharacters: readonly number[] = [
   CHARACTER_ID.SAKUYA,
   CHARACTER_ID.REMILIA,
   CHARACTER_ID.YUYUKO,
+  CHARACTER_ID.IKU,
 ];
+
+/** 资源不可变，缓存 560 可转入的普通攻击与移动的 moveLock 上界。 */
+const recoveryMoveLocks = new WeakMap<BattleData, Map<number, number>>();
+function recoveryMoveLock(data: BattleData, characterId: number) {
+  let locks = recoveryMoveLocks.get(data);
+  if (!locks) recoveryMoveLocks.set(data, (locks = new Map()));
+  let limit = locks.get(characterId);
+  if (limit !== undefined) return limit;
+  limit = -Infinity;
+  for (const [first, last] of [
+    [ACTION_ID.DASH_FORWARD, ACTION_ID.HARD_LAND],
+    [ACTION_RANGE.MELEE[0], ACTION_RANGE.SHOT[1]],
+  ] as const) {
+    for (let id = first; id <= last; id++) {
+      const group = data.actionSequences(characterId, id);
+      if (group.kind !== 'ok') continue;
+      for (const sequence of group.sequences) limit = Math.max(limit, sequence.moveLock);
+    }
+  }
+  locks.set(characterId, limit);
+  return limit;
+}
+
 /** 在输入分派时按实际姿势、接触和角色规则求出必须完整试走的输入类别。 */
 function lockedDispatch(ctx: BattleContext, p: PlayerState, metadata: ForecastMetadata) {
   const id = p.actionId;
@@ -344,17 +368,46 @@ function lockedDispatch(ctx: BattleContext, p: PlayerState, metadata: ForecastMe
   const seq = ring[p.sequenceId % ring.length];
   const pose = seq.poses[p.framePoseId ?? p.poseId];
   if (!pose.cancellable && !pose.highJumpCancellable) return CLOSED;
+  const whiff = p.collisionType === 0 || p.collisionType === 3;
   if (p.characterId === CHARACTER_ID.REIMU) {
     // 灵梦攻击未接触时，普通攻击、技能和冲刺都不能取消。
     // 仍逐项检查换牌、用卡、高跳和剧情指令；接触后交回完整分派。
-    return p.collisionType === 0 || p.collisionType === 3 ? STORY | CARD | UP : 0;
+    return whiff ? STORY | CARD | UP : 0;
+  }
+  if (
+    id === 560 &&
+    (p.characterId === CHARACTER_ID.REMILIA || p.characterId === CHARACTER_ID.YUYUKO) &&
+    seq.actionLock > recoveryMoveLock(ctx.data, p.characterId)
+  ) {
+    // 这两个招式的普攻、冲刺和飞行都要通过动作锁比较。高跳取消、
+    // 剧情输入、技能和牌仍需按实际缓冲和接触状态分派。
+    let gates = STORY;
+    if (pose.highJumpCancellable) gates |= UP | MOTION;
+    if (pose.cancellable && !short(p, 2124) && !short(p, 1316)) {
+      gates |= SPECIAL | CARD;
+    }
+    return gates;
+  }
+  if (whiff && (p.characterId === CHARACTER_ID.IKU || p.characterId === CHARACTER_ID.YUYUKO)) {
+    // 衣玖和幽幽子的普通攻击、冲刺和飞行取消要求接触。
+    // 挥空时仍可能大跳，幽幽子的两段 A 连按也能接续。
+    let gates = STORY;
+    if (pose.highJumpCancellable) gates |= UP;
+    if (pose.cancellable && !short(p, 2124)) {
+      if (!short(p, 1316)) {
+        gates |= SPECIAL;
+        if (!p.mem[2102] && p.hand.cards.length) gates |= CARD;
+      }
+      if (p.characterId === CHARACTER_ID.YUYUKO && (id === 300 || id === 320)) gates |= NORMAL_A;
+    }
+    return gates;
   }
   if (p.characterId !== CHARACTER_ID.SAKUYA) return 0;
   const ground = grounded(ctx, p);
   const lock = seq.actionLock;
   let gates = STORY;
   if (ground && pose.highJumpCancellable && lock >= 10) gates |= UP;
-  if (p.collisionType === 0 || p.collisionType === 3) return gates;
+  if (whiff) return gates;
   if (ground || p.airDashCount < (short(p, 1324) === WEATHER_ID.TEMPEST ? 3 : 2)) {
     gates |= MOTION;
     if (ground && lock >= 40) gates |= UP;

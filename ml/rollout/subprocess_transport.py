@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from types import TracebackType
 from typing import Self
 
@@ -13,10 +16,45 @@ from contracts import RecurrentSemantics
 from ml.networks import Layout
 from ml.sampling import EpisodeSpec
 
-from .collector import Shard
-from .transitions import Transition
+from .transitions import Observation, Transition
 from .transport import PROTOCOL, Action, BinaryTransport
-from .workers import WorkerClient
+from .workers import Shard, WorkerClient
+
+
+class ReadyWorkers[T]:
+    """等待首个回包，合并已经到达的其他回包。各管道最多有一个读任务。"""
+
+    def __init__(self, workers: int):
+        self._readers = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rollout-reader")
+        self._ready: SimpleQueue[tuple[int, Future[T]]] = SimpleQueue()
+
+    def submit(self, index: int, read: Callable[[], T]) -> None:
+        """在线程中读回包，保留异常供采集线程处理。"""
+        future = self._readers.submit(read)
+        future.add_done_callback(lambda done: self._ready.put((index, done)))
+
+    def receive(self) -> list[tuple[int, T]]:
+        """阻塞至任一工作进程就绪，顺手取出积累的回包。"""
+        index, future = self._ready.get()
+        replies = [(index, future.result())]
+        while True:
+            try:
+                index, future = self._ready.get_nowait()
+            except Empty:
+                return replies
+            replies.append((index, future.result()))
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        # 出错时交由进程池关管道，解除其他读线程的阻塞。
+        self._readers.shutdown(wait=error is None, cancel_futures=True)
 
 
 class SubprocessBinaryTransport(BinaryTransport):
@@ -39,12 +77,16 @@ class SubprocessBinaryTransport(BinaryTransport):
         """正常关闭时发出 EOF，超时则强制结束并回收进程。"""
         try:
             self.writer.close()
-            self.reader.close()
-            self.process.wait(timeout=2)
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
         finally:
             if self.process.poll() is None:
                 self.process.kill()
                 self.process.wait()
+            self.reader.close()
 
     def __enter__(self) -> Self:
         return self
@@ -109,10 +151,14 @@ class SubprocessWorkerPool:
         width, remainder = divmod(len(episodes), len(self.clients))
         if not width or remainder:
             raise ValueError("Expected equal nonempty shards")
-        return [
-            Shard(client, client.reset(dict(enumerate(episodes[i * width : (i + 1) * width]))))
-            for i, client in enumerate(self.clients)
-        ]
+        observations: dict[int, dict[int, Observation]] = {}
+        with ReadyWorkers[dict[int, Observation]](len(self.clients)) as readers:
+            for i, client in enumerate(self.clients):
+                specs = dict(enumerate(episodes[i * width : (i + 1) * width]))
+                readers.submit(i, partial(client.reset, specs))
+            while len(observations) < len(self.clients):
+                observations.update(readers.receive())
+        return [Shard(client, observations[i]) for i, client in enumerate(self.clients)]
 
     def submit(self, worker_id: int, actions: Sequence[Action]) -> None:
         """发出一批动作，立即返回。"""

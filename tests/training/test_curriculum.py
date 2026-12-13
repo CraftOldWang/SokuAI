@@ -75,3 +75,22 @@ def test_snapshot_order_and_seeded_sequence_survive_reload(tmp_path):
     assert BalancedCurriculum(saved).schedule(64).take(64) == BalancedCurriculum(recipe).schedule(
         64
     ).take(64)
+
+
+def test_balanced_worker_slots_keep_the_seeded_draws():
+    """集中抽到通用对手时均摊到各进程，仍能按逻辑列号还原原始抽样。"""
+    from ml.sampling.opponents import OpponentAssignment
+
+    names = ["neural:rival.json"] * 20 + ["neural:youmu.json"] * 8 + ["lua"] * 4
+    characters = {"rival.json": 7, "youmu.json": 5}
+    plan = OpponentAssignment(names, characters, 8)
+    order = plan.order
+    assert order == OpponentAssignment(names, characters, 8).order
+    assert sorted(order) == list(range(32))
+    counts = [sum(i < 20 for i in order[j : j + 4]) for j in range(0, 32, 4)]
+    assert sorted(counts) == [2] * 4 + [3] * 4
+    assert OpponentAssignment(["lua"] * 32, characters, 8).order == list(range(32))
+    # 两个进程同时结束一局，将新抽到的通用对手放进剩余开销较小的一侧。
+    pair = OpponentAssignment(["lua"] * 8, characters, 2)
+    pair.assign({0: "neural:rival.json"})
+    assert pair.assign({1: "neural:rival.json", 4: "lua"}) == {4: 1, 1: 4}

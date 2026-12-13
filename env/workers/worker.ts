@@ -102,6 +102,10 @@ export class WorkerRuntime implements WorkerEndpoint {
     }
     if (packet.type !== 'step') throw Error('Expected step or reset');
     const start = performance.now();
+    let advanceMs = 0,
+      p1PlanMs = 0,
+      oppPlanMs = 0,
+      oppInferMs = 0;
     let episodesCompleted = 0,
       wins = 0,
       losses = 0,
@@ -114,6 +118,13 @@ export class WorkerRuntime implements WorkerEndpoint {
     });
     const transitions = packet.actions.map((action, i) => {
       const { next, summary, ...transition } = envs[i].step(action);
+      const timing = envs[i].timing;
+      if (timing) {
+        advanceMs += timing.advanceMs;
+        p1PlanMs += timing.p1PlanMs;
+        oppPlanMs += timing.p2MaskMs;
+        oppInferMs += timing.p2NnMs;
+      }
       if (transition.terminated || transition.truncated) episodesCompleted++;
       if (summary) {
         wins += Number(summary.score > 0);
@@ -125,6 +136,10 @@ export class WorkerRuntime implements WorkerEndpoint {
     });
     const telemetry = {
       simMs: performance.now() - start,
+      advanceMs,
+      p1PlanMs,
+      oppPlanMs,
+      oppInferMs,
       episodesCompleted,
       wins,
       losses,
