@@ -10,6 +10,7 @@
 | --- | --- |
 | [训练指南](docs/TRAINING.md) | 环境、外部依赖、录像导出、BC、PPO、回放和正式训练配方 |
 | [战斗接口](env/headless.ts) | 推进一帧、读取观察、保存和恢复局面 |
+| [实机推理](docs/live-soku.md) | 连接 soku_bridge Wire v4，运行妖梦模型或本地 TCP 自检 |
 | [宏动作](macro/index.ts) | 决策窗口、合法动作、延迟取消和输入执行 |
 | [数据集](ml/datasets/) | 录像标注、局面快照和 Cleista 连段示范 |
 | [训练器](ml/train/) | 按配方运行 BC、PPO 或 GRPO，默认使用 AdamW |

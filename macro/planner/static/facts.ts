@@ -201,7 +201,8 @@ export function extractBattleFacts(state: BattleState, side: Side, data: BattleD
     untech: p.untech,
     realLimit: p.realLimit,
     techChoice: getWakeupChoice(p),
-    bounceVelocity: -readActorInt16(p, 2002) / 200,
+    // +0x7D2 is shared with flight. Only knockdown latches an impact velocity.
+    bounceVelocity: p.actionId === 97 ? -readActorInt16(p, 2002) / 200 : 0,
     weather: getLegacyWeatherWord(p),
     borderLocked: isBorderEscapeLocked(p),
     cardLocked: !!p.mem[2102],

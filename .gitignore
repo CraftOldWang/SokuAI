@@ -80,6 +80,7 @@ tools/**
 docs/*
 !docs/TRAINING.md
 !docs/OBSERVATIONS.md
+!docs/live-soku.md
 !docs/soku-training.png
 !docs/recipes/
 docs/recipes/*
