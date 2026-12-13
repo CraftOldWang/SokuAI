@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
+from math import cos, pi
 from pathlib import Path
 from time import perf_counter
 
@@ -64,9 +65,20 @@ class TrainingRun:
         self.writer = ReportWriter(run_dir, algorithm)
         optimizer = {"adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}[recipe.optimizer]
         self.optimizer: torch.optim.Optimizer = optimizer(
-            self.model.parameters(), lr=recipe.learningRate, foreach=False
+            self.model.parameters(),
+            lr=recipe.learningRate,
+            foreach=False,
+            **(
+                {"weight_decay": recipe.weightDecay}
+                if algorithm == "bc" and recipe.optimizer == "adamw"
+                else {}
+            ),
         )
         self.step = 0
+        self.best_score = float("-inf")
+        self.best_validation: dict[str, float] | None = None
+        self.min_batch_supervised_rows: int | None = None
+        self.cosine_steps = recipe.updates
         self.sequence_cursor: tuple[int, int, Tensor] | None = None
         self.anchor: Policy | None = None
         self.anchor_hidden: Tensor | None = None
@@ -79,16 +91,22 @@ class TrainingRun:
             for group in self.optimizer.param_groups:
                 group["lr"] = recipe.learningRate
             self.step = int(data["step"])
+            self.best_score = data.get("best_score", self.best_score)
+            self.best_validation = data.get("best_validation")
+            self.min_batch_supervised_rows = data.get("min_batch_supervised_rows")
+            self.cosine_steps = max(data.get("cosine_steps", 0), self.step + recipe.updates)
             self.sequence_cursor = data.get("sequence_cursor")
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
         elif recipe.initWeights:
             load_checkpoint(Path(recipe.initWeights), self.model)
+        self.model.encoder.gru.flatten_parameters()
         if recipe.klCoef and algorithm != "bc":
             self.anchor = deepcopy(self.model).eval().requires_grad_(False)
             if resume and data.get("anchor") is not None:
                 load_weights(self.anchor, data["anchor"])
+            self.anchor.encoder.gru.flatten_parameters()
         write_snapshot(recipe, run_dir)
 
     def update(
@@ -104,6 +122,13 @@ class TrainingRun:
         if epochs < 1:
             raise ValueError("Expected at least one epoch")
         started = perf_counter()
+        if self.recipe.algorithm == "bc":
+            # 每次更新使用一个学习率，续训时按检查点中的总步数恢复余弦相位。
+            phase = min(self.step / self.cosine_steps, 1.0)
+            lr = self.recipe.learningRate * (1 + cos(pi * phase)) / 2
+            for group in self.optimizer.param_groups:
+                group["lr"] = lr
+            self.sink.observe("train.learning_rate", lr)
         self.model.train()
         totals: dict[str, Tensor] = {}
         with self.timer.record():
@@ -137,6 +162,7 @@ class TrainingRun:
         if skip_step:
             totals = dict.fromkeys(("loss", "policy_loss"), torch.zeros((), device=self.device))
         metrics.update(rollout or {})
+        metrics["learning_rate"] = float(self.optimizer.param_groups[0]["lr"])
         metrics.update({key: float(value / epochs) for key, value in totals.items()})
         metrics["train_cuda_ms"] = sum(self.timer.flush(synchronize=True))
         metrics["train_ms"] = (perf_counter() - started) * 1000
@@ -156,11 +182,22 @@ class TrainingRun:
 
     def save(self) -> None:
         """检查点包含优化器、随机状态和冻结锚点，推理端只读取精简权重。"""
+        self._save("checkpoint.pt", "actor.json")
+
+    def save_best(self) -> None:
+        """按验证分数独立保留可续训的最佳策略。"""
+        self._save("best.pt", "best_actor.json")
+
+    def _save(self, checkpoint: str, actor: str) -> None:
         folder = self.writer.run_dir
         save_checkpoint(
             self.model,
-            folder / "checkpoint.pt",
+            folder / checkpoint,
             step=self.step,
+            best_score=self.best_score,
+            best_validation=self.best_validation,
+            min_batch_supervised_rows=self.min_batch_supervised_rows,
+            cosine_steps=self.cosine_steps,
             sequence_cursor=self.sequence_cursor,
             algorithm=self.recipe.algorithm,
             optimizer_name=self.recipe.optimizer,
@@ -169,9 +206,9 @@ class TrainingRun:
             cuda_rng=torch.cuda.get_rng_state() if self.device.type == "cuda" else None,
             anchor=self.anchor.state_dict() if self.anchor is not None else None,
         )
-        temp = folder / "actor.json.tmp"
+        temp = folder / (actor + ".tmp")
         export_weights(self.model, temp)
-        temp.replace(folder / "actor.json")
+        temp.replace(folder / actor)
 
     def finish(self) -> Policy:
         """保存最后一次更新。"""

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Literal
 
@@ -102,6 +102,77 @@ class BCDataset:
             optional(self.forced),
         )
 
+    def sequence_bounds(self, reset_round: bool) -> tuple[BCDataset, Tensor, Tensor]:
+        """按对局及可选的回合边界切分连续观测。"""
+        starts = (
+            self.episode_start.clone()
+            if self.episode_start is not None
+            else torch.zeros_like(self.macro, dtype=torch.bool)
+        )
+        if reset_round and self.round_index is not None:
+            starts[1:] |= self.round_index[1:] != self.round_index[:-1]
+        starts[0] = True
+        begin = starts.nonzero().flatten()
+        end = torch.cat((begin[1:], begin.new_tensor([len(self)])))
+        return replace(self, episode_start=starts), begin, end
+
+    def pack_window(
+        self, begin: Tensor, end: Tensor, steps: int, device: torch.device
+    ) -> BCDataset:
+        """并行读取连续序列，右侧填充与空通道均排除在监督外。"""
+        indices = begin[:, None] + torch.arange(steps, device=begin.device)
+        padding = indices >= end[:, None]
+        batch = self.select(indices.masked_fill(padding, 0), device)
+        padding = padding.to(device)
+        batch.weights.masked_fill_(padding, 0)
+        assert batch.episode_start is not None
+        batch.episode_start.masked_fill_(padding, False)
+        batch.forced = batch.forced_rows | padding
+        return batch
+
+    def balanced_windows(
+        self,
+        *,
+        lanes: int,
+        steps: int,
+        seed: int,
+        reset_round: bool,
+        device: torch.device,
+        resume_at: int = 0,
+    ) -> Iterator[BCDataset]:
+        """打乱连续窗口，将监督量相近的窗口分散到不同批次。"""
+        data, first, last = self.sequence_bounds(reset_round)
+        pieces = (last - first + steps - 1) // steps
+        sequence = torch.arange(len(first), device=first.device).repeat_interleave(pieces)
+        offsets = (pieces.cumsum(0) - pieces).repeat_interleave(pieces)
+        begin = (
+            first[sequence] + (torch.arange(len(sequence), device=first.device) - offsets) * steps
+        )
+        end = torch.minimum(begin + steps, last[sequence])
+        cumulative = torch.cat((begin.new_zeros(1), data.supervised.long().cumsum(0)))
+        count = cumulative[end] - cumulative[begin]
+        active = count.nonzero().flatten()
+        if not len(active):
+            raise ValueError("No valid labels")
+        generator = torch.Generator().manual_seed(seed)
+        shuffled = active[torch.randperm(len(active), generator=generator).to(active.device)]
+        ordered = shuffled[count[shuffled].argsort(descending=True, stable=True)]
+        batches = (len(ordered) + lanes - 1) // lanes
+        # 每轮给各批分配一个窗口，交替方向以平衡监督行数。
+        groups: list[list[int]] = [[] for _ in range(batches)]
+        for i, index in enumerate(ordered.tolist()):
+            row, column = divmod(i, batches)
+            groups[column if row % 2 == 0 else batches - 1 - column].append(index)
+        for group in torch.randperm(batches, generator=generator).tolist()[resume_at:]:
+            starts = begin[groups[group]]
+            ends = end[groups[group]]
+            width = min(steps, int((ends - starts).max())) if batches == 1 else steps
+            if batches > 1 and len(starts) < lanes:
+                missing = starts.new_zeros(lanes - len(starts))
+                starts = torch.cat((starts, missing))
+                ends = torch.cat((ends, missing))
+            yield data.pack_window(starts, ends, width, device)
+
     @classmethod
     def load(
         cls,
@@ -125,6 +196,7 @@ class BCDataset:
             ("macroNames", list(actions.macroNames)),
             ("delayBuckets", list(actions.delayBuckets)),
             ("holdCadence", actions.defaultHoldCadence),
+            ("basicHoldCadence", actions.basicHoldCadence),
             ("cardOnlyCadence", actions.cardOnlyCadence),
         ):
             if key in meta and meta[key] != expected:

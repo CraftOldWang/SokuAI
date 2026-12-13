@@ -16,6 +16,7 @@ export type ActionContract = {
   readonly macroNames: readonly string[];
   readonly outcomeCodes: Readonly<Record<string, number>>;
   readonly defaultHoldCadence: number;
+  readonly basicHoldCadence: 1;
   readonly cardOnlyCadence: number;
   readonly delayBuckets: readonly number[];
 };
@@ -33,6 +34,7 @@ export type TokenBlockSpec = {
   readonly kind: 'tokens';
   readonly dtype: 'int32';
   readonly tokens: readonly string[];
+  readonly encoding?: string;
 };
 
 /** 为数量可变的物件预留固定槽位，用有效位区分真实物件和填充。 */

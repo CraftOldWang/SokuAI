@@ -36,11 +36,15 @@ python -m ml.train.cli --recipe output/tutorial/ppo/recipe.snapshot.json --out o
 python -m ml.train.cli --recipe ml/train/recipes/youmu_grpo_v1.json --out output/tutorial/grpo --init-weights output/tutorial/bc/checkpoint.pt --override updates=20 --override workers=2 --override envsPerWorker=2 --override groupSize=4
 ```
 
-默认妖梦配方用 `mainstream`，训练与自动评估使用相同的 20 张牌。旧版 BC 数据缺少动作指纹时，请用新版导出器重新生成。原有模型继续使用原训练时的 `blockIds` 顺序和网络尺寸。
+默认妖梦配方用 `mainstream`，训练与自动评估使用相同的 20 张牌。动作、观测指纹变化后需重新导出数据。新版策略分开编码双方的动作和手牌，旧版共享嵌入表检查点需重新训练。
 
-指定 `snapshotPoolPath` 后，`sourceType` 只抽取对应来源。含自对弈记录的池需提供独立审计的 `snapshotPoolSha256`。
+导出器写出 `health.json`，检查全部连续值有限且绝对值不超过 50、核心列无全零项、抽样攻击边界的执行器忙碌率不超过 2%。基础保持和持续前冲每帧可重新决策。BC 只用训练分区估计均值和总体标准差，标准差下限为 0.001。两端标准化后限幅至 ±10，实体有效位保留原值。
 
-每次调用新增 `updates` 次更新。BC 每次抽取一个最多 `batchSize` 条有效标签的窗口，在线算法每个环境采集 `stepsPerUpdate` 次决策。每批训练 `epochs` 轮。GRPO 的环境总数须为 `groupSize` 的整数倍。默认 `device=auto` 优先使用 CUDA，可指定 `cpu` 或 `cuda`。`--quiet` 降低进程优先级，最多使用 2 个计算线程、4 个工作进程和 65% 显存，每次更新后默认休息 150 毫秒，可用 `quietCooldownMs` 调整。
+BC 按监督行数均衡打乱的连续窗口，默认 `bcLanes=64`、`bcWindowSteps=64`，验证时跨窗口保持同一局的记忆。默认采用 AdamW（`weightDecay=0.0001`）和余弦学习率。宏损失和多选延迟损失分别求加权平均，后者乘 `delayLossWeight=0.5`。可用 `waitWeight` 调整等待样本，用 `classWeights` 按宏编号提供 55 个正权重。
+
+有验证集时，BC 以宏准确率和攻击 F1 的均值选出 `best.pt` 和 `best_actor.json`。缺少攻击标签时按宏准确率选择。看板数据包含 `validation.json` 和 `bc_health.json`。就绪检查要求最佳模型的攻击 F1 和召回率均至少 0.35，非零延迟召回率至少 0.15，有敌方弹幕时与无敌方弹幕时的攻击率之比在 0.5 到 2 之间，最小批次至少有 64 条监督。缺少验证覆盖时相应检查失败。两项健康报告都保留失败结果供排查。
+
+每次调用新增 `updates` 次更新。在线算法每个环境采集 `stepsPerUpdate` 次决策。每批训练 `epochs` 轮。GRPO 的环境总数须为 `groupSize` 的整数倍。默认 `device=auto` 优先使用 CUDA，可指定 `cpu` 或 `cuda`。`--quiet` 降低进程优先级，最多使用 2 个计算线程、4 个工作进程和 65% 显存，每次更新后默认休息 150 毫秒，可用 `quietCooldownMs` 调整。
 
 `--init-weights` 加载相同网络结构的权重，`klCoef` 大于零时在线训练以起始策略为冻结参考。每隔 `saveEvery` 次更新及结束时写入 `checkpoint.pt` 和 `actor.json`。`--resume` 恢复相同算法的权重、AdamW 或 SGD 状态、更新编号和冻结参考，重新开局。看板读取 `updates.jsonl` 和 `metrics.jsonl`。胜率按已决出胜负的比赛计算，尚无结果时显示 0，可同时查看 wins 和 losses。
 
@@ -56,6 +60,8 @@ node tools/export-replay.ts --model output/tutorial/bc/actor.json --seed 1 --ver
 ## PPO 与 GRPO
 
 在配方中用 `opponentMix` 设置 `lua`、`scripted` 或 `selfplay` 的权重。`selfplay` 默认加载起始或最近保存的策略，配置 `frozenOpponents` 后从指定的 actor JSON 路径列表中抽取。可用 `snapshotPoolPath` 指定通过来源检查的训练快照池，工作进程按种子抽取起点，显式 `EpisodeSpec.anchor` 使用池内行号。
+
+训练时神经对手默认使用 `opponentTemperature=0.55`。指定快照池时，课程按 `sourceType` 和可选的 `snapshotCategory` 筛选，先选对手角色再按双方角色抽取快照。含自对弈记录的池需提供独立审计的 `snapshotPoolSha256`。默认 `freshStartRatio=0.2`，主动新开局不计入 `snapshot_restore_rate` 分母。无匹配时另计 `snapshot_unmatched` 并从新局开始，`unique_snapshots_used` 记录累计使用的不同快照数。
 
 `ml.train.ppo.train` 接收根据 `EpisodeSpec` 重置环境的函数。`ml.train.grpo.train` 接收按同一初始局面和分支编号创建独立环境的函数。组内折扣回报只更新策略。可运行 `python -m pytest -q tests/training/` 检查采样、截断和价值头隔离。
 

@@ -161,7 +161,6 @@ export function createAgent(
   const oppActHist: number[] = [];
   let prevEgoWord = 0;
   let h = policy.hiddenDim === undefined ? null : new Float32Array(policy.hiddenDim);
-  const selfFeatures = policy.featureVersion === 2 ? extractSelfFeaturesV2 : extractSelfFeatures;
   const envFeatures = policy.featureVersion === 2 ? extractEnvFeaturesV2 : extractEnvFeatures;
   const agent = {
     dir9: 0,
@@ -172,8 +171,12 @@ export function createAgent(
     word(state: BattleState, frame = 0) {
       const [selfAct, oppAct] = extractActionIds(state, side);
       agent.selfAction = selfAct;
-      selfHist.push(selfFeatures(state, side, prevEgoWord));
-      envHist.push(envFeatures(state, side));
+      selfHist.push(
+        policy.featureVersion === 2
+          ? extractSelfFeaturesV2(state, side, data)
+          : extractSelfFeatures(state, side, prevEgoWord, data),
+      );
+      envHist.push(envFeatures(state, side, data));
       selfActHist.push(selfAct);
       oppActHist.push(oppAct);
 
@@ -330,7 +333,7 @@ function createMacroAgent(
         const observeForced = !observingForced && !policy.skipForcedObservation;
         if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
         if (!forced || observeForced) {
-          writeSelfFeaturesV2(state, side, selfBase);
+          writeSelfFeaturesV2(state, side, selfBase, data);
           extractMacroExtraFeatures(state, side, options, selfExtra);
           const cards = policy.hasCardTokens ? extractHandCardTokens(state, side) : null;
           const features = macroEnvFeatures(state, side, policy.envDim ?? ENV_DIM_V2, data);

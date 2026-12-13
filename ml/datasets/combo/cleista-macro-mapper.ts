@@ -1,5 +1,5 @@
+/** 把 Cleista 路线映射成可回放的宏决策，再将决策及监督标签导出为演示数据。 */
 import type { BattleState, Side, BattleData, PlayerState } from '../../../battle/types.ts';
-// 链路六 · 把 Cleista 路线映射成可回放的宏决策，再将决策及监督标签导出为演示数据。
 import { mkdir, open, unlink } from 'node:fs/promises';
 import { modelFingerprints } from '../../../contracts/index.ts';
 import { endianness } from 'node:os';
@@ -149,7 +149,7 @@ function rowAt(
   dt: number,
 ) {
   const self = new Float32Array(rt.info.selfDim);
-  self.set(extractSelfFeaturesV2(state, rt.side));
+  self.set(extractSelfFeaturesV2(state, rt.side, rt.data));
   self.set(
     rt.impl.extractMacroExtraFeatures(state, rt.side, { ...rt.options, cancelContactAge }),
     SELF_DIM_V2,
@@ -380,15 +380,9 @@ function referenceSteps(
   return { expected: steps.map((step) => '#' + step.actions[0]).join(' '), steps };
 }
 
-const maxDecisions = 128;
-
+/** 基础等待每帧决策，以路线的实际帧数上限约束结算。 */
 function finish(rt: ReturnType<typeof runtime>, node: Record<string, any>, endFrame: number) {
-  while (
-    !node.combat.closed &&
-    !node.combat.invalid &&
-    node.state.frame < endFrame &&
-    node.decisions.length < maxDecisions
-  ) {
+  while (!node.combat.closed && !node.combat.invalid && node.state.frame < endFrame) {
     const masks = masksAt(rt, node.state);
     const next = runDecision(rt, node, masks, 0, 0, endFrame);
     node = { ...node, ...next, decisions: [...node.decisions, { macroId: 0, delayBucket: 0 }] };
@@ -427,15 +421,37 @@ export async function mapCleistaRoute(options: Record<string, any>, route: any) 
   while (frontier.length && expanded < maxStates) {
     const children = [];
     for (const node of frontier) {
-      if (++expanded > maxStates) break;
+      if (expanded >= maxStates) break;
+      expanded++;
       const target = targets[node.index];
       const masks = masksAt(rt, node.state);
       const guards = kind === 'rebound' && !node.combat.blocked22b ? [2, 4] : [];
       for (const macroId of [...target.macros, 0, ...guards]) {
         for (let delayBucket = 0; delayBucket < DELAY_BUCKETS.length; delayBucket++) {
           if (!legal(masks, macroId, delayBucket)) continue;
-          const next = runDecision(rt, node, masks, macroId, delayBucket, endFrame);
+          let next = runDecision(rt, node, masks, macroId, delayBucket, endFrame);
           const aligned = target.macros.includes(macroId);
+          const decisions = [...node.decisions, { macroId, delayBucket }];
+          // 破防跳取消的滞空时间较长，按短段展开等待，遇到目标动作开放或参考时机立即停下。
+          // 段内逐次检查合法性并保留每帧决策，导出后可直接由线上执行器重放。
+          if (crushJump && !aligned && !masks.forced) {
+            const until = Math.min(
+              endFrame,
+              node.state.frame + DEFAULT_HOLD_CADENCE,
+              target.frame === undefined ? endFrame : state.frame + target.frame - 1,
+            );
+            while (!next.combat.invalid && !next.combat.closed && next.state.frame < until) {
+              const live = masksAt(rt, next.state);
+              if (
+                live.forced ||
+                !legal(live, macroId, delayBucket) ||
+                target.macros.some((m: number) => live.macroMask[m] && !masks.macroMask[m])
+              )
+                break;
+              next = runDecision(rt, next, live, macroId, delayBucket, endFrame);
+              decisions.push({ macroId, delayBucket });
+            }
+          }
           if (
             next.combat.invalid ||
             (aligned && (!next.action || !target.actions.includes(next.action.id)))
@@ -458,7 +474,7 @@ export async function mapCleistaRoute(options: Record<string, any>, route: any) 
             ...next,
             index: node.index + Number(aligned),
             error: node.error + error,
-            decisions: [...node.decisions, { macroId, delayBucket }],
+            decisions,
           };
           if (child.index === targets.length) {
             const settled = finish(rt, child, endFrame);
@@ -482,11 +498,7 @@ export async function mapCleistaRoute(options: Record<string, any>, route: any) 
               (!compareRoutes(settled.combat, best.combat) && settled.error < best.error)
             )
               best = settled;
-          } else if (
-            !next.combat.closed &&
-            next.state.frame < endFrame &&
-            child.decisions.length < maxDecisions
-          ) {
+          } else if (!next.combat.closed && next.state.frame < endFrame) {
             children.push(child);
           }
         }

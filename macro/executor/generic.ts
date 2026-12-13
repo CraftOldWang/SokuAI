@@ -7,7 +7,14 @@ import type { BattleState, Side } from '../../battle/types.ts';
 import type { MacroExecutor, MacroPlan, MacroState, DelayBucket } from '../../contracts/index.ts';
 import { downed, inRange, character } from '../mechanics/generic.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
-import { MACRO_NAMES, DELAY_BUCKETS, MACRO_OUTCOME, DEFAULT_HOLD_CADENCE } from '../vocabulary.ts';
+import {
+  MACRO_NAMES,
+  DELAY_BUCKETS,
+  MACRO_OUTCOME,
+  DEFAULT_HOLD_CADENCE,
+  BASIC_HOLD_CADENCE,
+  holdNeedsNextFrame,
+} from '../vocabulary.ts';
 import {
   type GenericOptions,
   entered,
@@ -62,7 +69,10 @@ export function createGenericMacroExecutor(
       done = false;
     if (previous.currentRound !== state.currentRound) reason = 'round-change';
     else if (plan.hold)
-      done = elapsed >= holdCadence || entered(old, p) || old.poseCancellable !== p.poseCancellable;
+      done =
+        elapsed >= (holdNeedsNextFrame(m) ? BASIC_HOLD_CADENCE : holdCadence) ||
+        entered(old, p) ||
+        old.poseCancellable !== p.poseCancellable;
     // 到预计完成帧，再从实战前后状态核对动作或换牌是否生效；据此记录完成或 command-rejected。
     else if (elapsed >= plan.elapsed) {
       done = receipt(m, old, p, plan.ids) && (m === 52 || p.actionId === plan.expected);

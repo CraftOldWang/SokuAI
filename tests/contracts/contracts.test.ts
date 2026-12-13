@@ -17,6 +17,7 @@ test('action IDs, outcomes and delay buckets match the legacy vocabulary', () =>
   assert.deepEqual(actions.macroNames, MACRO_NAMES);
   assert.deepEqual(actions.outcomeCodes, MACRO_OUTCOME);
   assert.deepEqual(actions.delayBuckets, DELAY_BUCKETS);
+  assert.equal(actions.basicHoldCadence, 1);
 });
 
 test('the observation registry specifies dense values, tokens and masked entity slots', () => {
@@ -27,6 +28,7 @@ test('the observation registry specifies dense values, tokens and masked entity 
     kind: 'tokens',
     dtype: 'int32',
     tokens: ['selfAct', 'oppAct'],
+    encoding: 'Action IDs 0-1023 are encoded as 1-1024. Zero is reserved for padding.',
   });
   const entities = observation.blocks.projectiles;
   assert.ok(entities.kind === 'entities');

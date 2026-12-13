@@ -16,6 +16,8 @@ import {
   MACRO_OUTCOME,
   DELAY_BUCKETS,
   DEFAULT_HOLD_CADENCE,
+  BASIC_HOLD_CADENCE,
+  holdNeedsNextFrame,
 } from '../vocabulary.ts';
 import type { Command } from '../planner/generic.ts';
 import {
@@ -212,6 +214,7 @@ export function createYoumuMacroExecutor({
     }
     if (hold) {
       plan.committed ||= !wasFrozen;
+      if (holdNeedsNextFrame(plan.macro) && plan.elapsed >= BASIC_HOLD_CADENCE) return finish();
       if (exactHold) {
         const ground = onGround({ state, data }, p);
         if (plan.awaitAirAttack && !ground) {

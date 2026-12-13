@@ -23,7 +23,7 @@ export type OpponentSpec =
   | { type: 'scripted'; profile: SparringProfile }
   | { type: Extract<SparringProfile, string> }
   | { type: 'defense-sparring'; wakeupMix?: boolean; whiffPunish?: boolean }
-  | ({ type: 'neural'; options?: NeuralOptions } & (
+  | ({ type: 'neural'; options?: NeuralOptions; opponentTemperature?: number } & (
       { backend: InferenceBackend } | { modelPath: string | URL }
     ));
 /** 新配方按指纹校验，旧版冻结对手沿用原有特征和动作解码器。 */
@@ -94,10 +94,15 @@ export async function buildOpponent(spec: OpponentSpec): Promise<FrameAgent> {
       return spec.scriptId ? createGodAgent(spec.scriptId) : createYoumuAgent(spec.difficulty);
     case 'scripted':
       return new ScriptedFrameAgent(spec.profile);
-    case 'neural':
+    case 'neural': {
+      const temperature = spec.opponentTemperature ?? spec.options?.temperature;
+      if (temperature !== undefined && (!Number.isFinite(temperature) || temperature < 0))
+        throw Error('Invalid opponent temperature');
+      const options = { ...spec.options, temperature };
       return 'backend' in spec
-        ? new NeuralFrameAgent(spec.backend, spec.options)
-        : (await buildFrozenOpponent(spec.modelPath, spec.options)).opponent;
+        ? new NeuralFrameAgent(spec.backend, options)
+        : (await buildFrozenOpponent(spec.modelPath, options)).opponent;
+    }
     case 'defense-sparring':
       return new ScriptedFrameAgent({ wakeupMix: spec.wakeupMix, whiffPunish: spec.whiffPunish });
     default:

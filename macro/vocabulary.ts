@@ -23,5 +23,18 @@ export const MACRO_OUTCOME = Object.freeze(actions.outcomeCodes) as typeof outco
 export const DELAY_BUCKETS = Object.freeze(actions.delayBuckets) as readonly DelayBucket[];
 export const DELAY_COUNT = DELAY_BUCKETS.length;
 export const DEFAULT_HOLD_CADENCE = actions.defaultHoldCadence;
+/** 等待、步行、蹲伏及两种防御在下一帧即可再次决策。 */
+export const BASIC_HOLD_CADENCE = actions.basicHoldCadence;
+export function isBasicHold(macroId: number) {
+  return macroId >= 0 && macroId <= 4;
+}
+/** 已经在前冲时，每帧检查冲刺攻击；前冲的起手仍按指令执行。 */
+export function holdNeedsNextFrame(macroId: number) {
+  return isBasicHold(macroId) || macroId === 11;
+}
+/** 普通攻击、弹幕、冲刺攻击、技能和顶牌发动共用攻击统计口径。 */
+export function isAttackMacro(macroId: number) {
+  return macroId >= 28 && macroId <= 51;
+}
 export const CARD_ONLY_CADENCE = actions.cardOnlyCadence;
 export const MACRO_EXTRA_DIM = 16;

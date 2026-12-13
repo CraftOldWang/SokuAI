@@ -34,6 +34,7 @@ export function writeMacroV4CardFeatures(
   offset: number,
   state: BattleState,
   side: Side,
+  useCostMargin = false,
 ) {
   const player = state.players[side];
   const cards = player.hand?.cards ?? [];
@@ -44,8 +45,8 @@ export function writeMacroV4CardFeatures(
     const token = cardToken(card);
     const id = token - 1;
     const cost = Number.isFinite(card?.cost) ? card.cost : 0;
-    const affordable =
-      token > 0 && (weather === 11 || cards.length >= Math.max(1, cost - (weather === 2 ? 1 : 0)));
+    const required = weather === 11 ? 1 : Math.max(1, cost - (weather === 2 ? 1 : 0));
+    const affordable = token > 0 && cards.length >= required;
     const spell = id >= 200;
     if (affordable && spell && firstAffordableSpell === HAND_SLOTS) firstAffordableSpell = slot;
     out.set(
@@ -56,7 +57,11 @@ export function writeMacroV4CardFeatures(
         +spell,
         +(id >= 100 && id < 200),
         +(id >= 0 && id < 100),
-        slot / (HAND_SLOTS - 1),
+        useCostMargin
+          ? token > 0
+            ? (cards.length - required) / HAND_SLOTS
+            : 0
+          : slot / (HAND_SLOTS - 1),
       ],
       offset + slot * 7,
     );
@@ -76,7 +81,7 @@ export const cards: FeatureBlock = {
   id: 'cards',
   /** 连续区写本方用牌条件，类别区按先己后敌的顺序排列牌号。 */
   write({ state, side }, { dense, tokens }) {
-    writeMacroV4CardFeatures(dense, 0, state, side);
+    writeMacroV4CardFeatures(dense, 0, state, side, true);
     for (let slot = 0; slot < HAND_SLOTS; slot++) {
       tokens[slot] = cardToken(state.players[side].hand.cards[slot]);
       tokens[slot + HAND_SLOTS] = cardToken(state.players[1 - side].hand.cards[slot]);

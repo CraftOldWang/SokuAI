@@ -5,6 +5,7 @@
 
 import { createLayout, assertLayoutCompatible, type FeatureLayout } from './layout.ts';
 import type { FeatureBuffers, ObservationInput } from './types.ts';
+import { boundDense } from './blocks/range.ts';
 
 /** 按布局一次分配浮点、整数和有效位数组，供后续多帧复用。 */
 export function allocateObservation(layout: FeatureLayout): FeatureBuffers {
@@ -54,6 +55,7 @@ export class FeatureWriter {
     this.buffers.tokens.fill(0);
     this.buffers.validityMask.fill(0);
     for (const step of this.#steps) step(input);
+    boundDense(this.buffers.dense);
     return this.buffers;
   }
 }

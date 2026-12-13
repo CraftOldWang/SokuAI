@@ -15,7 +15,7 @@ from ml.train.run import TrainingRun
 
 
 def test_repeatable_sampling_difficulty_and_provenance():
-    recipe = replace(starter("ppo"), opponentMix={"lua": 1, "selfplay": 1})
+    recipe = replace(starter("ppo"), opponentMix={"lua": 1, "selfplay": 1}, freshStartRatio=0)
     sources = [
         {"sourceType": recipe.sourceType, "id": "yes"},
         {"sourceType": "human_replay", "id": "no"},

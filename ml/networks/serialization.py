@@ -31,7 +31,7 @@ def fingerprints() -> dict[str, str]:
 
 
 def metadata(model: Policy) -> dict[str, Any]:
-    """提取重建编码器所需的尺寸、块顺序、共享嵌入表和循环规则，附上契约指纹。"""
+    """保存按块顺序排列的专用嵌入表、循环规则和契约指纹。"""
     enc = model.encoder
     contracts = fingerprints()
     identity = compute_contract_fingerprint(
@@ -44,27 +44,36 @@ def metadata(model: Policy) -> dict[str, Any]:
         }
     )
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "arch": "gru_macro",
         "hiddenDim": enc.hidden_dim,
         "fingerprints": contracts,
         "modelFingerprint": identity,
-        "vocabSize": enc.embedding.num_embeddings,
-        "embeddingDim": enc.embedding.embedding_dim,
         "recipe": {
             "blockIds": list(enc.layout.block_ids),
             "layoutFingerprint": enc.layout.fingerprint,
             "macroMode": "youmu",
             "recurrentSemantics": enc.semantics,
-            "embeddings": [{"table": "embedding.weight"} for _ in range(enc.layout.token_dim)],
+            "embeddings": [
+                {"table": group.name + ".weight"}
+                for group in enc.groups
+                for _ in range(group.count)
+            ],
         },
     }
+
+
+def normalization(model: Policy) -> dict[str, list[float]]:
+    """两种导出格式共享同一份训练分区统计量。"""
+    return {key: model.encoder.get_buffer(key).cpu().tolist() for key in ("denseMean", "denseStd")}
 
 
 def save_checkpoint(model: Policy, path: Path, **training: object) -> None:
     """原子写入完整参数、模型元数据和可选的续训状态。"""
     temp = path.with_suffix(".pt.tmp")
-    torch.save({**training, **metadata(model), "weights": model.state_dict()}, temp)
+    torch.save(
+        {**training, **metadata(model), **normalization(model), "weights": model.state_dict()}, temp
+    )
     temp.replace(path)
 
 
@@ -100,8 +109,6 @@ def restore_model(
                 tuple(recipe["blockIds"]),
                 data["hiddenDim"],
                 recipe["recurrentSemantics"],
-                data["vocabSize"],
-                data["embeddingDim"],
             )
         )
     expected = metadata(model)
@@ -111,6 +118,8 @@ def restore_model(
     if any(data.get(k) != v for k, v in expected.items()):
         raise ValueError("Checkpoint metadata mismatch")
     load_weights(model, data["weights"])
+    if any(data.get(key) != value for key, value in normalization(model).items()):
+        raise ValueError("Checkpoint normalization mismatch")
     return model
 
 
@@ -122,20 +131,34 @@ def load_weights(model: Policy, weights: dict[str, torch.Tensor]) -> None:
         if key in state and key + "_l0" not in state:
             state[key + "_l0"] = state.pop(key)
     model.load_state_dict(state, strict=True)
+    model.encoder.gru.flatten_parameters()
+    for group in model.encoder.groups:
+        if state[f"encoder.embeddings.{group.name}.weight"][0].count_nonzero():
+            raise ValueError("Invalid embedding padding")
+    if not (
+        model.encoder.denseMean.isfinite().all()
+        and model.encoder.denseStd.isfinite().all()
+        and (model.encoder.denseStd >= 0.001).all()
+    ):
+        raise ValueError("Invalid normalization")
 
 
 def export_weights(model: Policy, path: Path) -> None:
     """按 JsMacroBackend 的命名导出 JSON，省去价值头和辅助头。"""
     weights = {}
     for key, tensor in model.state_dict().items():
-        if key.startswith(("value_head.", "aux_heads.")):
+        if key.startswith(("value_head.", "aux_heads.", "encoder.dense")):
             continue
         name = (
             key.removeprefix("encoder.")
+            .removeprefix("embeddings.")
             .replace("delay_head.layers.", "delay_head.")
             .replace("delay_head.macro_emb.", "macro_emb.")
         )
         weights[name] = tensor.detach().cpu().tolist()
     path.write_text(
-        json.dumps({**metadata(model), "weights": weights}, allow_nan=False), encoding="utf8"
+        json.dumps(
+            {**metadata(model), **normalization(model), "weights": weights}, allow_nan=False
+        ),
+        encoding="utf8",
     )

@@ -12,7 +12,7 @@ from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Literal
 
-from contracts import RecurrentSemantics, load_worker_protocol_contract
+from contracts import RecurrentSemantics, load_action_contract, load_worker_protocol_contract
 from ml.networks import create_layout
 from ml.sampling import OpponentPool, lua_difficulties
 
@@ -59,6 +59,15 @@ class Recipe:
     klCoef: float = 0.0
     saveEvery: int = 10
     quietCooldownMs: int = 0
+    bcLanes: int = 64
+    bcWindowSteps: int = 64
+    weightDecay: float = 1e-4
+    delayLossWeight: float = 0.5
+    waitWeight: float = 1.0
+    classWeights: tuple[float, ...] = ()
+    freshStartRatio: float = 0.2
+    snapshotCategory: str = ""
+    opponentTemperature: float = 0.55
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -68,7 +77,7 @@ def parse_recipe(data: object) -> Recipe:
     """
     if isinstance(data, dict):
         defaults = {f.name: f.default for f in fields(Recipe) if f.default is not MISSING}
-        data = {**defaults, "frozenOpponents": [], **data}
+        data = {**defaults, "frozenOpponents": [], "classWeights": [], **data}
     if not isinstance(data, dict) or data.keys() != {f.name for f in fields(Recipe)}:
         raise ValueError("Missing or unknown recipe fields")
     if type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1:
@@ -81,7 +90,13 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Invalid device")
     if data["deckPolicy"] not in ("default", "mainstream", "modern", "god"):
         raise ValueError("Invalid deckPolicy")
-    for key in ("datasetPath", "snapshotPoolPath", "snapshotPoolSha256", "initWeights"):
+    for key in (
+        "datasetPath",
+        "snapshotPoolPath",
+        "snapshotPoolSha256",
+        "initWeights",
+        "snapshotCategory",
+    ):
         if not isinstance(data[key], str):
             raise ValueError("Invalid " + key)
     if data["snapshotPoolSha256"] and (
@@ -118,13 +133,33 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + k)
     OpponentPool(data["opponentMix"])
     lua_difficulties(data["luaDifficulties"])
-    for k in ("entropyCoef", "valueCoef", "klCoef"):
+    weights = data["classWeights"]
+    if not isinstance(weights, list) or (
+        weights
+        and (
+            len(weights) != len(load_action_contract().macroNames)
+            or any(type(v) not in (float, int) or not math.isfinite(v) or v <= 0 for v in weights)
+        )
+    ):
+        raise ValueError("Invalid classWeights")
+    data["classWeights"] = tuple(weights)
+    for k in (
+        "entropyCoef",
+        "valueCoef",
+        "klCoef",
+        "weightDecay",
+        "delayLossWeight",
+        "waitWeight",
+        "opponentTemperature",
+    ):
         v = data[k]
         if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
             raise ValueError("Invalid " + k)
     for k in (
         "seed",
         "batchSize",
+        "bcLanes",
+        "bcWindowSteps",
         "hiddenDim",
         "groupSize",
         "updates",
@@ -140,7 +175,7 @@ def parse_recipe(data: object) -> Recipe:
             0 if k in ("seed", "quietCooldownMs") else 2 if k == "groupSize" else 1
         ):
             raise ValueError("Invalid " + k)
-    for k in ("learningRate", "clip", "gamma", "gaeLambda"):
+    for k in ("learningRate", "clip", "gamma", "gaeLambda", "freshStartRatio"):
         v = data[k]
         if (
             type(v) not in (int, float)

@@ -122,18 +122,18 @@ function environment(horizon = 10) {
 }
 test('semi-MDP sums frame rewards, bootstraps cutoffs and reproduces seeded rollouts', () => {
   const env = environment();
-  const rollout = () => collectLocalRollout(env, env.reset(spec), () => walk, 3);
+  const rollout = () => collectLocalRollout(env, env.reset(spec), () => walk, 10);
   const a = rollout();
   assert.deepEqual(rollout(), a);
   const first = a.steps[0].transition;
-  assert.equal(first.durationFrames, 4);
-  assert.equal(first.discount, 0.5 ** 4);
-  assert.equal(first.reward, 3.75);
+  assert.equal(first.durationFrames, 1);
+  assert.equal(first.discount, 0.5);
+  assert.equal(first.reward, 2);
   assert.equal(first.finalObservation, null);
-  const end = a.steps[2].transition;
+  const end = a.steps[9].transition;
   assert.ok(end.truncated && !end.terminated);
-  assert.equal(end.durationFrames, 2);
-  assert.equal(end.discount, 0.25);
+  assert.equal(end.durationFrames, 1);
+  assert.equal(end.discount, 0.5);
   assert.notDeepEqual(end.finalObservation, end.next.observation);
   assert.deepEqual(end.next, a.steps[0].decision);
   const terminal = new MacroEnv({
@@ -225,7 +225,7 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
 test('pool requires negotiation and waits for all actor installs between rollouts', async () => {
   const versions: number[] = [];
   const workers = [0, 1].map((id) => {
-    const env = environment(2);
+    const env = environment(1);
     env.reset(spec);
     return new WorkerRuntime(id, new Map([[3, env]]), layout, undefined, (version, buffer) => {
       assert.equal(new Uint8Array(buffer)[0], version);
@@ -243,7 +243,7 @@ test('pool requires negotiation and waits for all actor installs between rollout
   await assert.rejects(pool.updateActor(Uint8Array.of(2)), /between rollouts/);
   const [t] = await step;
   assert.ok(t.truncated && t.finalObservation);
-  assert.equal(t.reward, 3);
+  assert.equal(t.reward, 2);
   await pool.updateActor(Uint8Array.of(2));
   assert.deepEqual(versions, [1, 1, 2, 2]);
   assert.equal(pool.actorVersion, 2);

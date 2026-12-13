@@ -5,11 +5,13 @@
 
 import type { FeatureBlock } from '../types.ts';
 import type { PlayerState } from '../../battle/types.ts';
+import { isOnGround } from '../../battle/queries/index.ts';
+import { boundFeature } from './range.ts';
 
 const STAGE_MIN_X = 40;
 const STAGE_MAX_X = 1240;
 /** 把单个角色的连续状态写进调用方提供的浮点数组。 */
-export function writeSelfFeatures(self: PlayerState, out: Float32Array) {
+export function writeSelfFeatures(self: PlayerState, out: Float32Array, airborne: boolean) {
   const dir = self.direction === -1 ? -1 : 1;
   const distFrontWall = dir === 1 ? STAGE_MAX_X - self.positionX : self.positionX - STAGE_MIN_X;
   const distBackWall = dir === 1 ? self.positionX - STAGE_MIN_X : STAGE_MAX_X - self.positionX;
@@ -17,7 +19,7 @@ export function writeSelfFeatures(self: PlayerState, out: Float32Array) {
   out[0] = self.positionY / 600;
   out[1] = (self.speedX * dir) / 20;
   out[2] = self.speedY / 20;
-  out[3] = self.airborne ? 1 : 0;
+  out[3] = +airborne;
   out[4] = distFrontWall / 1280;
   out[5] = distBackWall / 1280;
   out[6] = self.hp / 10000;
@@ -28,7 +30,7 @@ export function writeSelfFeatures(self: PlayerState, out: Float32Array) {
   out[11] = self.groundDashCount / 3;
   out[12] = self.comboCount / 20;
   out[13] = self.comboLimit / 100;
-  out[14] = self.untech / 60;
+  out[14] = boundFeature(self.untech / 60, 0, 2);
   out[15] = self.poseFrame / 30;
   out[16] = self.currentFrame / 60;
 }
@@ -44,9 +46,9 @@ export function sequenceProgress(player: PlayerState) {
 export const selfCore: FeatureBlock = {
   id: 'self',
   /** 编码本方资源与姿势进度，并追加连段和碰撞信息。 */
-  write({ state, side }, { dense: out }) {
+  write({ state, side, data }, { dense: out }) {
     const self = state.players[side];
-    writeSelfFeatures(self, out);
+    writeSelfFeatures(self, out, !isOnGround({ state, data }, self));
     out[17] = self.sequenceId / 10;
     out[18] = self.poseId / 30;
     out[19] = self.poseCancellable ? 1 : 0;
@@ -63,9 +65,10 @@ export const selfCore: FeatureBlock = {
 };
 export const actions: FeatureBlock = {
   id: 'actions',
-  /** 按先己后敌排列两个 actionId，供动作嵌入表查询。 */
+  /** 按先己后敌写招式编号加一，零留给缺失或超出动作表的编号。 */
   write({ state, side }, { tokens }) {
-    tokens[0] = state.players[side].actionId;
-    tokens[1] = state.players[1 - side].actionId;
+    const token = (id: number) => (Number.isInteger(id) && id >= 0 && id < 1024 ? id + 1 : 0);
+    tokens[0] = token(state.players[side].actionId);
+    tokens[1] = token(state.players[1 - side].actionId);
   },
 };

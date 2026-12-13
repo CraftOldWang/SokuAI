@@ -42,6 +42,7 @@ export interface MacroOptions {
   layout?: FeatureLayout;
   semantics?: RecurrentSemantics;
   macroMode?: 'generic' | 'youmu';
+  /** 其他持续动作的节奏。基础动作和续按前冲每帧结束。 */
   holdCadence?: number;
 }
 /** 同一决策点的观测和合法掩码，resetRecurrent 标记此前发生过记忆重置。 */
@@ -98,6 +99,7 @@ export class MacroController {
       decisionPlans: this.#generic ? undefined : createYoumuDecisionPlans(),
       holdCadence: options.holdCadence,
       actionable: true,
+      exactHold: true,
       v3: true,
       v4: true,
       v5: true,

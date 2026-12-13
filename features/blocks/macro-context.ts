@@ -11,6 +11,7 @@ import type {
   ActionSequence,
 } from '../../battle/types.ts';
 import type { FeatureBlock } from '../types.ts';
+import { boundFeature } from './range.ts';
 import { moveSequences, skillSlots } from '../../battle/queries/index.ts';
 import { charge, character, variant, downed } from '../../macro/mechanics/generic.ts';
 import {
@@ -62,7 +63,7 @@ export function writeMacroContext(
   result[12] = flagAge(ring, p, 'highJumpCancellable');
   result[13] = Math.min(1, freeze(p, state.players[1 - side]) / 60);
   result[14] = Math.min(1, (p.inputData?.bufferTimer ?? 0) / 10);
-  result[15] = downed(p.actionId) ? short(p, 2000) / 2 : 0;
+  result[15] = downed(p.actionId) ? boundFeature(short(p, 2000) / 2, 0, 1) : 0;
 }
 export const macroContext: FeatureBlock = {
   id: 'macro-context',

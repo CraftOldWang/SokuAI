@@ -1,3 +1,5 @@
+"""验证行为克隆的时序、动作掩码、权重及续训。"""
+
 import subprocess
 import json
 from dataclasses import replace
@@ -112,12 +114,17 @@ def test_trained_actor_replays_in_node(tmp_path):
 
 @pytest.mark.parametrize("observe", [False, True])
 def test_forced_wait_keeps_decision_context_across_windows(tmp_path, observe):
-    from ml.train.bc.trainer import windows, validate
+    from ml.train.bc.trainer import _validation_windows, validate
     from ml.train.run import TrainingRun
 
     semantics = {"resetOnRound": True, "observeForcedSpan": observe}
     recipe = replace(
-        starter("bc"), hiddenDim=8, batchSize=2, device="cpu", recurrentSemantics=semantics
+        starter("bc"),
+        hiddenDim=8,
+        bcLanes=1,
+        bcWindowSteps=2,
+        device="cpu",
+        recurrentSemantics=semantics,
     )
     run = TrainingRun("bc", recipe, tmp_path)
     data = replace(
@@ -128,7 +135,7 @@ def test_forced_wait_keeps_decision_context_across_windows(tmp_path, observe):
         supervision_mask=torch.tensor([True, False, False, True]),
     )
     data.macro_mask[1:3] = data.delay_mask[1:3] = 0
-    chunks = list(windows(data, run))
+    chunks = [chunk for chunk, _ in _validation_windows(data, run)]
     assert len(chunks) == 2 and not chunks[1].episode_start.any()
     assert torch.cat([chunk.forced.flatten() for chunk in chunks]).tolist() == [
         False,
@@ -150,7 +157,9 @@ def test_forced_wait_keeps_decision_context_across_windows(tmp_path, observe):
         )
         state = out.hidden
         if i in (0, 3):
-            expected -= out.log_prob(data.delay[row]).sum() / 2
+            macro = out.macro_logits.log_softmax(-1)[0, data.macro[i]]
+            delay = out.delay_logits.log_softmax(-1)[0, data.delay[i]]
+            expected -= (macro + 0.5 * delay) / 2
     torch.testing.assert_close(bc.bc_loss(run.model, data), expected)
     assert validate(run, data)["val_loss"] == pytest.approx(expected.item(), abs=1e-5)
 
@@ -193,7 +202,7 @@ def test_resume_restores_chunk_position_and_memory(tmp_path):
     from ml.train.run import TrainingRun
 
     dataset = replace(demo(), episode_start=torch.tensor([True, False, False, False]))
-    recipe = replace(starter("bc"), hiddenDim=8, batchSize=2, device="cpu")
+    recipe = replace(starter("bc"), hiddenDim=8, bcLanes=1, bcWindowSteps=2, device="cpu")
     expected = bc.train(replace(recipe, updates=2), tmp_path / "full", dataset)
     directory = tmp_path / "short"
     bc.train(recipe, directory, dataset)

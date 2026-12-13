@@ -65,10 +65,14 @@ def test_two_persistent_workers(tmp_path: Path) -> None:
             assert client.reset({8: EpisodeSpec(12, str(path))})[8].round_start
             pool.submit(i, [(7, 1, 0), (8, 1, 0)])
         for i in (1, 0):
+            first_step = pool.receive(i)
+            assert all(r.duration_frames == 1 and not r.truncated for r in first_step)
+            pool.submit(i, [(7, 1, 0), (8, 1, 0)])
+        for i in (1, 0):
             rows = pool.receive(i)
             assert [r.env_id for r in rows] == [7, 8]
             for r in rows:
-                assert r.duration_frames == 2 and r.discount == pytest.approx(0.81)
+                assert r.duration_frames == 1 and r.discount == pytest.approx(0.9)
                 assert r.truncated and r.final_obs and r.observation.round_start
                 assert not r.final_obs.round_start
                 assert len(r.observation.macro_mask) == 55
@@ -327,6 +331,7 @@ def test_online_sources_and_non_mirror_resets(tmp_path: Path) -> None:
         recipe = replace(
             starter("ppo"),
             snapshotPoolPath=str(path),
+            freshStartRatio=0,
             sourceType=source,
             snapshotPoolSha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             opponentMix={"scripted": 1},
@@ -349,5 +354,6 @@ def test_online_sources_and_non_mirror_resets(tmp_path: Path) -> None:
                 obs = pool.reset([spec])[0].observations[0]
                 assert obs.dense[6] == pytest.approx((i + 1) / 10)
                 assert obs.dense[29 + 17 + 6] == 1
+                assert not pool.clients[0].step([(0, 1, 0)])[0].truncated
                 assert pool.clients[0].step([(0, 1, 0)])[0].truncated
     assert len(set(sequences)) == 3

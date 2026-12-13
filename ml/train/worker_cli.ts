@@ -21,7 +21,7 @@ import {
 import { rewardFromRecipe } from './rewards/index.ts';
 
 /** 从对局配置解析对手，神经对手使用独立的推理状态。 */
-async function opponentFor({ opponent, difficulty }: EpisodeSpec) {
+async function opponentFor({ opponent, difficulty }: EpisodeSpec, temperature: number) {
   if (opponent === 'lua') {
     const level = difficulty ?? 'normal';
     if (
@@ -40,7 +40,7 @@ async function opponentFor({ opponent, difficulty }: EpisodeSpec) {
     return { opponent: await buildOpponent({ type: 'scripted', profile: opponent }) };
   const path = opponent === 'neural' ? difficulty : opponent.replace(/^neural:/, '');
   if (!path?.endsWith('.json')) throw Error('Unknown opponent');
-  return buildFrozenOpponent(inputPath(path));
+  return buildFrozenOpponent(inputPath(path), { temperature });
 }
 
 /** 同一进程共享只读战斗数据和快照池，各环境独立持有计分和循环状态。 */
@@ -57,6 +57,9 @@ async function main() {
       'observe-forced': { type: 'string' },
       snapshots: { type: 'string' },
       'snapshot-metadata': { type: 'boolean' },
+      'opponent-temperature': { type: 'string', default: '0.55' },
+      'opponent-paths': { type: 'string' },
+      'snapshot-category': { type: 'string' },
       'snapshot-sha256': { type: 'string' },
       'source-type': { type: 'string' },
       'deck-policy': { type: 'string' },
@@ -64,15 +67,25 @@ async function main() {
   });
   if (values['snapshot-metadata']) {
     if (!values.snapshots) throw Error('Missing snapshot path');
-    const { snapshots } = await readJson<{ snapshots: LegacyRow[] }>(values.snapshots);
-    process.stdout.write(
-      JSON.stringify(
-        snapshots.map((row, i) => ({
-          id: String(i),
-          sourceType: snapshotSource(row),
-        })),
-      ),
-    );
+    const { snapshots, targetChar } = await readJson<{
+      snapshots: LegacyRow[];
+      targetChar?: number;
+    }>(values.snapshots);
+    const characters: Record<string, number> = {};
+    for (const path of JSON.parse(values['opponent-paths'] ?? '[]') as string[]) {
+      const model = await readJson<{ recipe?: unknown; charId?: number }>(path);
+      const id = model.recipe ? 5 : (model.charId ?? 5);
+      if (!Number.isInteger(id) || id < 0 || id >= 20) throw Error('Invalid opponent character');
+      characters[path] = id;
+    }
+    const rows = snapshots.map((row, i) => ({
+      id: String(i),
+      sourceType: snapshotSource(row),
+      category: row.category,
+      targetChar: String(row.targetChar ?? targetChar ?? 5),
+      opponent: String(row.opponent),
+    }));
+    process.stdout.write(JSON.stringify({ rows, characters }));
     return;
   }
   const deckPolicy = values['deck-policy'];
@@ -87,6 +100,8 @@ async function main() {
     if (value !== '0' && value !== '1') throw Error('Expected 0 or 1');
     return value === '1';
   }
+  const temperature = Number(values['opponent-temperature']);
+  if (!Number.isFinite(temperature) || temperature < 0) throw Error('Invalid opponent temperature');
   const id = Number(values['worker-id']),
     gamma = Number(values.gamma),
     horizon = Number(values.horizon);
@@ -118,19 +133,26 @@ async function main() {
   const freshMatch = createTrainingSampler(deckPolicy);
   const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
-    const rival = await opponentFor(spec);
+    const rival = await opponentFor(spec, temperature);
     const { opponent } = rival;
     const neural = 'charId' in rival;
     const charId = neural ? rival.charId : 5;
-    const start = sample(spec.seed, spec.anchor, neural, charId);
-    // 在线课程独立抽取快照和对手。固定角色不匹配时保留抽中的对手，改用正常开局。
+    // 空索引表示课程明确选择新开局，指定索引必须按原池行号成功恢复。
     const { reset, characters, side } =
-      values['external-reset'] &&
-      start.reset.kind === 'snapshot' &&
-      (neural || spec.opponent === 'lua') &&
-      start.characters[1 - start.side] !== charId
+      spec.anchor == null
         ? freshMatch(spec.seed, null, neural, charId)
-        : start;
+        : sample(spec.seed, spec.anchor, neural, charId);
+    if (reset.kind === 'snapshot') {
+      const row = reset.pool.rows[reset.index];
+      if (
+        characters[side] !== 5 ||
+        (row.targetChar ?? 5) !== 5 ||
+        ((neural || spec.opponent === 'lua') && characters[1 - side] !== charId)
+      )
+        throw Error('Snapshot character mismatch');
+      if (values['snapshot-category'] && values['snapshot-category'] !== row.category)
+        throw Error('Snapshot category mismatch');
+    }
     const key = characters.join(',');
     if (!matches.has(key)) matches.set(key, loadMatchData(characters));
     const data = await matches.get(key)!;

@@ -1,15 +1,14 @@
-"""【ml/train/bc/ 行为克隆层】
-让策略学习示范中的宏动作及其延迟，按样本权重计算损失。
-按对局并行展开连续窗口，跨窗口传递记忆，监督只作用于有效决策。
-"""
+"""按均衡窗口训练行为克隆，按完整录像验证宏动作和延迟。"""
 
-from pathlib import Path
-from dataclasses import replace
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import torch
 from torch import Tensor
+from torch.nn.functional import cross_entropy
 
+from contracts import load_action_contract
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink
 from ml.datasets import BCDataset
@@ -17,42 +16,43 @@ from ml.networks import Policy
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
 
+from .health import write_health, write_report
 
-def _starts(data: BCDataset, reset_round: bool) -> Tensor:
-    """只按显式对局和回合坐标确定边界。"""
-    starts = (
-        data.episode_start.clone()
-        if data.episode_start is not None
-        else torch.zeros_like(data.macro, dtype=torch.bool)
-    )
-    if reset_round and data.round_index is not None:
-        starts[1:] |= data.round_index[1:] != data.round_index[:-1]
-    starts[0] = True
-    return starts
+_MACRO_NAMES = load_action_contract().macroNames
+_FIRST_ATTACK = _MACRO_NAMES.index("A")
+_LAST_ATTACK = _MACRO_NAMES.index("ACTIVATE_TOP_CARD")
 
 
-def _pack(data: BCDataset, indices: Tensor, ends: Tensor, device: torch.device) -> BCDataset:
-    """索引形状为 [批量, 时间]，短局右侧填充不参与监督。"""
-    pad = indices >= ends[:, None]
-    batch = data.select(indices.masked_fill(pad, 0), device)
-    pad = pad.to(device)
-    batch.weights.masked_fill_(pad, 0)
-    assert batch.episode_start is not None
-    batch.episode_start.masked_fill_(pad, False)
-    batch.forced = batch.forced_rows | pad
-    return batch
+@dataclass
+class _Evaluation:
+    """保留可跨窗口聚合的损失分子、分母，以及验证预测。"""
+
+    macro_nll: Tensor
+    macro_weight: Tensor
+    delay_nll: Tensor
+    delay_weight: Tensor
+    macro_prediction: Tensor
+    delay_prediction: Tensor
+    hidden: Tensor
+
+    def losses(self, delay_loss_weight: float) -> dict[str, Tensor]:
+        """分别归一化宏动作与多选延迟，再合并训练目标。"""
+        macro_loss = self.macro_nll / self.macro_weight.clamp_min(1e-30)
+        delay_loss = self.delay_nll / self.delay_weight.clamp_min(1e-30)
+        return {
+            "loss": macro_loss + delay_loss_weight * delay_loss,
+            "policy_loss": macro_loss,
+            "multi_delay_loss": delay_loss,
+        }
 
 
 def _evaluate(
-    model: Policy, batch: BCDataset, hidden: Tensor | None = None
-) -> tuple[Tensor, Tensor, Tensor]:
-    """整块投影和展开，只取监督行送入动作头，避免无效标签进入对数概率。"""
-    if batch.macro.ndim == 1:
-        starts = _starts(batch, model.encoder.semantics["resetOnRound"])
-        begin = starts.nonzero().flatten()
-        end = torch.cat((begin[1:], begin.new_tensor([len(batch)])))
-        indices = begin[:, None] + torch.arange(int((end - begin).max()), device=begin.device)
-        batch = _pack(replace(batch, episode_start=starts), indices, end, begin.device)
+    model: Policy,
+    batch: BCDataset,
+    hidden: Tensor | None = None,
+    recipe: Recipe | None = None,
+) -> _Evaluation:
+    """展开循环网络，只在监督行计算标签损失。"""
     if hidden is None:
         hidden = model.encoder.initial(len(batch))
     assert batch.episode_start is not None
@@ -72,104 +72,258 @@ def _evaluate(
         batch.macro_mask[valid] if batch.macro_mask is not None else None,
         batch.delay_mask[valid] if batch.delay_mask is not None else None,
     )
-    nll = -(out.log_prob(batch.delay[valid]) * batch.weights[valid]).sum()
-    correct = (out.macro_logits.argmax(-1) == macro).sum()
-    return nll, correct, state.detach()
+    weight = batch.weights[valid]
+    if recipe is not None:
+        if recipe.classWeights:
+            weight = weight * weight.new_tensor(recipe.classWeights)[macro]
+        if recipe.waitWeight != 1:
+            weight = weight * torch.where(macro == 0, recipe.waitWeight, 1.0)
+    multi = (~out.delay_logits.isneginf()).sum(-1) > 1
+    macro_nll = (cross_entropy(out.macro_logits, macro, reduction="none") * weight).sum()
+    delay_nll = (
+        cross_entropy(out.delay_logits[multi], batch.delay[valid][multi], reduction="none")
+        * weight[multi]
+    ).sum()
+    return _Evaluation(
+        macro_nll,
+        weight.sum(),
+        delay_nll,
+        weight[multi].sum(),
+        out.macro_logits.argmax(-1),
+        out.delay_logits.argmax(-1),
+        state.detach(),
+    )
 
 
-def bc_loss(model: Policy, batch: BCDataset) -> Tensor:
-    """按样本权重平均监督决策的联合负对数概率。"""
-    loss, _, _ = _evaluate(model, batch)
-    return loss / batch.weights[batch.supervised].sum().clamp_min(1e-30)
+def bc_loss(model: Policy, batch: BCDataset, delay_loss_weight: float = 0.5) -> Tensor:
+    """在连续示范上分别平均宏动作损失和多选延迟损失。"""
+    if batch.macro.ndim == 1:
+        data, begin, end = batch.sequence_bounds(model.encoder.semantics["resetOnRound"])
+        batch = data.pack_window(begin, end, int((end - begin).max()), begin.device)
+    return _evaluate(model, batch).losses(delay_loss_weight)["loss"]
+
+
+def _check_dataset(dataset: BCDataset, recipe: Recipe) -> None:
+    """校验示范与配方的动作、布局和监督约定。"""
+    if dataset.macro_mode != "youmu":
+        raise ValueError("Expected youmu BC macroMode")
+    if dataset.block_ids is not None and dataset.block_ids != recipe.blockIds:
+        raise ValueError("Dataset layout mismatch")
+    if not dataset.supervised.any():
+        raise ValueError("No valid labels")
 
 
 def windows(
     dataset: BCDataset, run: TrainingRun, cycle: int = 0, resume_at: int = 0
 ) -> Iterator[BCDataset]:
-    """按局打乱，每组并行读取连续的时间块，保留无监督的上下文。"""
-    r = run.recipe
-    if dataset.macro_mode != "youmu":
-        raise ValueError("Expected youmu BC macroMode")
-    if dataset.block_ids is not None and dataset.block_ids != r.blockIds:
-        raise ValueError("Dataset layout mismatch")
-    if not dataset.supervised.any():
-        raise ValueError("No valid labels")
-    starts = _starts(dataset, r.recurrentSemantics["resetOnRound"])
-    dataset = replace(dataset, episode_start=starts)
-    begin = starts.nonzero().flatten()
-    ends = torch.cat((begin[1:], begin.new_tensor([len(dataset)])))
-    generator = torch.Generator().manual_seed(r.seed + cycle)
-    order = torch.randperm(len(begin), generator=generator)
-    lane_count = max(1, r.batchSize // 16)
-    for i in range(0, len(order), lane_count):
-        lanes = order[i : i + lane_count]
-        first, last = begin[lanes], ends[lanes]
+    """每轮用确定性的乱序批次覆盖所有监督行。"""
+    recipe = run.recipe
+    _check_dataset(dataset, recipe)
+    return dataset.balanced_windows(
+        lanes=recipe.bcLanes,
+        steps=recipe.bcWindowSteps,
+        seed=recipe.seed + cycle,
+        reset_round=recipe.recurrentSemantics["resetOnRound"],
+        device=run.device,
+        resume_at=resume_at,
+    )
+
+
+def _validation_windows(dataset: BCDataset, run: TrainingRun) -> Iterator[tuple[BCDataset, bool]]:
+    """相近长度的录像并行验证，每条录像的记忆从头保留到末尾。"""
+    recipe = run.recipe
+    data, begin, end = dataset.sequence_bounds(recipe.recurrentSemantics["resetOnRound"])
+    order = (end - begin).argsort(descending=True)
+    for base in range(0, len(order), recipe.bcLanes):
+        lanes = order[base : base + recipe.bcLanes]
+        first, last = begin[lanes], end[lanes]
         length = int((last - first).max())
-        width = max(1, r.batchSize // len(lanes))
-        count = (length + width - 1) // width
-        if resume_at >= count:
-            resume_at -= count
-            continue
-        for offset in range(resume_at * width, length, width):
-            steps = torch.arange(offset, min(offset + width, length), device=begin.device)
-            yield _pack(dataset, first[:, None] + steps, last, run.device)
-        resume_at = 0
+        for offset in range(0, length, recipe.bcWindowSteps):
+            width = min(recipe.bcWindowSteps, length - offset)
+            yield data.pack_window(first + offset, last, width, run.device), offset == 0
+
+
+def _attacks(macro: Tensor) -> Tensor:
+    """识别普通攻击、射击、必杀技与主动用卡。"""
+    return (macro >= _FIRST_ATTACK) & (macro <= _LAST_ATTACK)
+
+
+def _enemy_projectiles(model: Policy, batch: BCDataset, valid: Tensor) -> Tensor | None:
+    """按契约找出有效且归属对手的弹幕槽。"""
+    layout = model.encoder.layout
+    if "projectiles" not in layout.block_ids:
+        return None
+    index = layout.block_ids.index("projectiles")
+    mask = layout.dense_dim + sum(n for _, _, n in layout.entries[:index])
+    offset = sum(t * (n or 1) for _, t, n in layout.entries[:index])
+    _, token_width, slots = layout.entries[index]
+    present = batch.dense[valid][:, mask : mask + slots] > 0
+    owners = batch.tokens[valid][:, offset : offset + slots * token_width : token_width]
+    return (present & (owners == 1)).any(-1)
 
 
 @torch.no_grad()
 def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
-    """按全验证集的监督权重汇总损失，宏准确率按决策数统计。"""
+    """汇总完整验证集的预测，延迟召回率以示范宏动作作为条件。"""
+    _check_dataset(dataset, run.recipe)
     run.model.eval()
+    keys = (
+        "macro_nll",
+        "macro_weight",
+        "delay_nll",
+        "delay_weight",
+        "hits",
+        "count",
+        "attack_tp",
+        "attack_support",
+        "attack_predicted",
+        "nonzero_tp",
+        "nonzero_support",
+        "proj_attacks",
+        "proj_support",
+        "noproj_attacks",
+        "noproj_support",
+    )
+    totals = torch.zeros(len(keys), dtype=torch.float64, device=run.device)
     state = None
-    totals = torch.zeros(4, device=run.device)
-    for batch in windows(dataset, run):
-        if state is not None and len(state) != len(batch):
-            state = None
-        nll, correct, state = _evaluate(run.model, batch, state)
+    for batch, first in _validation_windows(dataset, run):
+        result = _evaluate(run.model, batch, None if first else state)
+        state = result.hidden
         valid = batch.supervised
-        totals += torch.stack((nll, batch.weights[valid].sum(), correct, valid.sum()))
-    loss, weight, hits, count = totals.tolist()
-    return {"val_loss": loss / weight, "val_macro_acc": hits / count}
+        macro = batch.macro[valid]
+        attack = _attacks(macro)
+        predicted = _attacks(result.macro_prediction)
+        nonzero = batch.delay[valid] != 0
+        values = [
+            result.macro_nll,
+            result.macro_weight,
+            result.delay_nll,
+            result.delay_weight,
+            (result.macro_prediction == macro).sum(),
+            valid.sum(),
+            (attack & predicted).sum(),
+            attack.sum(),
+            predicted.sum(),
+            (nonzero & (result.delay_prediction != 0)).sum(),
+            nonzero.sum(),
+        ]
+        projectiles = _enemy_projectiles(run.model, batch, valid)
+        if projectiles is not None:
+            values += [
+                (projectiles & predicted).sum(),
+                projectiles.sum(),
+                (~projectiles & predicted).sum(),
+                (~projectiles).sum(),
+            ]
+        totals[: len(values)] += torch.stack(values)
+    stats = dict(zip(keys, totals.tolist()))
+
+    def divide(num: float, denom: float) -> float:
+        return num / denom if denom else 0.0
+
+    proj_attack_rate = divide(stats["proj_attacks"], stats["proj_support"])
+    noproj_attack_rate = divide(stats["noproj_attacks"], stats["noproj_support"])
+    return {
+        "val_loss": divide(stats["macro_nll"], stats["macro_weight"])
+        + run.recipe.delayLossWeight * divide(stats["delay_nll"], stats["delay_weight"]),
+        "val_macro_acc": divide(stats["hits"], stats["count"]),
+        "val_attack_f1": divide(
+            2 * stats["attack_tp"], stats["attack_support"] + stats["attack_predicted"]
+        ),
+        "val_attack_recall": divide(stats["attack_tp"], stats["attack_support"]),
+        "val_attack_precision": divide(stats["attack_tp"], stats["attack_predicted"]),
+        "val_nonzero_delay_recall": divide(stats["nonzero_tp"], stats["nonzero_support"]),
+        "val_proj_attack_rate": proj_attack_rate,
+        "val_noproj_attack_rate": noproj_attack_rate,
+        "projectile_vs_noproj_attack_ratio": divide(proj_attack_rate, noproj_attack_rate),
+        "val_attack_support": stats["attack_support"],
+        "val_nonzero_delay_support": stats["nonzero_support"],
+        "val_proj_support": stats["proj_support"],
+        "val_noproj_support": stats["noproj_support"],
+    }
+
+
+def selection_score(metrics: dict[str, float]) -> float:
+    """有攻击标签时兼顾宏准确率和攻击 F1，否则使用宏准确率。"""
+    accuracy = metrics["val_macro_acc"]
+    return (accuracy + metrics["val_attack_f1"]) / 2 if metrics["val_attack_support"] else accuracy
 
 
 def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = None) -> Policy:
-    """跨块传递截断梯度后的记忆，同一块的各轮更新从相同记忆出发。"""
+    """从训练集估计数值统计，更新循环窗口并验证候选检查点。"""
+    _check_dataset(dataset, run.recipe)
+    if run.step == 0:
+        run.model.encoder.fit_dense(dataset.dense)
     end = run.step + run.recipe.updates
     cycle = offset = 0
-    state = None
     if run.sequence_cursor is not None:
-        cycle, offset, carry = run.sequence_cursor
-        state = carry.to(run.device)
+        cycle, offset, _ = run.sequence_cursor
+    folder = run.writer.run_dir
+    last_validation: dict[str, float] | None = None
+    has_validation = val is not None and bool(val.supervised.any())
+
+    def report_validation() -> None:
+        write_report(
+            folder / "validation.json",
+            {
+                "schemaVersion": 1,
+                "step": run.step,
+                "min_batch_supervised_rows": run.min_batch_supervised_rows,
+                **(last_validation or {}),
+                "best": run.best_validation,
+            },
+        )
+
     while run.step < end:
         for index, batch in enumerate(windows(dataset, run, cycle, offset), offset):
-            if state is not None and len(state) != len(batch):
-                state = None
-            valid = batch.supervised
-            if not valid.any():
-                with torch.no_grad():
-                    _, _, state = _evaluate(run.model, batch, state)
-                continue
-            initial = state
-            weight = batch.weights[valid].sum()
+            count = int(batch.supervised.sum())
+            previous_min = run.min_batch_supervised_rows
+            run.min_batch_supervised_rows = (
+                count if previous_min is None else min(previous_min, count)
+            )
+            run.sequence_cursor = (cycle, index + 1, torch.empty(0))
 
-            def objective() -> Tensor:
-                nonlocal state
-                nll, _, state = _evaluate(run.model, batch, initial)
-                run.sequence_cursor = (cycle, index + 1, state.clone())
-                return nll / weight
+            def objective() -> dict[str, Tensor]:
+                return _evaluate(run.model, batch, recipe=run.recipe).losses(
+                    run.recipe.delayLossWeight
+                )
 
-            evaluate = None
-            if val is not None and (
-                run.step + 1 == end or (run.step + 1) % run.recipe.saveEvery == 0
-            ):
-                evaluate = lambda: validate(run, val)
+            def evaluate() -> dict[str, float]:
+                nonlocal last_validation
+                assert run.min_batch_supervised_rows is not None
+                metrics = {
+                    "batch_supervised_rows": float(count),
+                    "min_batch_supervised_rows": float(run.min_batch_supervised_rows),
+                }
+                if (
+                    has_validation
+                    and val is not None
+                    and (run.step == end or run.step % run.recipe.saveEvery == 0)
+                ):
+                    last_validation = validate(run, val)
+                    score = selection_score(last_validation)
+                    metrics.update(last_validation, val_selection_score=score)
+                    if score > run.best_score:
+                        run.best_score = score
+                        run.best_validation = {
+                            **last_validation,
+                            "checkpoint_step": float(run.step),
+                            "val_selection_score": score,
+                        }
+                        run.save_best()
+                    report_validation()
+                return metrics
+
             run.update(objective, epochs=run.recipe.epochs, evaluate=evaluate)
             if run.step == end:
                 break
         cycle += 1
         offset = 0
-        state = None
-    return run.finish()
+    model = run.finish()
+    if last_validation is None:
+        report_validation()
+    write_health(folder, run.best_validation, run.min_batch_supervised_rows or 0)
+    return model
 
 
 def train(

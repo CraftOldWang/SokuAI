@@ -1,0 +1,77 @@
+"""生成 BC 就绪报告，缺少验证分组时明确标记检查失败。"""
+
+import json
+import math
+from collections.abc import Mapping
+from pathlib import Path
+
+
+def write_report(path: Path, report: Mapping[str, object]) -> None:
+    """以临时文件替换报告，避免看板读取到半份内容。"""
+    pending = path.with_suffix(".json.tmp")
+    pending.write_text(json.dumps(dict(report), allow_nan=False, indent=2) + "\n", "utf8")
+    pending.replace(path)
+
+
+def write_health(
+    run_dir: Path,
+    validation: Mapping[str, float] | None,
+    min_batch_rows: int,
+) -> dict[str, object]:
+    """检查已选检查点及训练批次的指标，并记录阈值与样本覆盖。"""
+    metrics = validation or {}
+    checks: dict[str, dict[str, object]] = {}
+
+    def check(
+        key: str,
+        minimum: float,
+        *,
+        maximum: float | None = None,
+        supported: bool = True,
+        value: float | None = None,
+    ) -> None:
+        measured = metrics.get(key) if value is None else value
+        finite = measured is not None and math.isfinite(measured)
+        passed = (
+            supported
+            and measured is not None
+            and finite
+            and measured >= minimum
+            and (maximum is None or measured <= maximum)
+        )
+        result: dict[str, object] = {
+            "passed": passed,
+            "value": measured if supported and finite else None,
+            "min": minimum,
+        }
+        if maximum is not None:
+            result["max"] = maximum
+        if not supported or not finite:
+            result["reason"] = "missing validation coverage"
+        checks[key] = result
+
+    attacks = metrics.get("val_attack_support", 0) > 0
+    check("val_attack_f1", 0.35, supported=attacks)
+    check("val_attack_recall", 0.35, supported=attacks)
+    check(
+        "val_nonzero_delay_recall", 0.15, supported=metrics.get("val_nonzero_delay_support", 0) > 0
+    )
+    check(
+        "projectile_vs_noproj_attack_ratio",
+        0.5,
+        maximum=2.0,
+        supported=(
+            metrics.get("val_proj_support", 0) > 0
+            and metrics.get("val_noproj_support", 0) > 0
+            and metrics.get("val_noproj_attack_rate", 0) > 0
+        ),
+    )
+    check("min_batch_supervised_rows", 64, value=min_batch_rows)
+    report: dict[str, object] = {
+        "schemaVersion": 1,
+        "passed": all(result["passed"] for result in checks.values()),
+        "checkpointStep": metrics.get("checkpoint_step"),
+        "checks": checks,
+    }
+    write_report(run_dir / "bc_health.json", report)
+    return report

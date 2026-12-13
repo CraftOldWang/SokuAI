@@ -1,3 +1,4 @@
+/** 重放训练录像并导出模型输入、经验证的宏标签、逐列健康统计。 */
 import type { PlayerState, Side, BattleState } from '../../battle/types.ts';
 import type { LabelOptions } from '../../macro/replay/labeler.ts';
 import type { ReplayArgs, Selection } from './replay-io.ts';
@@ -15,6 +16,7 @@ type EpisodeRow = {
   outOfRange: number;
 };
 type Stats = ReturnType<typeof stats>;
+type ExportSelection = Selection & { reachabilitySample: boolean };
 import { createLayout, FeatureWriter } from '../../features/index.ts';
 import { modelFingerprints } from '../../contracts/index.ts';
 const defaultBlocks = 'self,environment,actions,cards,projectiles,myon,macro-context';
@@ -28,7 +30,9 @@ import {
   forcedSpan,
   flightDirection,
   flightMacro,
+  createReplayReachability,
 } from '../../macro/replay/labeler.ts';
+import { writeDatasetHealth } from './health.ts';
 import { selectMacroReplays } from './replay-sets.ts';
 import * as generic from '../../features/generic.ts';
 import { spawn } from 'node:child_process';
@@ -67,6 +71,7 @@ const {
   createCancelClock,
   createMacroExecutor,
   DEFAULT_HOLD_CADENCE,
+  BASIC_HOLD_CADENCE,
   DELAY_BUCKETS,
   MACRO_COUNT,
   MACRO_EXTRA_DIM,
@@ -217,6 +222,7 @@ function stats() {
     forcedSteps: 0,
     forcedFrames: 0,
     splitHolds: 0,
+    reachability: { attacks: 0, missed: 0, afterBasic: 0, missedAfterBasic: 0 },
     missedPairs: {} as Record<string, number>,
     failures: {} as Record<string, number>,
     macroCounts: Array<number>(MACRO_COUNT).fill(0),
@@ -263,6 +269,9 @@ function addStats(to: Stats, from: Stats) {
     } else if (k === 'cancelDelays') {
       for (const [name, counts] of Object.entries(from.cancelDelays))
         counts.forEach((n, i) => (to.cancelDelays[name][i] += n));
+    } else if (k === 'reachability') {
+      for (const key of Object.keys(from.reachability) as (keyof Stats['reachability'])[])
+        to.reachability[key] += from.reachability[key];
     } else if (k === 'delayCounts' || k === 'macroCounts')
       from[k].forEach((n, i) => (to[k][i] += n));
     else if (k === 'failures' || k === 'missedPairs')
@@ -376,7 +385,7 @@ async function worker(
     throw new Error('Macro card export requires little-endian typed arrays');
   const masksFor = genericMode ? generic.extractMacroMasks : extractMacroMasks;
   const featuresFor = genericMode ? generic.extractMacroExtraFeatures : extractMacroExtraFeatures;
-  const items: Selection[] = JSON.parse(await readFile(inputPath(manifestPath), 'utf8'));
+  const items: ExportSelection[] = JSON.parse(await readFile(inputPath(manifestPath), 'utf8'));
   const summary = stats(),
     episodes: EpisodeRow[] = [];
   const data = genericMode
@@ -441,6 +450,10 @@ async function worker(
         }
         const clock = createCancelClock();
         const tape = tapeFor(state, replay, data, side, actionable, maskOptions);
+        // 抽取完整回放的所有视角，保留攻击之前的连续执行状态。
+        const reachability = item.reachabilitySample
+          ? createReplayReachability(maskOptions.executor({ ...maskOptions, side }))
+          : undefined;
         const episode = {
           start: summary.steps,
           length: 0,
@@ -465,7 +478,8 @@ async function worker(
             ? { macro: 0, bucket: 0, command: false, ...forcedSpan(tape, side, hasChoice) }
             : inverse(tape, side, data, masks, actionable);
           const { valid, cancel, multiple, flags, target } = encodeMacroStep(label, masks);
-          self.set(extractSelfFeaturesV2(state, side));
+          reachability?.inspect(tape, label);
+          self.set(extractSelfFeaturesV2(state, side, data));
           self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
           const env = macroEnvFeatures(state, side, envDim, data);
           if (!self.every(Number.isFinite) || !env.every(Number.isFinite))
@@ -539,6 +553,9 @@ async function worker(
           state = tape.get(label.dt)!.state;
           tape.consume(label.dt);
         } while (!tape.end(state));
+        if (reachability)
+          for (const key of Object.keys(reachability.counts) as (keyof Stats['reachability'])[])
+            summary.reachability[key] += reachability.counts[key];
         episodes.push(episode);
       }
     }
@@ -807,9 +824,15 @@ export async function main(argv: string[]) {
     throw new Error('Unsafe shard directory');
   try {
     // 按回放轮流分片，同一录像的合格视角留在同一分片；全部 worker 成功后才开始合并。
-    const groups = Array.from({ length: count }, (): Selection[] => []);
+    const groups = Array.from({ length: count }, (): ExportSelection[] => []);
+    const sampleStride = Math.max(1, Math.ceil(selected.length / 32));
     selected.forEach((entry, i) => {
-      groups[i % count].push(...perspectives([entry], args.playerFilter));
+      groups[i % count].push(
+        ...perspectives([entry], args.playerFilter).map((side) => ({
+          ...side,
+          reachabilitySample: i % sampleStride === 0,
+        })),
+      );
     });
     const shards = await Promise.allSettled(
       groups.map(async (entries, i) => {
@@ -876,6 +899,7 @@ export async function main(argv: string[]) {
       macroNames: MACRO_NAMES,
       delayBuckets: DELAY_BUCKETS,
       holdCadence: DEFAULT_HOLD_CADENCE,
+      basicHoldCadence: BASIC_HOLD_CADENCE,
       ...(args.schema !== 'v1' ? { cardOnlyCadence: CARD_ONLY_CADENCE } : {}),
       forcedFlag: 8,
       targetEncoding: 'macro=low-byte, delay-index=high-byte',
@@ -916,6 +940,11 @@ export async function main(argv: string[]) {
       }
     }
     await writeFile(resolve(outDir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
+    const health = await writeDatasetHealth(outDir, obsLayout, total.steps, total.reachability, {
+      self: meta.selfDim,
+      env: meta.envDim,
+    });
+    console.log(`Dataset health ${health.passed ? 'passed' : 'failed'} (health.json)`);
     console.log(
       `Exported ${total.steps} decisions (${total.valid} valid) over ${total.frames} fighting frames in ${elapsedMs / 1000}s`,
     );

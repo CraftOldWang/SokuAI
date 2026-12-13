@@ -11,6 +11,7 @@ import type {
   BattleObject,
 } from '../../battle/types.ts';
 import type { FeatureBlock } from '../types.ts';
+import { boundFeature } from './range.ts';
 import { readActorInt16 as short } from '../../battle/queries/index.ts';
 import {
   persistentMyon,
@@ -36,12 +37,12 @@ export function writeMyonFeatures(
     q = state.players[1 - side],
     m = persistentMyon(state, side);
   const relative = (obj: BattleObject, ref: PlayerState) => [
-    ((obj.positionX - ref.positionX) * p.direction) / 1280,
-    (obj.positionY - ref.positionY) / 600,
+    boundFeature(((obj.positionX - ref.positionX) * p.direction) / 1280),
+    boundFeature((obj.positionY - ref.positionY) / 600),
   ];
   const velocity = (obj: BattleObject) => [
-    (obj.speedX * obj.direction * p.direction) / 20,
-    obj.speedY / 20,
+    boundFeature((obj.speedX * obj.direction * p.direction) / 20),
+    boundFeature(obj.speedY / 20),
   ];
   if (m) {
     const s = m.sequenceId;
@@ -57,8 +58,8 @@ export function writeMyonFeatures(
         +(s === 5),
         +[8, 9, 10].includes(s),
         +(s === 6),
-        m.currentFrame / 90,
-        myonBusyFrames(state, side, data) / 90,
+        boundFeature(m.currentFrame / 90, 0, 2),
+        boundFeature(myonBusyFrames(state, side, data) / 90, 0, 2),
       ],
       at,
     );
@@ -66,14 +67,14 @@ export function writeMyonFeatures(
   out[at + 15] = +!!p.mem[2257];
   out[at + 16] = +!!short(p, 2258);
   const shots = coverShots(state, side);
-  out[at + 17] = shots.length / 4;
+  out[at + 17] = boundFeature(shots.length / 4, 0);
   if (shots.length) {
     const dist = (o: BattleObject) =>
       Math.hypot(o.positionX - q.positionX, o.positionY - q.positionY);
     const nearest = shots.reduce((a, b) => (dist(a) <= dist(b) ? a : b));
     out.set([...relative(nearest, q), ...velocity(nearest)], at + 18);
   }
-  out[at + 22] = cancelContactAge / 30;
+  out[at + 22] = boundFeature(cancelContactAge / 30, 0);
 }
 
 /** 从 offset 起写分身是否开启、剩余时间和相关标志。 */

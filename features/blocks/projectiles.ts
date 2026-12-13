@@ -1,30 +1,34 @@
 /**
  * 【features/ 观测编码层】将仍有碰撞次数的场上物件填入固定槽位。
- * 按引擎顺序优先写敌方物件，模型用有效位过滤未填满的槽。
+ * 敌我分别预留槽位，按引擎顺序取样，并从观察者视角编码相对运动。
  */
 
 import type { FeatureBlock } from '../types.ts';
 import { listActiveObjects } from '../../battle/queries/index.ts';
+import { boundFeature } from './range.ts';
 
-// Stable engine order within each seat, opposing projectiles first. Coordinates
-// are world coordinates and ownerSide is the absolute seat, including P1 = 0.
-/** 坐标使用世界坐标，所属方存绝对席位，P1 为零。 */
+const ENEMY_SLOTS = 12;
+
+/** 以场地尺度和常见移动速度归一化，敌方编号为一，己方为二。 */
 export const projectiles: FeatureBlock = {
   id: 'projectiles',
-  /** 按敌方优先顺序填充有效物件，槽位用尽后停止。 */
+  /** 前十二槽留给敌方，末四槽留给己方，空槽保持零。 */
   write({ state, side }, { dense, tokens, validityMask }) {
-    let slot = 0;
-    for (let seat = 0; seat < 2; seat++) {
-      const owner = seat === 0 ? 1 - side : side;
+    const self = state.players[side];
+    const facing = self.direction === -1 ? -1 : 1;
+    for (const friendly of [false, true]) {
+      const owner = friendly ? side : 1 - side;
+      let slot = friendly ? ENEMY_SLOTS : 0;
+      const end = friendly ? validityMask.length : ENEMY_SLOTS;
       for (const obj of listActiveObjects(state.objectManagers[owner])) {
-        if (slot === validityMask.length) return;
+        if (slot === end) break;
         if (!obj || obj.actionId === 899 || obj.collisionLimit <= 0) continue;
         const at = slot * 4;
-        dense[at] = obj.positionX;
-        dense[at + 1] = obj.positionY;
-        dense[at + 2] = obj.speedX * obj.direction;
-        dense[at + 3] = obj.speedY;
-        tokens[slot] = owner;
+        dense[at] = boundFeature(((obj.positionX - self.positionX) * facing) / 1280);
+        dense[at + 1] = boundFeature((obj.positionY - self.positionY) / 600);
+        dense[at + 2] = boundFeature((obj.speedX * obj.direction * facing - self.speedX) / 20);
+        dense[at + 3] = boundFeature((obj.speedY - self.speedY) / 20);
+        tokens[slot] = friendly ? 2 : 1;
         validityMask[slot++] = 1;
       }
     }

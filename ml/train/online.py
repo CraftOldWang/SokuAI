@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ml.networks import Policy, export_weights
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
+from ml.rollout.transitions import TransitionBatch
 from ml.sampling import EpisodeSpec
 
 from .curricula import BalancedCurriculum
@@ -22,21 +23,41 @@ def online_curriculum(
     recipe: Recipe, creationflags: int = 0
 ) -> tuple[BalancedCurriculum, list[str]]:
     """由场景层解析旧版来源标签。课程与 worker 共用原池行号，避免过滤后错位。"""
-    args = ["--deck-policy", recipe.deckPolicy]
+    args = [
+        "--deck-policy",
+        recipe.deckPolicy,
+        "--opponent-temperature",
+        str(recipe.opponentTemperature),
+    ]
     rows: list[dict[str, str]] = []
+    characters: dict[str, int] = {}
     if recipe.snapshotPoolPath:
         args.extend(["--snapshots", recipe.snapshotPoolPath, "--source-type", recipe.sourceType])
         if recipe.snapshotPoolSha256:
             args.extend(["--snapshot-sha256", recipe.snapshotPoolSha256])
-        rows = json.loads(
+        if recipe.snapshotCategory:
+            args.extend(["--snapshot-category", recipe.snapshotCategory])
+        paths = [
+            *recipe.frozenOpponents,
+            *(k.removeprefix("neural:") for k in recipe.opponentMix if k.endswith(".json")),
+        ]
+        metadata = json.loads(
             subprocess.check_output(
-                ["node", str(WORKER_SCRIPT), "--snapshot-metadata", *args],
+                [
+                    "node",
+                    str(WORKER_SCRIPT),
+                    "--snapshot-metadata",
+                    "--opponent-paths",
+                    json.dumps(paths),
+                    *args,
+                ],
                 creationflags=creationflags,
             )
         )
+        rows, characters = metadata["rows"], metadata["characters"]
         if not rows:
             raise ValueError("Empty training pool")
-    return BalancedCurriculum(recipe, rows), args
+    return BalancedCurriculum(recipe, rows, characters), args
 
 
 def train_online(run: TrainingRun, creationflags: int) -> Policy:
@@ -52,15 +73,19 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
 
     def sample() -> EpisodeSpec:
         spec = curriculum.schedule(1).take(1)[0]
-        if spec.opponent in ("selfplay", "neural", "frozen"):
-            if r.frozenOpponents:
-                path = Path(curriculum.rng.choice(r.frozenOpponents))
-            elif spec.opponent == "selfplay":
-                path = actor
-            else:
-                raise ValueError("Expected frozenOpponents for neural opponents")
-            return replace(spec, opponent="neural:" + str(path.resolve()))
+        if spec.opponent == "selfplay":
+            return replace(spec, opponent="neural:" + str(actor.resolve()))
+        if spec.opponent in ("neural", "frozen"):
+            raise ValueError("Expected frozenOpponents for neural opponents")
         return spec
+
+    def reported(batch: TransitionBatch) -> TransitionBatch:
+        """只有重置、采集均成功后才记入累计快照统计。"""
+        metrics = curriculum.snapshots.metrics()
+        batch.metrics.update(metrics)
+        for key, value in metrics.items():
+            run.sink.observe("rollout." + key, value)
+        return batch
 
     with SubprocessWorkerPool(
         r.workers,
@@ -84,11 +109,13 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
                 refill=sample,
             )
             for _ in range(r.updates):
-                ppo.optimize(run, collector.collect(r.stepsPerUpdate), r.epochs)
+                ppo.optimize(run, reported(collector.collect(r.stepsPerUpdate)), r.epochs)
         else:
             grouped = GroupedRolloutCollector(run.model, None, r.gamma, r.groupSize, sink=run.sink)
             for _ in range(r.updates):
                 anchors = [sample() for _ in range(count // r.groupSize)]
                 shards = pool.reset([spec for spec in anchors for _ in range(r.groupSize)])
-                grpo.optimize(run, grouped.collect_shards(shards, r.stepsPerUpdate), r.epochs)
+                grpo.optimize(
+                    run, reported(grouped.collect_shards(shards, r.stepsPerUpdate)), r.epochs
+                )
     return run.finish()

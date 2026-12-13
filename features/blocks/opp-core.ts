@@ -4,10 +4,17 @@
  */
 
 import type { FeatureBlock } from '../types.ts';
-import type { BattleState, Side } from '../../battle/types.ts';
+import type { BattleData, BattleState, Side } from '../../battle/types.ts';
+import { isOnGround } from '../../battle/queries/index.ts';
+import { boundFeature } from './range.ts';
 
 /** side 指观察者，将对手相对位置、运动和战斗状态写入 out。 */
-export function writeOpponent(state: BattleState, side: Side, out: Float32Array) {
+export function writeOpponent(
+  state: BattleState,
+  side: Side,
+  out: Float32Array,
+  data?: BattleData,
+) {
   const self = state.players[side];
   const opp = state.players[1 - side];
   const dir = self.direction === -1 ? -1 : 1;
@@ -17,13 +24,13 @@ export function writeOpponent(state: BattleState, side: Side, out: Float32Array)
   out[1] = (opp.positionY - self.positionY) / 600;
   out[2] = (opp.speedX * dir) / 20;
   out[3] = opp.speedY / 20;
-  out[4] = opp.airborne ? 1 : 0;
+  out[4] = +(data ? !isOnGround({ state, data }, opp) : opp.positionY > 0);
   out[5] = oppDir * dir;
   out[6] = opp.hp / 10000;
   out[7] = opp.spirit / 1000;
   out[8] = opp.hitstop / 20;
   out[9] = opp.comboCount / 20;
-  out[10] = opp.untech / 60;
+  out[10] = boundFeature(opp.untech / 60, 0, 2);
   out[11] = opp.poseFrame / 30;
   out[12] = opp.currentFrame / 60;
 
@@ -34,8 +41,8 @@ export function writeOpponent(state: BattleState, side: Side, out: Float32Array)
 export const oppCore: FeatureBlock = {
   id: 'environment',
   /** 写入对手相对状态、天气和角色独热编码。 */
-  write({ state, side }, { dense }) {
-    writeOpponent(state, side, dense);
+  write({ state, side, data }, { dense }) {
+    writeOpponent(state, side, dense, data);
     const opp = state.players[1 - side];
     dense[13] = opp.maxSpirit / 1000;
     // One-hot opponent identity follows the relative motion and weather fields.

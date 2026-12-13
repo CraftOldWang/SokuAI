@@ -19,6 +19,7 @@ import {
 import { MATCH_PHASE } from '../battle/constants/common.ts';
 import { writeSelfFeatures as writeSelfCore, sequenceProgress } from './blocks/self-core.ts';
 import { writeOpponent } from './blocks/opp-core.ts';
+import { boundDense } from './blocks/range.ts';
 export { canScheduleCardCycle, canCycleCardNow } from '../macro/mechanics/cards.ts';
 import { HAND_SLOTS, MACRO_V4_CARD_DIM } from './blocks/cards.ts';
 export {
@@ -111,31 +112,37 @@ export function decodeEgoAction(dir9: number, buttons6: number, direction: 1 | -
   return fromEgoWord(egoWord, direction);
 }
 
-function writeSelfFeatures(self: PlayerState, out: Float32Array) {
-  writeSelfCore(self, out);
+function writeSelfFeatures(state: BattleState, side: Side, out: Float32Array, data?: BattleData) {
+  const self = state.players[side];
+  writeSelfCore(self, out, data ? !onGround({ state, data }, self) : self.positionY > 0);
   const cards = self.hand?.cards ?? [];
   out[17] = cards.length / 5;
   out[18] = (cards[0]?.cost ?? 0) / 5;
 }
 
 /** 编码旧版本方状态，prevEgoWord 应传上一帧已转成相对方向的按键。 */
-export function extractSelfFeatures(state: BattleState, side: Side, prevEgoWord = 0) {
+export function extractSelfFeatures(
+  state: BattleState,
+  side: Side,
+  prevEgoWord = 0,
+  data?: BattleData,
+) {
   const out = new Float32Array(SELF_DIM);
-  writeSelfFeatures(state.players[side], out);
+  writeSelfFeatures(state, side, out, data);
   for (let bit = 0; bit < 10; bit++) {
     out[19 + bit] = (prevEgoWord & (1 << bit)) !== 0 ? 1 : 0;
   }
-  return out;
+  return boundDense(out);
 }
 
 /** 按本方席位编码旧版对手、天气与场上物件信息。 */
-export function extractEnvFeatures(state: BattleState, side: Side) {
+export function extractEnvFeatures(state: BattleState, side: Side, data?: BattleData) {
   const self = state.players[side];
   const opp = state.players[1 - side];
   const dir = self.direction === -1 ? -1 : 1;
 
   const out = new Float32Array(ENV_DIM);
-  writeOpponent(state, side, out);
+  writeOpponent(state, side, out, data);
   out[13] = (opp.hand?.cards?.length ?? 0) / 5;
 
   const projectiles = [];
@@ -160,7 +167,7 @@ export function extractEnvFeatures(state: BattleState, side: Side) {
     out[base + 3] = (o.speedX * dir) / 20;
     out[base + 4] = o.speedY / 20;
   }
-  return out;
+  return boundDense(out);
 }
 
 /** 按本方、对方顺序返回招式 actionId，招内动画分支另由 sequenceId 表示。 */
@@ -264,13 +271,6 @@ export function extractButtonSupervisionMaskV2(state: BattleState, side: Side) {
   return mask;
 }
 
-function finiteFeatures(out: Float32Array) {
-  for (let i = 0; i < out.length; i++) {
-    if (!Number.isFinite(out[i])) out[i] = 0;
-  }
-  return out;
-}
-
 function writeHandAndCombat(out: Float32Array, offset: number, player: PlayerState) {
   const cards = player.hand?.cards ?? [];
   for (let slot = 0; slot < 5; slot++) {
@@ -307,18 +307,23 @@ function topCardUsableV2(player: PlayerState, state: BattleState) {
 }
 
 /** 为当前本方分配并填充独立的第二版观测向量。 */
-export function extractSelfFeaturesV2(state: BattleState, side: Side) {
-  return writeSelfFeaturesV2(state, side, new Float32Array(SELF_DIM_V2));
+export function extractSelfFeaturesV2(state: BattleState, side: Side, data?: BattleData) {
+  return writeSelfFeaturesV2(state, side, new Float32Array(SELF_DIM_V2), data);
 }
 
 // self[0–18] 为运动、资源和当前动作，19–28 为取消、动作进度与连段，29–34 为卡牌和防御受击状态。
 // 35–49 是五张手牌各三个值，50–60 为碰撞、无敌计时及高跳取消。宏编码器从 61 起续写。
 /** 把本方特征写入预分配数组，宏布局可从下标 61 继续写。 */
-export function writeSelfFeaturesV2(state: BattleState, side: Side, out: Float32Array) {
+export function writeSelfFeaturesV2(
+  state: BattleState,
+  side: Side,
+  out: Float32Array,
+  data?: BattleData,
+) {
   const self = state.players[side];
   const cards = self.hand?.cards ?? [];
   const topCardId = cards[0]?.id;
-  writeSelfFeatures(self, out);
+  writeSelfFeatures(state, side, out, typeof data === 'object' ? data : undefined);
   out[19] = self.poseCancellable ? 1 : 0;
   out[20] = self.poseHighJumpCancellable ? 1 : 0;
   out[21] = self.collisionType === 1 || self.collisionType === 7 ? 1 : 0;
@@ -336,16 +341,16 @@ export function writeSelfFeaturesV2(state: BattleState, side: Side, out: Float32
   out[33] = isGuardV2(self.actionId) ? 1 : 0;
   out[34] = isHitKnock(self.actionId) ? 1 : 0;
   writeHandAndCombat(out, 35, self);
-  return finiteFeatures(out);
+  return boundDense(out);
 }
 
 // env[0–13] 为对手相对状态，14–16 为天气，17–36 为最近四个敌方对象；37–44 为对手动作、防御和资源。
 // 45–59 为对手手牌，60–70 为碰撞、计时和取消状态；全角色布局在 71–90 写对手角色独热编码。
 /** 汇总第二版对手、手牌、物件和计时信息并检查数值。 */
-export function extractEnvFeaturesV2(state: BattleState, side: Side) {
+export function extractEnvFeaturesV2(state: BattleState, side: Side, data?: BattleData) {
   const opp = state.players[1 - side];
   const out = new Float32Array(ENV_DIM_V2);
-  out.set(extractEnvFeatures(state, side));
+  out.set(extractEnvFeatures(state, side, data));
   out[37] = opp.poseCancellable ? 1 : 0;
   out[38] = opp.collisionType === 1 || opp.collisionType === 7 ? 1 : 0;
   out[39] = sequenceProgress(opp);
@@ -355,7 +360,7 @@ export function extractEnvFeaturesV2(state: BattleState, side: Side) {
   out[43] = topCardUsableV2(opp, state) ? 1 : 0;
   out[44] = (opp.realLimit ?? 0) / 100;
   writeHandAndCombat(out, 45, opp);
-  return finiteFeatures(out);
+  return boundDense(out);
 }
 
 // 各宏布局的 self[61–76] 为技能变体和等级、空冲余量、飞行、蓄力、取消与输入时序等。
@@ -563,7 +568,7 @@ export function remainingPoseTicks(data: BattleData, p: PlayerState) {
 // v5 的 212–214 依次标记受击且达到连段上限、倒地或起身、指定技能或符卡动作尚不可取消且无碰撞。
 /** 按模型要求的宽度补入对手状态、弹幕分组和版本专属字段。 */
 export function macroEnvFeatures(state: BattleState, side: Side, width: number, data: BattleData) {
-  const base = extractEnvFeaturesV2(state, side);
+  const base = extractEnvFeaturesV2(state, side, data);
   if (width === ENV_DIM_V2) return base;
   const v5 = width === MACRO_V5_ENV_DIM;
   const v4 = width === MACRO_V4_ENV_DIM;
@@ -616,7 +621,7 @@ export function macroEnvFeatures(state: BattleState, side: Side, width: number, 
       ],
       V5_COMBAT_START,
     );
-    return finiteFeatures(features);
+    return boundDense(features);
   }
   if (v4) {
     writeProjectileClusters(features, MACRO_V3_ENV_DIM, state, side, data, false);
@@ -628,7 +633,7 @@ export function macroEnvFeatures(state: BattleState, side: Side, width: number, 
       data,
       true,
     );
-    return finiteFeatures(features);
+    return boundDense(features);
   }
-  return features;
+  return boundDense(features);
 }

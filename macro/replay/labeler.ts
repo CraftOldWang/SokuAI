@@ -8,7 +8,7 @@ import type { MacroExecutor, MacroMasks } from '../../contracts/index.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import { advance } from '../../battle/forecast/index.ts';
 import { toEgoWord } from '../../battle/queries/input.ts';
-import { DELAY_BUCKETS } from '../vocabulary.ts';
+import { DELAY_BUCKETS, isAttackMacro, isBasicHold } from '../vocabulary.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
 type InputStream = { inputWords: ArrayLike<number> };
@@ -39,6 +39,35 @@ type Sample = {
   split?: boolean;
   missed?: ReplayEvent;
 };
+
+/** 用线上执行器沿原始回放帧推进，统计已标注的攻击是否被上一个宏占用。 */
+export function createReplayReachability(executor: MacroExecutor) {
+  const counts = { attacks: 0, missed: 0, afterBasic: 0, missedAfterBasic: 0 };
+  let previousBasic = false;
+  return {
+    counts,
+    inspect(tape: Tape, label: Pick<Sample, 'macro' | 'bucket' | 'dt' | 'reason'>) {
+      const state = tape.get(0)!.state;
+      const ready = executor.needsDecision(state);
+      const valid = label.reason === null;
+      if (valid && isAttackMacro(label.macro)) {
+        counts.attacks++;
+        if (!ready) counts.missed++;
+        if (previousBasic) {
+          counts.afterBasic++;
+          if (!ready) counts.missedAfterBasic++;
+        }
+      }
+      if (valid && ready) executor.startMacro(state, label.macro, DELAY_BUCKETS[label.bucket]);
+      previousBasic = valid && isBasicHold(label.macro);
+      for (let i = 0; i < label.dt && executor.status().active; i++) {
+        const frame = tape.get(i)!.state;
+        if (executor.needsDecision(frame)) break;
+        executor.nextWord(frame);
+      }
+    },
+  };
+}
 function position(tape: Tape) {
   const state = tape.get(0)!.state;
   if (!Number.isSafeInteger(state.currentRound) || !Number.isSafeInteger(state.frame))

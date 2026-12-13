@@ -90,16 +90,46 @@ def _gru_precision(cuda: bool) -> Iterator[None]:
         setattr(rnn, "fp32_precision", previous)
 
 
+@dataclass(frozen=True)
+class EmbeddingGroup:
+    """同一方的卡槽或同类实体连续查表，编号零始终留给填充。"""
+
+    name: str
+    count: int
+    rows: int
+    width: int
+
+
+def embedding_groups(layout: Layout) -> tuple[EmbeddingGroup, ...]:
+    """按实际块顺序绑定词表，避免交换配方顺序时混用双方编号。"""
+    groups: list[EmbeddingGroup] = []
+    for block, (_, tokens, capacity) in zip(layout.block_ids, layout.entries):
+        if block == "actions":
+            groups.extend(
+                EmbeddingGroup(side + "_act_emb", 1, 1025, 24) for side in ("self", "opp")
+            )
+        elif block == "cards":
+            groups.extend(
+                EmbeddingGroup(side + "_card_emb", tokens // 2, 257, 8) for side in ("self", "opp")
+            )
+        elif block == "projectiles":
+            groups.append(EmbeddingGroup("owner_emb", capacity, 3, 8))
+    if sum(group.count for group in groups) != layout.token_dim:
+        raise ValueError("Missing token embedding layout")
+    return tuple(groups)
+
+
 class StateEncoder(nn.Module):
     """将每行观测与上一决策的记忆送入 GRU，分别提供给输出头和下一次决策。"""
+
+    denseMean: Tensor
+    denseStd: Tensor
 
     def __init__(
         self,
         block_ids: tuple[str, ...],
         hidden_dim: int = 64,
         semantics: RecurrentSemantics | None = None,
-        vocab_size: int = 1024,
-        embedding_dim: int = 8,
     ):
         """按布局和嵌入维度确定输入宽度，未指定循环规则时采用工作进程协议的约定。"""
         super().__init__()
@@ -110,20 +140,54 @@ class StateEncoder(nn.Module):
             if semantics is None
             else semantics.copy()
         )
-        self.embedding = nn.Embedding(vocab_size, embedding_dim)
-        width = self.layout.dense_dim + self.layout.capacity + self.layout.token_dim * embedding_dim
+        self.register_buffer("denseMean", torch.zeros(self.layout.dense_dim))
+        self.register_buffer("denseStd", torch.ones(self.layout.dense_dim))
+        self.groups = embedding_groups(self.layout)
+        self.embeddings = nn.ModuleDict(
+            {g.name: nn.Embedding(g.rows, g.width, padding_idx=0) for g in self.groups}
+        )
+        width = (
+            self.layout.dense_dim
+            + self.layout.capacity
+            + sum(g.count * g.width for g in self.groups)
+        )
         self.enc = nn.Sequential(nn.Linear(width, hidden_dim), nn.LayerNorm(hidden_dim), nn.SiLU())
         self.gru = nn.GRU(hidden_dim, hidden_dim)
+        self.gru.flatten_parameters()
         self.out_ln = nn.LayerNorm(hidden_dim)
+
+    @torch.no_grad()
+    def fit_dense(self, dense: Tensor) -> None:
+        """只从训练分区估计总体标准差。尾部的实体有效位直接保留。"""
+        if (
+            dense.ndim != 2
+            or not len(dense)
+            or dense.size(1) != self.layout.dense_dim + self.layout.capacity
+        ):
+            raise ValueError("Invalid training dense shape")
+        std, mean = torch.std_mean(dense[:, : self.layout.dense_dim], dim=0, correction=0)
+        if not (mean.isfinite().all() and std.isfinite().all()):
+            raise ValueError("Non-finite training data")
+        self.denseMean.copy_(mean)
+        self.denseStd.copy_(std.clamp_min(0.001))
 
     def initial(self, count: int) -> Tensor:
         """为 count 个环境建立 [count, hidden_dim] 全零记忆，设备和精度跟随嵌入表。"""
-        return self.embedding.weight.new_zeros((count, self.hidden_dim))
+        return self.denseMean.new_zeros((count, self.hidden_dim))
 
     def project(self, dense: Tensor, tokens: Tensor) -> Tensor:
         """一次投影全部时间步和环境，保留输入的前导维度。"""
-        ids = tokens.masked_fill((tokens < 0) | (tokens >= self.embedding.num_embeddings), 0)
-        inputs = torch.cat((dense, self.embedding(ids).flatten(-2)), dim=-1)
+        d = self.layout.dense_dim
+        # 训练中未出现的角色独热位在验证时可能从 0 变为 1，限幅可避免放大到 1000。
+        normalized = (dense[..., :d] - self.denseMean) / self.denseStd
+        parts = [normalized.clamp(-10, 10), dense[..., d:]]
+        start = 0
+        for group in self.groups:
+            ids = tokens[..., start : start + group.count]
+            ids = ids.masked_fill((ids < 0) | (ids >= group.rows), 0)
+            parts.append(self.embeddings[group.name](ids).flatten(-2))
+            start += group.count
+        inputs = torch.cat(parts, dim=-1)
         projected: Tensor = self.enc(inputs)
         return projected
 

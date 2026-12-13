@@ -1,6 +1,8 @@
 {
   "schemaVersion": 1,
   "algorithm": "grpo",
+  "freshStartRatio": 0.2,
+  "opponentTemperature": 0.55,
   "blockIds": [
     "self",
     "environment",

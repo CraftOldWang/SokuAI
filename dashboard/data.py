@@ -167,6 +167,8 @@ REPORTS = {
     "eval": "eval.json",
     "coach": "coach.json",
     "benchmarks": "benchmarks.json",
+    "validation": "validation.json",
+    "bc_health": "bc_health.json",
 }
 FILES = (*REPORTS.values(), "coach-diagnosis.json", "updates.jsonl", "report.json", "metrics.jsonl")
 

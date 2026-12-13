@@ -1,4 +1,4 @@
-// Frozen pre-optimization oracle. Keep the probe planner and executor independent of production.
+// 独立的旧版逐帧预言机，仅随动作契约更新持续动作节奏。
 import { advance, copy, startMatch } from '../../battle/engine.ts';
 import { replayStepper } from '../../battle/engine.ts';
 import {
@@ -13,6 +13,7 @@ import {
   DELAY_BUCKETS,
   MACRO_COUNT,
   DEFAULT_HOLD_CADENCE,
+  BASIC_HOLD_CADENCE,
 } from '../../macro/vocabulary.ts';
 
 const normalWords = [16, 20, 18, 26, 24, 17, 32, 34, 40, 64, 66, 72];
@@ -399,7 +400,10 @@ export function createMacroExecutor(options) {
       done = false;
     if (previous.currentRound !== state.currentRound) reason = 'round-change';
     else if (plan.hold)
-      done = elapsed >= holdCadence || entered(old, p) || old.poseCancellable !== p.poseCancellable;
+      done =
+        elapsed >= (m <= 4 || m === 11 ? BASIC_HOLD_CADENCE : holdCadence) ||
+        entered(old, p) ||
+        old.poseCancellable !== p.poseCancellable;
     else if (elapsed >= plan.elapsed) {
       done = receipt(m, old, p, plan.ids) && (m === 52 || p.actionId === plan.expected);
       if (!done) reason = 'command-rejected';

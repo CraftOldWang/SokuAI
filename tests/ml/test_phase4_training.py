@@ -93,7 +93,7 @@ def test_recipe_and_sampling(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         parse_recipe(doc)
     curriculum = BalancedCurriculum(
-        replace(r, opponentMix={"lua": 1}, luaDifficulties={"easy": 1}),
+        replace(r, opponentMix={"lua": 1}, luaDifficulties={"easy": 1}, freshStartRatio=0),
         [{"sourceType": "self_play", "id": "yes"}, {"sourceType": "human_replay", "id": "no"}],
     )
     assert all(e.anchor == "yes" and e.difficulty == "easy" for e in curriculum.schedule(4).take(4))
@@ -112,9 +112,12 @@ def test_binary_worker() -> None:
                 BinaryTransport(p.stdout, p.stdin, 3),
                 create_layout(("self", "actions", "projectiles")),
             )
+            (first,) = worker.step([(7, 1, 0)])
+            assert not first.truncated and first.duration_frames == 1
             (row,) = worker.step([(7, 1, 0)])
             assert row.truncated and row.final_obs and len(row.final_obs.validity) == 16
-            assert (row.duration_frames, row.discount, row.reward) == (2, 0.25, 3.0)
+            assert (row.duration_frames, row.discount, row.reward) == (1, 0.5, 2.0)
+            assert first.reward + first.discount * row.reward == 3.0
         finally:
             p.stdin.close()
             p.wait(timeout=10)
@@ -163,7 +166,10 @@ def test_recurrent_parity(tmp_path: Path, reset: bool, forced: bool) -> None:
         macro = torch.tensor([d["macro"] for d in decisions]).log_softmax(-1)
         delay_logp = torch.tensor([d["delay"] for d in decisions]).log_softmax(-1)
         torch.testing.assert_close(
-            bc.bc_loss(model, data), -(macro[:, 28] + delay_logp[:, 0]).mean(), rtol=0, atol=1e-4
+            bc.bc_loss(model, data),
+            -(macro[:, 28] + 0.5 * delay_logp[:, 0]).mean(),
+            rtol=0,
+            atol=1e-4,
         )
     skip = StateEncoder(("self", "actions"), 8)
     _, same = skip(
@@ -346,6 +352,7 @@ def test_wire_cutoff_on_ko_round_boundary() -> None:
         ("actionsFingerprint", "f" * 64),
         ("macroMode", None),
         ("delayBuckets", [0, 1]),
+        ("basicHoldCadence", 4),
         ("macroNames", ["WAIT"]),
     ],
 )

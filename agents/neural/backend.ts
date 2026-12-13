@@ -38,12 +38,12 @@ export interface MacroRecipe {
   macroMode: 'generic' | 'youmu';
   holdCadence?: number;
   recurrentSemantics: RecurrentSemantics;
-  /** In layout token order. Unmapped IDs select row zero. */
   /** 按布局中的类别顺序查嵌入表，未映射的编号使用第零行。 */
   embeddings: readonly { table: string; vocab?: Record<number, number> }[];
 }
 /** 把网络权重与训练时的特征配方绑定，供加载器检查布局。 */
 export interface MacroModel {
+  schemaVersion?: number;
   arch: 'gru_macro';
   recipe: MacroRecipe;
   hiddenDim: number;
@@ -98,11 +98,16 @@ export class JsMacroBackend implements InferenceBackend {
         throw Error('Invalid embedding vocabulary');
       return { rows, vocab };
     });
+    // 新格式必须显式携带训练分区统计量，实体槽有效位保持原始布尔值。
+    const normalized = model.schemaVersion === 2;
+    if (normalized && (!model.denseMean || !model.denseStd))
+      throw Error('Missing training normalization');
     const mean = model.denseMean ? vector(model.denseMean, d, 'denseMean') : new Float32Array(d);
     const std = model.denseStd
       ? vector(model.denseStd, d, 'denseStd')
       : new Float32Array(d).fill(1);
-    if (std.some((v) => v <= 0)) throw Error('Invalid normalization scale');
+    if (std.some((v) => (normalized ? v < 0.001 : v <= 0)))
+      throw Error('Invalid normalization scale');
     const input = new Float32Array(
       d + capacity + embeddings.reduce((n, e) => n + e.rows[0].length, 0),
     );
@@ -135,6 +140,11 @@ export class JsMacroBackend implements InferenceBackend {
     const hh = linear('gru.weight_hh_l0', 'gru.bias_hh_l0', h, 3 * h);
     const macros = layer('macro_head', h, MACRO_COUNT);
     const macroEmbedding = matrix(w['macro_emb.weight'], MACRO_COUNT, 'macro_emb.weight');
+    if (
+      normalized &&
+      (macroEmbedding[0].length !== 32 || ![64, 128].includes(w['delay_head.0.bias']?.length))
+    )
+      throw Error('Invalid conditional delay head');
     const delayInput = new Float32Array(h + macroEmbedding[0].length);
     const delay = layer('delay_head.0', delayInput.length);
     const delayOut = layer('delay_head.2', w['delay_head.0.bias'].length, DELAY_COUNT);
@@ -142,7 +152,10 @@ export class JsMacroBackend implements InferenceBackend {
     this.#forward = ({ dense, tokens, validityMask }, hidden) => {
       if (dense.length !== d || tokens.length !== tokenDim || validityMask.length !== capacity)
         throw Error('Inference layout mismatch');
-      for (let i = 0; i < d; i++) input[i] = Math.fround(dense[i] - mean[i]) / std[i];
+      for (let i = 0; i < d; i++) {
+        const z = Math.fround(dense[i] - mean[i]) / std[i];
+        input[i] = normalized ? Math.max(-10, Math.min(10, z)) : z;
+      }
       input.set(validityMask, d);
       let offset = d + capacity;
       for (let i = 0; i < tokenDim; i++) {

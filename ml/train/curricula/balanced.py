@@ -4,10 +4,12 @@
 """
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from random import Random
 from typing import Protocol
 
 from ml.sampling import EpisodeQueue, EpisodeSpec, OpponentPool, lua_difficulties
+from ml.sampling.snapshots import SnapshotSampler
 from ml.train.recipes import Recipe
 
 
@@ -22,21 +24,41 @@ class Curriculum(Protocol):
 class BalancedCurriculum:
     """用配方种子控制一条可复现的抽样序列，对手和 Lua 难度分别加权。"""
 
-    def __init__(self, recipe: Recipe, snapshots: Sequence[Mapping[str, str]] = ()):
-        """构建两个抽样池，若提供快照则只保留与 sourceType 匹配的编号，全部不符时报错。"""
+    def __init__(
+        self,
+        recipe: Recipe,
+        snapshots: Sequence[Mapping[str, str]] = (),
+        frozen_characters: Mapping[str, int] | None = None,
+    ):
+        """将冻结模型绑定到角色，快照行号始终指向过滤前的原池。"""
         self.rng = Random(recipe.seed)
         self.opponents = OpponentPool(recipe.opponentMix)
         self.difficulties = lua_difficulties(recipe.luaDifficulties)
-        self.anchors = [s["id"] for s in snapshots if s["sourceType"] == recipe.sourceType]
-        if snapshots and not self.anchors:
-            raise ValueError("No matching sourceType")
+        self.frozen = recipe.frozenOpponents
+        self.characters = frozen_characters or {}
+        self.snapshots = SnapshotSampler(
+            snapshots, recipe.sourceType, recipe.snapshotCategory, recipe.freshStartRatio
+        )
 
     def schedule(self, count: int) -> EpisodeQueue:
-        """逐局抽取对手，仅对 Lua 抽难度，从可用起点中等概率选取快照，并分配 32 位种子。"""
+        """逐局确定对手和角色，再按角色抽取起点，最后分配 32 位种子。"""
         queue = EpisodeQueue()
         for _ in range(count):
             name = self.opponents.sample(self.rng)
             difficulty = self.difficulties.sample(self.rng) if name == "lua" else None
-            anchor = self.rng.choice(self.anchors) if self.anchors else None
+            character: int | None = None
+            if name in ("selfplay", "neural", "frozen"):
+                character = 5
+                if self.frozen:
+                    path = self.rng.choice(self.frozen)
+                    if self.snapshots.groups:
+                        character = self.characters[path]
+                    name = "neural:" + str(Path(path).resolve())
+            elif name == "lua":
+                character = 5
+            elif name.startswith("neural:") or name.endswith(".json"):
+                path = name.removeprefix("neural:")
+                character = self.characters[path] if self.snapshots.groups else 5
+            anchor = self.snapshots.sample(self.rng, character)
             queue.extend([EpisodeSpec(self.rng.getrandbits(32), name, difficulty, anchor)])
         return queue

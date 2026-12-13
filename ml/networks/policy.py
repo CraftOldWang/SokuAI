@@ -31,11 +31,12 @@ class DelayHead(nn.Module):
     """将宏动作嵌入拼到状态特征后，让不同动作拥有各自的延迟分布。"""
 
     def __init__(self, width: int):
-        """为每个宏动作学习 8 维向量，与 width 维状态一起送入两层网络。"""
+        """为每个宏动作学习 32 维向量，条件延迟头使用 64 或 128 维隐藏层。"""
         super().__init__()
-        self.macro_emb = nn.Embedding(MACROS, 8)
+        self.macro_emb = nn.Embedding(MACROS, 32)
+        hidden = 128 if width >= 128 else 64
         self.layers = nn.Sequential(
-            nn.Linear(width + 8, width), nn.GELU(), nn.Linear(width, DELAYS)
+            nn.Linear(width + 32, hidden), nn.GELU(), nn.Linear(hidden, DELAYS)
         )
 
     def forward(self, x: Tensor, macro: Tensor) -> Tensor:

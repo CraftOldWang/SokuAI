@@ -21,6 +21,8 @@ import {
   BC,
   A,
   B,
+  LEFT,
+  DOWN,
   RIGHT,
 } from '../../features/frame.ts';
 import {
@@ -39,8 +41,45 @@ import {
   didCycleHand,
   hasMacroDecision,
 } from '../../features/youmu.ts';
-import { inverse, tapeFor } from '../../macro/replay/labeler.ts';
+import { createReplayReachability, inverse, tapeFor } from '../../macro/replay/labeler.ts';
 import { startYoumuDeckMatch } from '../../scenarios/decks/index.ts';
+
+test('verified attacks after each basic hold are reachable at the replay boundary', async () => {
+  const data = await loadMatchData(5, 5);
+  const options = {
+    data,
+    side: 0,
+    actionable: true,
+    v4: true,
+    v5: true,
+    executor: createYoumuExecutor,
+    labelEvent: (before, after) => realizedEvent(before, after, true, true),
+  };
+  const total = { attacks: 0, missed: 0, afterBasic: 0, missedAfterBasic: 0 };
+  for (const [id, hold] of [0, RIGHT, LEFT, DOWN, LEFT | DOWN].entries()) {
+    let state = startMatch(data);
+    const inputWords = [...Array(state.inputIndex).fill(0), hold, A, 0];
+    const replay = {
+      frameCount: inputWords.length,
+      player1: { inputWords },
+      player2: { inputWords: Array(inputWords.length).fill(0) },
+    };
+    const tape = tapeFor(state, replay, data, 0, true, options);
+    const tracker = createReplayReachability(createYoumuExecutor({ ...options, holdCadence: 4 }));
+    for (let i = 0; i < 2; i++) {
+      const label = inverse(tape, 0, data, extractYoumuMasks(state, 0, options), true);
+      assert.equal(label.reason, null);
+      assert.equal(label.dt, 1);
+      if (i === 0) assert.equal(label.macro, id);
+      else assert.ok(label.macro >= 28 && label.macro <= 51);
+      tracker.inspect(tape, label);
+      state = tape.get(label.dt).state;
+      tape.consume(label.dt);
+    }
+    for (const field of Object.keys(total)) total[field] += tracker.counts[field];
+  }
+  assert.deepEqual(total, { attacks: 5, missed: 0, afterBasic: 5, missedAfterBasic: 0 });
+});
 
 {
   test('a delayed guard escape sets the BC cancel flag even on an invalid WAIT row', () => {

@@ -18,6 +18,7 @@ import { MACRO_EXTRA_DIM } from '../macro/vocabulary.ts';
 import { writeMacroContext } from './blocks/macro-context.ts';
 import { writeCloneFeatures, MYON_FEATURES, writeMyonFeatures } from './blocks/myon.ts';
 import { MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './blocks/cards.ts';
+import { boundDense } from './blocks/range.ts';
 /** v3 起写半灵，v4 增加手牌，v5 再写分身，复用 out 时会清理半灵区。 */
 export function extractMacroExtraFeatures(
   state: BattleState,
@@ -48,5 +49,5 @@ export function extractMacroExtraFeatures(
   if (v3) writeMyonFeatures(result, MACRO_EXTRA_DIM, state, side, data, cancelContactAge);
   if (v4) writeMacroV4CardFeatures(result, legacyDim, state, side);
   if (v5) writeCloneFeatures(result, legacyDim + MACRO_V4_CARD_DIM, p);
-  return result;
+  return boundDense(result);
 }

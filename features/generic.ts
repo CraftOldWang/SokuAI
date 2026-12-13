@@ -21,6 +21,7 @@ export { labelGenericDecision } from '../macro/replay/generic.ts';
 import { MACRO_EXTRA_DIM } from '../macro/vocabulary.ts';
 import { GENERIC_MACRO_V3_SCHEMA, MACRO_V4_CARD_DIM, writeMacroV4CardFeatures } from './frame.ts';
 import { writeMacroContext } from './blocks/macro-context.ts';
+import { boundDense } from './blocks/range.ts';
 /** 按指定角色写宏上下文，通用第三版追加手牌特征，可传 out 复用空间。 */
 export function extractGenericMacroExtraFeatures(
   state: BattleState,
@@ -37,6 +38,6 @@ export function extractGenericMacroExtraFeatures(
   writeMacroContext(out, state, side, data, true, true, charId);
   if (macroSchema === GENERIC_MACRO_V3_SCHEMA)
     writeMacroV4CardFeatures(out, MACRO_EXTRA_DIM, state, side);
-  return out;
+  return boundDense(out);
 }
 export { extractGenericMacroExtraFeatures as extractMacroExtraFeatures };

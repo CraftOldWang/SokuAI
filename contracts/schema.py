@@ -27,6 +27,7 @@ class ActionContract:
     macroNames: tuple[str, ...]
     outcomeCodes: Mapping[str, int]
     defaultHoldCadence: int
+    basicHoldCadence: Literal[1]
     cardOnlyCadence: int
     delayBuckets: tuple[int, ...]
 
@@ -46,6 +47,7 @@ class TokenBlockSpec(TypedDict):
     kind: Literal["tokens"]
     dtype: Literal["int32"]
     tokens: list[str]
+    encoding: NotRequired[str]
 
 
 class ValidityMaskSpec(TypedDict):
@@ -171,6 +173,7 @@ def load_action_contract() -> ActionContract:
         macroNames=tuple(cast(list[str], document["macroNames"])),
         outcomeCodes=cast(dict[str, int], document["outcomeCodes"]),
         defaultHoldCadence=cast(int, document["defaultHoldCadence"]),
+        basicHoldCadence=cast(Literal[1], document["basicHoldCadence"]),
         cardOnlyCadence=cast(int, document["cardOnlyCadence"]),
         delayBuckets=tuple(cast(list[int], document["delayBuckets"])),
     )

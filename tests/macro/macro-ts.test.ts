@@ -40,7 +40,7 @@ test('both executors agree on hold cadence, normal input and receipt for both se
         createYoumuMacroExecutor({ data, side }),
       ];
       for (const e of executors) e.startMacro(state, macro);
-      const ticks = macro === 0 ? 4 : 1;
+      const ticks = macro === 0 ? loadActionContract().basicHoldCadence : 1;
       for (let i = 0; i < ticks; i++) {
         for (const e of executors) {
           assert.equal(e.needsDecision(state), false);

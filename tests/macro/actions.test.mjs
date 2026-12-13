@@ -25,6 +25,7 @@ import {
   DELAY_BUCKETS,
   DELAY_COUNT,
   DEFAULT_HOLD_CADENCE,
+  BASIC_HOLD_CADENCE,
   hasMacroDecision,
   createCancelClock,
 } from '../../features/youmu.ts';
@@ -303,11 +304,11 @@ import {
     for (const side of [0, 1]) {
       for (const [macro, action] of cases) {
         const { words } = run(fixture(65, side), macro, { side, expect: action });
-        if (macro <= 4) assert.equal(words.length, DEFAULT_HOLD_CADENCE);
+        if (macro <= 4) assert.equal(words.length, BASIC_HOLD_CADENCE);
       }
       const dash = run(fixture(100, side), 11, { side, expect: 200 }).state;
       const held = run(dash, 11, { side, expect: 200 });
-      assert.deepEqual(held.words, Array(4).fill(side ? 4 : 8));
+      assert.deepEqual(held.words, [side ? 4 : 8]);
       const fromDash = waitUntil(
         held.state,
         (s) => masks(s, side).macroMask[9],
@@ -554,6 +555,8 @@ import {
     state = tick(state, 6);
     state.players[1].positionX = state.players[0].positionX - 40;
     assert.equal(state.players[0].direction, 1);
+    assert.ok(hold.needsDecision(state));
+    hold.startMacro(state, 4);
     assert.equal(hold.nextWord(state), 10);
 
     const jab = tick(fixture(55), 0, 16);
