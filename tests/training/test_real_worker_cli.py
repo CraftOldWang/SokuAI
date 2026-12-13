@@ -12,19 +12,26 @@ import torch
 
 from dashboard.render import render_dashboard
 from ml.datasets import BCDataset
-from ml.networks import Policy, StateEncoder, create_layout, export_weights, load_checkpoint
+from ml.networks import (
+    Policy,
+    StateEncoder,
+    create_layout,
+    export_weights,
+    load_checkpoint,
+    save_checkpoint,
+)
 from ml.rollout import SubprocessWorkerPool
 from ml.rollout.transport import PROTOCOL
 from ml.sampling import EpisodeSpec
 from ml.train.cli import main
 from ml.train.online import WORKER_SCRIPT
-from ml.train.recipes import starter
+from ml.train.recipes import load_recipe, starter
 
 
-def cli(algorithm: str, out: Path, *options: str) -> list[str]:
+def cli(algorithm: str, out: Path, *options: str, variant: str = "v1") -> list[str]:
     return [
         "--recipe",
-        f"ml/train/recipes/youmu_{algorithm}_v1.json",
+        f"ml/train/recipes/youmu_{algorithm}_{variant}.json",
         "--out",
         str(out),
         "--override",
@@ -241,6 +248,97 @@ def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
         assert curves[key] == pytest.approx(
             rows[-1]["metrics"][key] * (100 if key.endswith("fraction") else 1)
         )
+
+
+def test_track2_separate_critic_cli(tmp_path: Path) -> None:
+    recipe = load_recipe(Path("ml/train/recipes/youmu_ppo_track2.json"))
+    checkpoint = tmp_path / "bc.pt"
+    save_checkpoint(
+        Policy(StateEncoder(recipe.blockIds, 8, recipe.recurrentSemantics)),
+        checkpoint,
+        algorithm="bc",
+    )
+    rival = tmp_path / "p7.json"
+    export_weights(Policy(StateEncoder(starter("bc").blockIds, 8)), rival)
+    out = tmp_path / "track2"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ml.train.cli",
+            *cli(
+                "ppo",
+                out,
+                "--init-weights",
+                str(checkpoint),
+                "--override",
+                "allowFailedBcGate=true",
+                "--override",
+                "snapshotPoolPath=",
+                "--override",
+                "snapshotPoolSha256=",
+                "--override",
+                'opponentMix={"frozen":1}',
+                "--override",
+                "frozenOpponents=" + json.dumps([str(rival)]),
+                "--override",
+                "workers=2",
+                "--override",
+                "envsPerWorker=1",
+                "--override",
+                "stepsPerUpdate=3",
+                "--override",
+                "horizonFrames=2",
+                "--override",
+                "updates=2",
+                variant="track2",
+            ),
+        ],
+        check=True,
+        timeout=45,
+    )
+    rows = [json.loads(line) for line in (out / "updates.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in rows] == [1, 2]
+    for row in rows:
+        metrics = row["metrics"]
+        for key in (
+            "grad_norm_actor_pre_clip",
+            "grad_norm_critic_pre_clip",
+            "actor_clip_fraction",
+            "critic_clip_fraction",
+            "actor_update_norm",
+            "critic_update_norm",
+            "critic_rollout_ms",
+            "update_wall_ms",
+        ):
+            assert math.isfinite(metrics[key]) and metrics[key] >= 0
+        assert metrics["critic_rollout_ms"] > 0 and metrics["update_wall_ms"] > 0
+        assert metrics["worker.opp_infer_ms"] > 0
+
+    saved = torch.load(out / "checkpoint.pt", map_location="cpu", weights_only=True)
+    assert saved["critic_mode"] == "separate"
+    assert any(name.startswith("critic_encoder.") for name in saved["weights"])
+    actor = out / "actor.json"
+    exported = json.loads(actor.read_text())
+    assert exported["recipe"]["blockIds"] == list(recipe.blockIds)
+    assert "critic_mode" not in exported
+    assert not any(
+        name.startswith(("critic_encoder.", "value_head.")) for name in exported["weights"]
+    )
+    subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            (
+                "import {loadMacroModel} from './agents/neural/loader.ts'; "
+                "await loadMacroModel(process.argv[1]);"
+            ),
+            str(actor),
+        ],
+        check=True,
+        timeout=30,
+    )
 
 
 def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:

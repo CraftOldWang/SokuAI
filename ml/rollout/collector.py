@@ -15,7 +15,7 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink, NoopMetricSink
-from ml.networks import Policy, PolicyOutput
+from ml.networks import Policy, PolicyOutput, StateEncoder
 from ml.networks.policy import DELAYS, MACROS
 from ml.sampling import EpisodeSpec
 
@@ -77,6 +77,23 @@ class _ShardHistory:
     rows: list[list[Transition]] = field(default_factory=list)
 
 
+@dataclass
+class _CriticRollout:
+    """保存逻辑列序下需要额外估值的观测，以及块首的独立循环记忆。"""
+
+    initial: Tensor
+    truncated: list[tuple[int, int, Observation]] = field(default_factory=list)
+    live: list[tuple[int, Observation]] = field(default_factory=list)
+
+    def record(self, t: int, lanes: Sequence[int], rows: list[Transition], *, last: bool) -> None:
+        for lane, row in zip(lanes, rows):
+            if row.truncated:
+                assert row.final_obs is not None
+                self.truncated.append((t, lane, row.final_obs))
+            elif last and not row.terminated:
+                self.live.append((lane, row.observation))
+
+
 class RolloutCollector:
     """协调多个分片的推理和收发，跨多次 collect 调用保留每个环境的记忆。"""
 
@@ -123,6 +140,8 @@ class RolloutCollector:
         self.sink = sink or NoopMetricSink()
         self.hidden = model.encoder.initial(sum(len(s.observations) for s in shards))
         size = len(self.hidden)
+        critic = model.critic_encoder
+        self.critic_hidden = critic.initial(size) if critic is not None else None
         self._logical_lanes = tuple(range(size) if lane_order is None else lane_order)
         if sorted(self._logical_lanes) != list(range(size)):
             raise ValueError("Invalid logical environment order")
@@ -130,17 +149,26 @@ class RolloutCollector:
         if self._logical_lanes != tuple(range(size)) and not self.asynchronous:
             raise ValueError("Logical lane permutation requires asynchronous collection")
         self.timer = timer or CudaEventTimer(enabled=self.hidden.is_cuda)
+        self._critic_timer = CudaEventTimer(
+            enabled=self.critic_hidden is not None and self.hidden.is_cuda
+        )
         self._ready_actor = ReadyActor(model, min(micro_batch, len(self.hidden)))
 
         self.pending_reset = torch.zeros(
             len(self.hidden), dtype=torch.bool, device=self.hidden.device
         )
 
-    def _bootstrap(self, observations: list[Observation], state: Tensor) -> Tensor:
+    def _bootstrap(
+        self,
+        observations: Sequence[Observation],
+        state: Tensor,
+        encoder: StateEncoder | None = None,
+    ) -> Tensor:
         """只对截断末帧和采集块末尾仍存活的环境补算估值。"""
         device = state.device
         staged = stage(observations, device, include_masks=False)
-        x, _ = self.model.encoder(
+        encoder = self.model.encoder if encoder is None else encoder
+        x, _ = encoder(
             staged.dense,
             staged.tokens,
             state,
@@ -149,6 +177,34 @@ class RolloutCollector:
         )
         values: Tensor = self.model.value_head(x).squeeze(-1)
         return values
+
+    def _evaluate_critic(
+        self, data: dict[str, Tensor], rollout: _CriticRollout
+    ) -> tuple[Tensor, Tensor]:
+        """按整个采集块展开独立 critic，用未归一化的循环状态补算下一步价值。"""
+        encoder = self.model.critic_encoder
+        assert encoder is not None
+        states, final_hidden = encoder.sequence_states(
+            data["dense"], data["tokens"], rollout.initial, data["reset"], data["forced"]
+        )
+        values: Tensor = self.model.value_head(encoder.out_ln(states)).squeeze(-1)
+        ended = data["terminated"] | data["truncated"]
+        next_values = torch.zeros_like(values)
+        next_values[:-1] = values[1:].masked_fill(ended[:-1], 0)
+        if rollout.truncated:
+            times, lanes, observations = zip(*rollout.truncated)
+            next_values[times, lanes] = self._bootstrap(observations, states[times, lanes], encoder)
+        if rollout.live:
+            live_lanes, observations = zip(*rollout.live)
+            indices = list(live_lanes)
+            next_values[-1, indices] = self._bootstrap(observations, final_hidden[indices], encoder)
+
+        carry = final_hidden.masked_fill(ended[-1, :, None], 0)
+        # 末步回填可能再次换位，下一批按更新后的物理槽位读取记忆。
+        if self._logical_lanes != tuple(range(len(carry))):
+            carry = carry[list(self._logical_lanes)]
+        self.critic_hidden = carry
+        return values, next_values
 
     @torch.no_grad()
     def collect(self, steps: int, *, grouped: bool = False) -> TransitionBatch:
@@ -169,6 +225,12 @@ class RolloutCollector:
         initial = self.hidden
         device = initial.device
         size = len(initial)
+        critic = (
+            _CriticRollout(self.critic_hidden)
+            if not grouped and self.critic_hidden is not None
+            else None
+        )
+        inline_value = not grouped and critic is None
         history: dict[str, list[Tensor]] = {}
         finals: list[list[Observation | None]] = []
         routes = [(s, key) for s in self.shards for key in s.observations]
@@ -228,14 +290,14 @@ class RolloutCollector:
                         macro_mask=batch.macro_mask[sl] if batch.macro_mask is not None else None,
                         delay_mask=batch.delay_mask[sl] if batch.delay_mask is not None else None,
                         sample=True,
-                        critic=not grouped,
+                        critic=inline_value,
                     )
                     delay = torch.multinomial(out.delay_logits.softmax(-1), 1).squeeze(1)
                     parts.setdefault("macro", []).append(out.macro)
                     parts.setdefault("delay", []).append(delay)
                     predictions.append((out, delay))
                     parts.setdefault("state", []).append(out.hidden)
-                    if not grouped:
+                    if inline_value:
                         parts.setdefault("value", []).append(out.value)
             outputs = {k: v[0] if len(v) == 1 else torch.cat(v) for k, v in parts.items()}
             state = outputs.pop("state")
@@ -287,7 +349,9 @@ class RolloutCollector:
                 add(name, column.to(device, non_blocking=True))
             self.pending_reset = history["terminated"][-1] | history["truncated"][-1]
             self.hidden = full(state).masked_fill(self.pending_reset[:, None], 0)
-            if not grouped:
+            if critic is not None:
+                critic.record(t, active, rows, last=t == steps - 1)
+            elif inline_value:
                 extra = [
                     i
                     for i, r in enumerate(rows)
@@ -305,7 +369,7 @@ class RolloutCollector:
                 self.sink.observe("rollout.cuda_ms", reading)
 
         data = {key: torch.stack(values) for key, values in history.items()}
-        return self._finish(data, finals, initial, stats, started, grouped=grouped)
+        return self._finish(data, finals, initial, stats, started, grouped=grouped, critic=critic)
 
     def _receive(
         self, index: int, actions: Sequence[Action]
@@ -477,9 +541,6 @@ class RolloutCollector:
                     "reset": reset,
                     "macro": action_tensor[:, 0],
                     "delay": action_tensor[:, 1],
-                    "value": parts[0].value
-                    if len(parts) == 1
-                    else torch.cat([out.value for out in parts]),
                     "state": parts[0].state
                     if len(parts) == 1
                     else torch.cat([out.state for out in parts]),
@@ -487,6 +548,12 @@ class RolloutCollector:
                     if len(parts) == 1
                     else torch.cat([out.log_prob for out in parts]),
                 }
+                if self.critic_hidden is None:
+                    columns["value"] = (
+                        parts[0].value
+                        if len(parts) == 1
+                        else torch.cat([out.value for out in parts])
+                    )
                 if batch.macro_mask is not None:
                     columns["macro_mask"] = batch.macro_mask
                 if batch.delay_mask is not None:
@@ -544,7 +611,7 @@ class RolloutCollector:
         stats: _RolloutStats,
         started: float,
     ) -> TransitionBatch:
-        """先在物理槽位上补齐截断估值和跨批记忆，再逐步恢复逻辑列序。"""
+        """拼接工作进程的轨迹并逐步恢复逻辑列序。"""
         device = initial.device
         steps, size = len(orders), len(initial)
         pin = device.type == "cuda"
@@ -573,20 +640,25 @@ class RolloutCollector:
         self.pending_reset = data["terminated"][-1] | data["truncated"][-1]
         self.hidden = state[-1].masked_fill(self.pending_reset[:, None], 0)
         data["valid"] = torch.ones_like(data["reset"])
-        data["bootstrap"] = initial.new_zeros((steps, size))
-        extra = [
-            (t, i, r)
-            for t, rows in enumerate(rows_by_time)
-            for i, r in enumerate(rows)
-            if r.truncated or (t == steps - 1 and not r.terminated)
-        ]
-        for start in range(0, len(extra), self.micro_batch):
-            selected = extra[start : start + self.micro_batch]
-            times, lanes, ends = zip(*selected)
-            values = self._bootstrap(
-                [r.final_obs or r.observation for r in ends], state[times, lanes]
-            )
-            data["bootstrap"][times, lanes] = values
+        critic = _CriticRollout(self.critic_hidden) if self.critic_hidden is not None else None
+        if critic is not None:
+            for t, (order, rows) in enumerate(zip(orders, rows_by_time)):
+                critic.record(t, order, rows, last=t == steps - 1)
+        else:
+            data["bootstrap"] = initial.new_zeros((steps, size))
+            extra = [
+                (t, i, r)
+                for t, rows in enumerate(rows_by_time)
+                for i, r in enumerate(rows)
+                if r.truncated or (t == steps - 1 and not r.terminated)
+            ]
+            for start in range(0, len(extra), self.micro_batch):
+                selected = extra[start : start + self.micro_batch]
+                times, lanes, ends = zip(*selected)
+                values = self._bootstrap(
+                    [r.final_obs or r.observation for r in ends], state[times, lanes]
+                )
+                data["bootstrap"][times, lanes] = values
         finals = [[row.final_obs for row in rows] for rows in rows_by_time]
         # 在逻辑列序下计算 next_value，保持 PPO 和冻结参考模型的记忆对齐。
         identity = tuple(range(size))
@@ -597,7 +669,9 @@ class RolloutCollector:
             data = {key: values[times_index, physical] for key, values in data.items()}
             finals = [[rows[i] for i in indices] for rows, indices in zip(finals, restore)]
             initial = initial.index_select(0, physical[0])
-        return self._finish(data, finals, initial, stats, started, grouped=False)
+            if critic is not None:
+                critic.initial = critic.initial.index_select(0, physical[0])
+        return self._finish(data, finals, initial, stats, started, grouped=False, critic=critic)
 
     def _finish(
         self,
@@ -608,10 +682,17 @@ class RolloutCollector:
         started: float,
         *,
         grouped: bool,
+        critic: _CriticRollout | None,
     ) -> TransitionBatch:
         """组装时间优先训练批次及单次采集的统计。"""
+        critic_ms = 0.0
         if grouped:
             value = next_value = initial.new_empty(0)
+        elif critic is not None:
+            critic_started = perf_counter()
+            with self._critic_timer.record():
+                value, next_value = self._evaluate_critic(data, critic)
+            critic_ms = (perf_counter() - critic_started) * 1000
         else:
             value = data["value"]
             next_value = data["bootstrap"]
@@ -621,6 +702,8 @@ class RolloutCollector:
         self.sink.increment("rollout.decisions", stats.decisions)
         for reading in self.timer.flush(synchronize=True):
             self.sink.observe("rollout.cuda_ms", reading)
+        if self._critic_timer.enabled:
+            critic_ms = sum(self._critic_timer.flush(synchronize=True))
         elapsed = perf_counter() - started
         worker_sim_ms = sum(stats.sim_ms)
         imbalance_ratio = (
@@ -644,6 +727,8 @@ class RolloutCollector:
             "damage_taken_per_1k": 1000 * stats.damage_taken / max(1, stats.fighting_frames),
             "mean_reward": float(data["reward"].sum()) / stats.decisions,
         }
+        if critic is not None:
+            metrics["critic_rollout_ms"] = critic_ms
         for key, metric in metrics.items():
             if key not in ("frames", "decisions"):
                 self.sink.observe("rollout." + key, metric)
@@ -673,4 +758,5 @@ class RolloutCollector:
             forced=data["forced"],
             valid=data["valid"],
             metrics=metrics,
+            critic_hidden=critic.initial if critic is not None else None,
         )

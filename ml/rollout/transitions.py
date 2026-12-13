@@ -66,7 +66,7 @@ class Transition:
 class TransitionBatch:
     """奖励、帧数、折扣、结束标志和估值为 [时间, 环境]。
 
-    观测和动作保持相同的前两维，hidden 仅保存块首的 [环境, 隐层] 记忆。
+    观测和动作保持相同的前两维。hidden 和可选的 critic_hidden 保存块首的 [环境, 隐层] 记忆。
     reset 在消费本步观测前生效，valid 排除已结束分支的填充位。
     """
 
@@ -90,3 +90,4 @@ class TransitionBatch:
     forced: Tensor
     valid: Tensor
     metrics: dict[str, float] = field(default_factory=dict)
+    critic_hidden: Tensor | None = None

@@ -10,6 +10,7 @@ from math import cos, pi
 from pathlib import Path
 from shutil import copyfile
 from time import perf_counter
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -25,25 +26,58 @@ from .throttle import idle
 
 
 class FailedBcGate(ValueError):
-    """PPO 初始化时，来源目录中的 BC 就绪报告明确拒绝放行。"""
+    """PPO 初始化时缺少与 BC 检查点一致的合格报告。"""
 
 
 def initial_checkpoint(recipe: Recipe) -> Path:
-    """在分配设备和创建输出目录前检查 PPO 初始权重，目录默认使用正式检查点。"""
+    """目录形式的 PPO 初始化来源默认使用正式检查点。"""
     path = Path(recipe.initWeights)
-    if recipe.algorithm != "ppo":
-        return path
-    if path.is_dir():
-        path = path / "checkpoint.pt"
+    return path / "checkpoint.pt" if recipe.algorithm == "ppo" and path.is_dir() else path
+
+
+def _initial_weights(recipe: Recipe) -> dict[str, Any]:
+    """先拦截明确失败的报告，再与正式 BC 权重的选优记录核对。"""
+    path = initial_checkpoint(recipe)
     health = path.parent / "bc_health.json"
-    if health.is_file() and not recipe.allowFailedBcGate:
-        report = json.loads(health.read_text(encoding="utf-8-sig"))
-        if report.get("passed") is False or report.get("gatePassed") is False:
+    gate = recipe.algorithm == "ppo" and not recipe.allowFailedBcGate
+    report = None
+    if gate and health.is_file():
+        try:
+            report = json.loads(health.read_text(encoding="utf-8-sig"))
+        except (ValueError, OSError) as error:
+            raise FailedBcGate(f"Invalid BC Gate #2 report: {health}") from error
+        if not isinstance(report, dict):
+            raise FailedBcGate(f"Invalid BC Gate #2 report: {health}")
+        checks = report.get("checks", {})
+        if (
+            report.get("passed", report.get("gatePassed")) is not True
+            or report.get("gatePassed", True) is not True
+            or not isinstance(checks, dict)
+            or any(not isinstance(c, dict) or c.get("passed") is not True for c in checks.values())
+        ):
             raise FailedBcGate(
                 f"PPO init refused: BC Gate #2 failed ({health}). "
                 "Use a passing BC checkpoint or --override allowFailedBcGate=true for synthetic tests."
             )
-    return path
+    source: dict[str, Any] = torch.load(path, map_location="cpu", weights_only=True)
+    if gate and source.get("algorithm") == "bc":
+        if report is None:
+            raise FailedBcGate(f"PPO init refused: missing BC Gate #2 report {health}")
+        step = source.get("step")
+        selected = source.get("best_gate") or source.get("best_validation")
+        winner = report.get("best_gate")
+        if (
+            type(step) is not int
+            or type(report.get("checkpointStep")) is not int
+            or report["checkpointStep"] != step
+            or (selected is not None and winner != selected)
+            or (
+                winner is not None
+                and (not isinstance(winner, dict) or winner.get("checkpoint_step") != step)
+            )
+        ):
+            raise FailedBcGate(f"BC Gate #2 report {health} does not match checkpoint {path}")
+    return source
 
 
 def resolve_device(recipe: Recipe) -> torch.device:
@@ -59,6 +93,12 @@ def _grad_norm(module: torch.nn.Module, zero: Tensor) -> Tensor:
     """合并模块内有梯度的参数，计算裁剪前的二范数。"""
     norms = [p.grad.norm() for p in module.parameters() if p.grad is not None]
     return torch.stack(norms).norm() if norms else zero
+
+
+@torch.no_grad()
+def _snapshot(parameters: tuple[torch.nn.Parameter, ...]) -> Tensor:
+    """在设备上保留参数副本，按 AdamW 实际写回的差值统计更新量。"""
+    return torch.nn.utils.parameters_to_vector(parameters)
 
 
 class TrainingRun:
@@ -78,21 +118,47 @@ class TrainingRun:
         """先核对初始化来源，再创建训练状态或恢复续训进度。"""
         if algorithm != recipe.algorithm:
             raise ValueError("Wrong algorithm")
-        initial = initial_checkpoint(recipe) if recipe.initWeights and not resume else None
+        initial = _initial_weights(recipe) if recipe.initWeights and not resume else None
         self.recipe = recipe
         self.device = resolve_device(recipe)
         torch.manual_seed(recipe.seed)
         self.model = model or Policy(
-            StateEncoder(recipe.blockIds, recipe.hiddenDim, recipe.recurrentSemantics)
+            StateEncoder(recipe.blockIds, recipe.hiddenDim, recipe.recurrentSemantics),
+            critic_mode=recipe.criticMode,
         )
         enc = self.model.encoder
         if (
             enc.layout.block_ids != recipe.blockIds
             or enc.semantics != recipe.recurrentSemantics
             or enc.hidden_dim != recipe.hiddenDim
+            or self.model.critic_mode != recipe.criticMode
         ):
             raise ValueError("Policy is incompatible with recipe")
+        if resume:
+            data = torch.load(resume, map_location="cpu", weights_only=True)
+            if data.get("algorithm") != algorithm or data.get("optimizer_name") != recipe.optimizer:
+                raise ValueError("Resume algorithm or optimizer mismatch")
+            restore_model(data, self.model)
+        elif initial is not None:
+            restore_model(
+                initial,
+                self.model,
+                initialize_critic=algorithm == "ppo" and initial.get("algorithm") == "bc",
+            )
         self.model.to(self.device)
+        self.model.encoder.gru.flatten_parameters()
+        if self.model.critic_encoder is not None:
+            if recipe.optimizer != "adamw":
+                raise ValueError("Separate critic requires AdamW")
+            self.model.critic_encoder.gru.flatten_parameters()
+            self.actor_params = tuple(p for p in self.model.actor_parameters() if p.requires_grad)
+            self.critic_params = tuple(p for p in self.model.critic_parameters() if p.requires_grad)
+            actor_ids = {id(p) for p in self.actor_params}
+            critic_ids = {id(p) for p in self.critic_params}
+            assert not actor_ids & critic_ids
+            assert actor_ids | critic_ids == {
+                id(p) for p in self.model.parameters() if p.requires_grad
+            }
         self.sink = sink or JsonlMetricSink(run_dir / "metrics.jsonl")
         self.timer = timer or CudaEventTimer(enabled=self.device.type == "cuda")
         self.writer = ReportWriter(run_dir, algorithm)
@@ -113,10 +179,6 @@ class TrainingRun:
         self.anchor: Policy | None = None
         self.anchor_hidden: Tensor | None = None
         if resume:
-            data = torch.load(resume, map_location="cpu", weights_only=True)
-            if data.get("algorithm") != algorithm or data.get("optimizer_name") != recipe.optimizer:
-                raise ValueError("Resume algorithm or optimizer mismatch")
-            restore_model(data, self.model)
             self.optimizer.load_state_dict(data["optimizer"])
             for group in self.optimizer.param_groups:
                 group["lr"] = recipe.learningRate
@@ -139,16 +201,11 @@ class TrainingRun:
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
-        elif initial:
-            source = torch.load(initial, map_location="cpu", weights_only=True)
-            restore_model(source, self.model)
-            if algorithm == "ppo" and source.get("algorithm") == "bc":
-                with torch.no_grad():
-                    for parameter in self.model.value_head.parameters():
-                        parameter.zero_()
-        self.model.encoder.gru.flatten_parameters()
         if recipe.klCoef and algorithm != "bc":
-            self.anchor = deepcopy(self.model).eval().requires_grad_(False)
+            # KL 只需策略侧；跳过独立估值编码器的复制和存档。
+            critic = self.model.critic_encoder
+            memo = {id(critic): None} if critic is not None else {}
+            self.anchor = deepcopy(self.model, memo).eval().requires_grad_(False)
             if resume and data.get("anchor") is not None:
                 load_weights(self.anchor, data["anchor"])
             self.anchor.encoder.gru.flatten_parameters()
@@ -182,6 +239,7 @@ class TrainingRun:
         rollout: dict[str, float] | None = None,
         evaluate: Callable[[], dict[str, float]] | None = None,
         skip_step: bool = False,
+        update_started: float | None = None,
     ) -> float:
         """每小批更新一次，损失按样本数加权，梯度统计按实际优化步平均。"""
         if epochs < 1:
@@ -213,12 +271,16 @@ class TrainingRun:
                         zero = parts["loss"].new_zeros(())
                         for name, module in modules.items():
                             gradients["grad_norm_" + name].append(_grad_norm(module, zero))
-                    norm = torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(), 1.0, error_if_nonfinite=True
-                    )
-                    if gradients:
-                        gradients["grad_norm_pre_clip"].append(norm)
-                    self.optimizer.step()
+                    if self.model.critic_encoder is not None:
+                        self._split_step(gradients)
+                    else:
+                        norm = torch.nn.utils.clip_grad_norm_(
+                            self.model.parameters(), 1.0, error_if_nonfinite=True
+                        )
+                        if gradients:
+                            gradients["grad_norm_pre_clip"].append(norm)
+                            gradients["grad_clip_fraction"].append((norm > 1).float())
+                        self.optimizer.step()
                     self.optimizer_steps += 1
                     samples += count
                     for key, value in parts.items():
@@ -241,14 +303,15 @@ class TrainingRun:
             totals = dict.fromkeys(("loss", "policy_loss"), torch.zeros((), device=self.device))
         metrics.update(rollout or {})
         metrics["learning_rate"] = float(self.optimizer.param_groups[0]["lr"])
-        training = {key: float(value / max(samples, 1)) for key, value in totals.items()}
-        training["optimizer_steps"] = self.optimizer_steps
+        summaries = {key: value / max(samples, 1) for key, value in totals.items()}
         if gradients:
             norms = {key: torch.stack(values) for key, values in gradients.items()}
-            training.update({key: float(values.mean()) for key, values in norms.items()})
-            pre_clip = norms["grad_norm_pre_clip"]
-            training["grad_norm_pre_clip_max"] = float(pre_clip.max())
-            training["grad_clip_fraction"] = float((pre_clip > 1).float().mean())
+            summaries.update({key: values.mean() for key, values in norms.items()})
+            summaries["grad_norm_pre_clip_max"] = norms["grad_norm_pre_clip"].max()
+        # 全部损失、裁剪和步长统计每次更新只传回一次。
+        values_cpu = torch.stack(list(summaries.values())).tolist()
+        training: dict[str, float] = dict(zip(summaries, values_cpu, strict=True))
+        training["optimizer_steps"] = self.optimizer_steps
         metrics.update(training)
         metrics["train_cuda_ms"] = sum(self.timer.flush(synchronize=True))
         metrics["train_ms"] = (perf_counter() - started) * 1000
@@ -268,6 +331,9 @@ class TrainingRun:
             for key, score in evaluate().items():
                 metrics[key] = score
                 self.sink.observe("train." + key, score)
+        if update_started is not None:
+            metrics["update_wall_ms"] = (perf_counter() - update_started) * 1000
+            self.sink.observe("train.update_wall_ms", metrics["update_wall_ms"])
         self.sink.increment("train.updates")
         self.writer.write(self.step, metrics)
         self.sink.flush()
@@ -275,6 +341,29 @@ class TrainingRun:
             self.save()
         idle(self.recipe.quietCooldownMs / 1000, self.device)
         return metrics["loss"]
+
+    def _split_step(self, gradients: dict[str, list[Tensor]]) -> None:
+        """两组独立裁剪，一起检查有限性，再用同一个 AdamW 更新。"""
+        # 整组无梯度时 PyTorch 返回 CPU 标量 0，仍需和另一组放在同一设备。
+        actor = torch.nn.utils.clip_grad_norm_(self.actor_params, 1.0).to(self.device)
+        critic = torch.nn.utils.clip_grad_norm_(self.critic_params, 1.0).to(self.device)
+        if not torch.isfinite(torch.stack((actor, critic))).all():
+            raise RuntimeError("Non-finite actor or critic gradient norm")
+        gradients["grad_norm_actor_pre_clip"].append(actor)
+        gradients["grad_norm_critic_pre_clip"].append(critic)
+        gradients["grad_norm_pre_clip"].append(torch.hypot(actor, critic))
+        gradients["actor_clip_fraction"].append((actor > 1).float())
+        gradients["critic_clip_fraction"].append((critic > 1).float())
+        gradients["grad_clip_fraction"].append(((actor > 1) | (critic > 1)).float())
+        before_actor = _snapshot(self.actor_params)
+        before_critic = _snapshot(self.critic_params)
+        self.optimizer.step()
+        gradients["actor_update_norm"].append(
+            before_actor.sub_(_snapshot(self.actor_params)).norm()
+        )
+        gradients["critic_update_norm"].append(
+            before_critic.sub_(_snapshot(self.critic_params)).norm()
+        )
 
     @property
     def best_validation(self) -> dict[str, float] | None:

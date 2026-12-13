@@ -71,6 +71,7 @@ class Recipe:
     opponentTemperature: float = 0.55
     minibatchSize: int = 1024
     gaeMode: Literal["frame", "decision"] = "frame"
+    criticMode: Literal["shared", "separate"] = "shared"
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -91,6 +92,10 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Invalid gaeMode")
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
+    if data["criticMode"] not in ("shared", "separate"):
+        raise ValueError("Invalid criticMode")
+    if data["criticMode"] == "separate" and data["algorithm"] != "ppo":
+        raise ValueError("criticMode 'separate' requires PPO")
     if type(data["allowFailedBcGate"]) is not bool:
         raise ValueError("Invalid allowFailedBcGate")
     if data["device"] not in ("auto", "cpu", "cuda"):

@@ -1,4 +1,5 @@
 from dataclasses import fields, replace
+from math import isfinite
 from threading import Event
 
 import pytest
@@ -132,10 +133,64 @@ def assert_same_batch(expected, observed, *, exact=False):
             assert after == before, fld.name
 
 
+@torch.no_grad()
+def assert_separate_critic_matches_steps(model, batch, collector, order, initial):
+    """逐步参考实现从每一列的原始循环状态估值，并独立补算截断和块末观测。"""
+    encoder = model.critic_encoder
+    assert encoder is not None
+    torch.testing.assert_close(batch.critic_hidden, initial)
+    device = initial.device
+    ended = batch.terminated | batch.truncated
+    values = torch.empty_like(batch.value)
+    next_values = torch.zeros_like(batch.next_value)
+    final_live = [obs for shard in collector.shards for obs in shard.observations.values()]
+
+    def bootstrap(observation, hidden):
+        features, _ = encoder(
+            torch.tensor([observation.dense + observation.validity], device=device),
+            torch.tensor([observation.tokens], device=device),
+            hidden,
+            round_start=torch.tensor([observation.round_start], device=device),
+            forced=torch.tensor([observation.forced], device=device),
+        )
+        return model.value_head(features)[0, 0]
+
+    state = initial
+    steps, lanes = values.shape
+    for t in range(steps):
+        features, state = encoder(
+            batch.dense[t],
+            batch.tokens[t],
+            state.masked_fill(batch.reset[t, :, None], 0),
+            forced=batch.forced[t],
+        )
+        values[t] = model.value_head(features).squeeze(-1)
+        for lane in range(lanes):
+            if batch.truncated[t, lane]:
+                obs = batch.final_obs[t][lane]
+                assert obs is not None
+                next_values[t, lane] = bootstrap(obs, state[lane : lane + 1])
+            elif t == steps - 1 and not batch.terminated[t, lane]:
+                next_values[t, lane] = bootstrap(
+                    final_live[order.index(lane)], state[lane : lane + 1]
+                )
+        state = state.masked_fill(ended[t, :, None], 0)
+    next_values[:-1] = torch.where(ended[:-1], next_values[:-1], values[1:])
+    assert not batch.next_value[batch.terminated].any()
+    torch.testing.assert_close(batch.value, values)
+    torch.testing.assert_close(batch.next_value, next_values)
+    torch.testing.assert_close(collector.critic_hidden, state[list(order)])
+    assert isfinite(batch.metrics["critic_rollout_ms"]) and batch.metrics["critic_rollout_ms"] > 0
+    return state
+
+
+@pytest.mark.parametrize("critic_mode", ["shared", "separate"])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("reset", [True, False])
 @pytest.mark.parametrize("observe_forced", [True, False])
-def test_async_rollout_matches_barrier_sampling_and_recurrence(device, reset, observe_forced):
+def test_async_rollout_matches_barrier_sampling_and_recurrence(
+    device, reset, observe_forced, critic_mode, monkeypatch
+):
     """比较收包重排前后的采样、截断估值、记忆和全局随机数续接。"""
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
@@ -143,8 +198,29 @@ def test_async_rollout_matches_barrier_sampling_and_recurrence(device, reset, ob
     model = Policy(
         StateEncoder(
             starter("ppo").blockIds, 8, {"resetOnRound": reset, "observeForcedSpan": observe_forced}
-        )
+        ),
+        critic_mode=critic_mode,
     ).to(device)
+    critic = model.critic_encoder
+    calls = []
+    if critic is not None:
+        with torch.no_grad():
+            critic.gru.get_parameter("bias_ih_l0").add_(0.4)
+            critic.out_ln.get_parameter("bias").add_(0.7)
+        sequence_states, forward = critic.sequence_states, critic.forward
+
+        def counted_sequence(dense, tokens, hidden, reset, forced):
+            assert not torch.is_grad_enabled()
+            calls.append(("sequence", dense.shape[:2]))
+            return sequence_states(dense, tokens, hidden, reset, forced)
+
+        def counted_forward(dense, *args, **kwargs):
+            assert not torch.is_grad_enabled()
+            calls.append(("forward", len(dense)))
+            return forward(dense, *args, **kwargs)
+
+        monkeypatch.setattr(critic, "sequence_states", counted_sequence)
+        monkeypatch.setattr(critic, "forward", counted_forward)
     saved = {key: value.clone() for key, value in model.state_dict().items()}
     masked = replace(OBS, macro_mask=(0, 1, 1) + (0,) * 52, delay_mask=(0, 3, 6) + (0,) * 52)
 
@@ -175,6 +251,7 @@ def test_async_rollout_matches_barrier_sampling_and_recurrence(device, reset, ob
                 )
                 terminated = (self.tick + env_id + self.branch) % 7 == 0
                 truncated = not terminated and (self.tick + env_id) % 4 == 0
+                final = replace(obs, dense=(0.45,) * len(OBS.dense), forced=not obs.forced)
                 rows.append(
                     Transition(
                         env_id,
@@ -184,7 +261,7 @@ def test_async_rollout_matches_barrier_sampling_and_recurrence(device, reset, ob
                         0 if terminated else 0.997,
                         terminated,
                         truncated,
-                        obs if terminated or truncated else None,
+                        final if terminated or truncated else None,
                     )
                 )
             return rows
@@ -203,8 +280,24 @@ def test_async_rollout_matches_barrier_sampling_and_recurrence(device, reset, ob
             model, shards, 0.997, micro_batch=4, asynchronous=asynchronous, lane_order=lanes
         )
         batches = []
+        initial = model.encoder.initial(len(lanes))
         for length in (3, 5, 2):
-            batches.append(collector.collect(length))
+            calls.clear()
+            batch = collector.collect(length)
+            batches.append(batch)
+            if critic is not None:
+                expected = [("sequence", (length, len(lanes)))]
+                truncated = int(batch.truncated.sum())
+                if truncated:
+                    expected.append(("forward", truncated))
+                live = int((~(batch.terminated[-1] | batch.truncated[-1])).sum())
+                if live:
+                    expected.append(("forward", live))
+                assert calls == expected
+                initial = assert_separate_critic_matches_steps(
+                    model, batch, collector, lanes, initial
+                )
+                assert not torch.allclose(collector.critic_hidden, collector.hidden)
             with torch.no_grad():
                 model.value_head.get_parameter("bias").add_(0.3)
                 model.macro_head.get_parameter("bias")[2].add_(0.4)
@@ -253,9 +346,15 @@ def test_ready_worker_advances_while_slowest_reply_is_pending():
     assert batch.reward.tolist() == [[1, 2]] * 3
 
 
-def test_real_workers_preserve_trajectories_and_refill_with_reordered_lanes(monkeypatch):
+@pytest.mark.parametrize("critic_mode", ["shared", "separate"])
+def test_real_workers_preserve_trajectories_and_refill_with_reordered_lanes(
+    monkeypatch, critic_mode
+):
     """两个 Node 工作进程在真实回包、超时和回填时保留旧采集器的逻辑轨迹。"""
-    model = Policy(StateEncoder(("self", "actions"), 8))
+    model = Policy(StateEncoder(("self", "actions"), 8), critic_mode=critic_mode)
+    if model.critic_encoder is not None:
+        with torch.no_grad():
+            model.critic_encoder.gru.get_parameter("bias_ih_l0").add_(0.5)
     specs = [EpisodeSpec(seed, "lua", "normal") for seed in (11, 13, 15, 18)]
 
     with SubprocessWorkerPool(
@@ -271,6 +370,7 @@ def test_real_workers_preserve_trajectories_and_refill_with_reordered_lanes(monk
             shards = pool.reset([specs[i] for i in order])
             lane_seeds = [[] for _ in order]
             count = 0
+            swaps = 0
 
             def record_reset(worker, reset):
                 def recorded(episodes):
@@ -288,10 +388,12 @@ def test_real_workers_preserve_trajectories_and_refill_with_reordered_lanes(monk
 
             def swap(free):
                 """故意调换同一步重置的环境，检查前后两段逻辑轨迹。"""
+                nonlocal swaps
                 placement = dict(zip(free, reversed(free)))
                 before = list(order)
                 for dest, source in placement.items():
                     order[dest] = before[source]
+                swaps += order != before
                 return placement
 
             with monkeypatch.context() as patch:
@@ -306,12 +408,21 @@ def test_real_workers_preserve_trajectories_and_refill_with_reordered_lanes(monk
                     refill=refill,
                     rebalance=swap if asynchronous else None,
                 )
-                batches = [collector.collect(4) for _ in range(2)]
-            return batches, lane_seeds
+                batches = []
+                initial = model.encoder.initial(len(order))
+                for _ in range(2):
+                    batch = collector.collect(4)
+                    batches.append(batch)
+                    if model.critic_encoder is not None:
+                        initial = assert_separate_critic_matches_steps(
+                            model, batch, collector, order, initial
+                        )
+            return batches, lane_seeds, swaps
 
-        old, old_seeds = collect([0, 1, 2, 3], False)
-        new, new_seeds = collect([2, 0, 3, 1], True)
+        old, old_seeds, _ = collect([0, 1, 2, 3], False)
+        new, new_seeds, swaps = collect([2, 0, 3, 1], True)
 
+    assert swaps > 0
     assert all(new_seeds) and new_seeds == old_seeds
     for reference, actual in zip(old, new):
         assert_same_batch(reference, actual)

@@ -1,6 +1,7 @@
 import argparse
 import json
 from dataclasses import asdict, replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -10,7 +11,7 @@ from dashboard.render import render_dashboard
 from dashboard.server import discover_runs
 from ml.train import ppo, throttle
 from ml.train.curricula import BalancedCurriculum
-from ml.train.recipes import parse_recipe, starter
+from ml.train.recipes import load_recipe, parse_recipe, starter
 from ml.train.run import TrainingRun
 
 
@@ -37,6 +38,72 @@ def test_optimizer_defaults_and_validation():
     for value in ["adam", "SGD", "", None]:
         with pytest.raises(ValueError, match="optimizer"):
             parse_recipe(dict(data, optimizer=value))
+
+
+def test_critic_mode_defaults_and_validation():
+    for algorithm in ("bc", "grpo", "ppo"):
+        data = json.loads(json.dumps(asdict(starter(algorithm))))
+        assert data.pop("criticMode") == "shared"
+        assert parse_recipe(data).criticMode == "shared"
+        for value in ("actor", "Separate", "", None, True):
+            with pytest.raises(ValueError, match="criticMode"):
+                parse_recipe(dict(data, criticMode=value))
+        if algorithm == "ppo":
+            assert parse_recipe(dict(data, criticMode="separate")).criticMode == "separate"
+        else:
+            with pytest.raises(ValueError, match="requires PPO"):
+                parse_recipe(dict(data, criticMode="separate"))
+
+
+def test_track2_recipes():
+    recipes = Path("ml/train/recipes")
+    bc = load_recipe(recipes / "youmu_bc_track2.json")
+    ppo_recipe = load_recipe(recipes / "youmu_ppo_track2.json")
+    assert (
+        bc.blockIds
+        == ppo_recipe.blockIds
+        == (
+            *starter("bc").blockIds,
+            "combat-state",
+            "move-timing",
+            "projectile-threats",
+        )
+    )
+    assert bc.recurrentSemantics == ppo_recipe.recurrentSemantics
+    assert bc.hiddenDim == ppo_recipe.hiddenDim == 256
+    assert (bc.bcLanes, bc.bcWindowSteps, bc.batchSize, bc.updates, bc.saveEvery) == (
+        64,
+        64,
+        4096,
+        6034,
+        431,
+    )
+    assert bc.learningRate == 0.002 and bc.weightDecay == 0.0001
+    assert bc.classWeights == (1.0,) * 28 + (4.0,) * 24 + (1.0,) * 3
+
+    assert ppo_recipe.criticMode == "separate" and not ppo_recipe.allowFailedBcGate
+    assert ppo_recipe.rewardTerms == ("winLoss", "damage")
+    assert ppo_recipe.opponentMix == {
+        "lua": 0.5,
+        "frozen": 0.3,
+        "neural:output/overnight-2026-12-13/runs/r4_bc_gate/actor.json": 0.2,
+    }
+    assert ppo_recipe.luaDifficulties == {"easy": 0.1, "normal": 0.6, "hard": 0.3}
+    assert len(ppo_recipe.frozenOpponents) == 6
+    assert sum("v3_4" in name for name in ppo_recipe.frozenOpponents) == 5
+    assert sum("v5_3" in name for name in ppo_recipe.frozenOpponents) == 1
+    assert (
+        ppo_recipe.workers,
+        ppo_recipe.envsPerWorker,
+        ppo_recipe.stepsPerUpdate,
+        ppo_recipe.minibatchSize,
+        ppo_recipe.epochs,
+        ppo_recipe.updates,
+    ) == (8, 8, 128, 1024, 2, 100)
+    assert (ppo_recipe.gaeMode, ppo_recipe.gaeLambda, ppo_recipe.gamma) == ("frame", 0.995, 0.997)
+    assert (ppo_recipe.klCoef, ppo_recipe.entropyCoef, ppo_recipe.valueCoef) == (0.018, 0.01, 0.5)
+    assert (ppo_recipe.learningRate, ppo_recipe.weightDecay) == (0.00015, 0.0001)
+    assert (ppo_recipe.freshStartRatio, ppo_recipe.opponentTemperature) == (0.72, 0.55)
 
 
 @pytest.mark.parametrize("optimizer", ["adamw", "sgd"])

@@ -206,7 +206,19 @@ class StateEncoder(nn.Module):
         reset: Tensor,
         forced: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """按 [时间, 环境] 展开，先重置再跳过强制帧，返回各步特征和末步记忆。
+        """返回各步归一化特征和最后一步的原始记忆。"""
+        states, hidden = self.sequence_states(dense, tokens, hidden, reset, forced)
+        return self.out_ln(states), hidden
+
+    def sequence_states(
+        self,
+        dense: Tensor,
+        tokens: Tensor,
+        hidden: Tensor,
+        reset: Tensor,
+        forced: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """按 [时间, 环境] 展开，先重置再跳过强制帧，返回各步原始状态和末步记忆。
 
         只在重置时拆段。各列把可观察步移到前部，按累计步数取回强制帧之前的记忆。
         """
@@ -234,7 +246,7 @@ class StateEncoder(nn.Module):
                     )
                 hidden = span[-1]
                 states.append(span)
-        return self.out_ln(torch.cat(states)), hidden
+        return torch.cat(states), hidden
 
     def forward(
         self,

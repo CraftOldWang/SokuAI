@@ -16,7 +16,16 @@ from ml.train import cli, grpo, ppo
 from ml.train.objective import clipped_objective, reference_probs
 from ml.train.ppo import trainer
 from ml.train.recipes import starter
-from ml.train.run import TrainingRun
+from ml.train.run import FailedBcGate, TrainingRun
+
+SPLIT_METRICS = (
+    "grad_norm_actor_pre_clip",
+    "grad_norm_critic_pre_clip",
+    "actor_clip_fraction",
+    "critic_clip_fraction",
+    "actor_update_norm",
+    "critic_update_norm",
+)
 
 
 def test_truncation_cuts_trace_without_losing_bootstrap():
@@ -54,9 +63,12 @@ def test_frame_decay_matches_four_single_frames():
     assert legacy[0, 0].item() == pytest.approx(0.9**4 * 0.8)
 
 
-def test_recurrent_minibatch_steps_and_diagnostics(tmp_path):
+@pytest.mark.parametrize("mode", ["shared", "separate"])
+def test_recurrent_minibatch_steps_and_diagnostics(tmp_path, mode):
     """核对八列一批的真实步数、裁剪前梯度和最终策略变化。"""
-    recipe = replace(starter("ppo"), hiddenDim=8, device="cpu", weightDecay=0.007, clip=0.01)
+    recipe = replace(
+        starter("ppo"), hiddenDim=8, device="cpu", weightDecay=0.007, clip=0.01, criticMode=mode
+    )
     run = TrainingRun("ppo", recipe, tmp_path)
     assert isinstance(run.optimizer, torch.optim.AdamW)
     assert all(g["weight_decay"] == 0.007 for g in run.optimizer.param_groups)
@@ -75,6 +87,7 @@ def test_recurrent_minibatch_steps_and_diagnostics(tmp_path):
 
     with (
         patch.object(torch.nn.utils, "clip_grad_norm_", measure),
+        patch.object(run.optimizer, "step", wraps=run.optimizer.step) as step,
         patch.object(trainer, "gae", wraps=trainer.gae) as gae,
         patch.object(trainer, "reference_probs", wraps=reference_probs) as reference,
         patch.object(trainer, "clipped_objective", wraps=clipped_objective) as objective,
@@ -82,7 +95,8 @@ def test_recurrent_minibatch_steps_and_diagnostics(tmp_path):
     ):
         trainer.optimize(run, batch)
     assert gae.call_count == stats.call_count == reference.call_count == 1
-    assert objective.call_count == len(norms) == run.optimizer_steps == 16
+    assert objective.call_count == step.call_count == run.optimizer_steps == 16
+    assert len(norms) == (32 if mode == "separate" else 16)
     for epoch in range(2):
         calls = objective.call_args_list[epoch * 8 : (epoch + 1) * 8]
         assert all(c.args[1].reward.shape == (128, 8) for c in calls)
@@ -93,9 +107,21 @@ def test_recurrent_minibatch_steps_and_diagnostics(tmp_path):
     assert all(s["step"] == 16 for s in run.optimizer.state.values())
     record = json.loads((tmp_path / "updates.jsonl").read_text())["metrics"]
     assert record["optimizer_steps"] == 16
-    assert record["grad_norm_pre_clip"] == pytest.approx(sum(norms) / 16)
-    assert record["grad_norm_pre_clip_max"] == max(norms)
-    assert record["grad_clip_fraction"] == sum(x > 1 for x in norms) / 16
+    combined = norms
+    clipped = [x > 1 for x in norms]
+    if mode == "separate":
+        pairs = list(zip(norms[::2], norms[1::2], strict=True))
+        combined = [math.hypot(a, c) for a, c in pairs]
+        clipped = [a > 1 or c > 1 for a, c in pairs]
+        for name, group in (("actor", norms[::2]), ("critic", norms[1::2])):
+            assert record[f"grad_norm_{name}_pre_clip"] == pytest.approx(sum(group) / 16)
+            assert record[f"{name}_clip_fraction"] == sum(x > 1 for x in group) / 16
+            assert record[f"{name}_update_norm"] > 0
+        assert 0 <= record["critic_rollout_ms"] <= record["rollout_ms"]
+    assert record["update_wall_ms"] >= record["rollout_ms"] + record["train_ms"]
+    assert record["grad_norm_pre_clip"] == pytest.approx(sum(combined) / 16)
+    assert record["grad_norm_pre_clip_max"] == pytest.approx(max(combined))
+    assert record["grad_clip_fraction"] == sum(clipped) / 16
     advantage, returns = ppo.gae(batch, recipe.gaeLambda)
     with torch.no_grad():
         final = clipped_objective(run.model, batch, advantage, recipe.clip, returns=returns)
@@ -119,6 +145,7 @@ def test_recurrent_minibatch_steps_and_diagnostics(tmp_path):
         "clip_fraction",
         "damage_dealt_per_1k",
         "damage_taken_per_1k",
+        *(SPLIT_METRICS if mode == "separate" else ()),
     ):
         name = ("rollout." if key.startswith("damage") else "train.") + key
         assert math.isfinite(record[key])
@@ -127,15 +154,20 @@ def test_recurrent_minibatch_steps_and_diagnostics(tmp_path):
             assert record[key] > 0
 
 
-def test_fixed_weights_uneven_minibatches_match_full_loss(tmp_path):
+@pytest.mark.parametrize("mode", ["shared", "separate"])
+def test_fixed_weights_uneven_minibatches_match_full_loss(tmp_path, mode):
     """用不同初始记忆和不等长尾批验证全局归一化及参考策略对齐。"""
-    recipe = replace(starter("ppo"), hiddenDim=8, device="cpu", minibatchSize=6, klCoef=0.2)
+    recipe = replace(
+        starter("ppo"), hiddenDim=8, device="cpu", minibatchSize=6, klCoef=0.2, criticMode=mode
+    )
     run = TrainingRun("ppo", recipe, tmp_path)
     run.optimizer.param_groups[0]["lr"] = 0.0
     collector = RolloutCollector(
         run.model, [Shard(Stub(i), {i: OBS}) for i in range(5)], recipe.gamma
     )
     collector.hidden.normal_()
+    if mode == "separate":
+        collector.critic_hidden.normal_()
     run.anchor_hidden = torch.randn_like(collector.hidden)
     batch = collector.collect(3)
     advantage, returns = ppo.gae(batch, recipe.gaeLambda)
@@ -161,10 +193,13 @@ def test_fixed_weights_uneven_minibatches_match_full_loss(tmp_path):
         assert metrics[key] == pytest.approx(full[key].item(), abs=2e-6)
 
 
-def test_cli_bc_init_zeros_only_fresh_critic_and_resume_keeps_adamw(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["shared", "separate"])
+def test_cli_bc_init_zeros_only_fresh_critic_and_resume_keeps_adamw(tmp_path, monkeypatch, mode):
     """从命令行分别加载 BC、续训 PPO、仅导入 PPO 权重，比较价值头和优化器状态。"""
     source = Policy(StateEncoder(starter("ppo").blockIds, 8))
     with torch.no_grad():
+        source.encoder.denseMean.fill_(0.15)
+        source.encoder.denseStd.fill_(1.75)
         source.value_head.weight.fill_(2)
         source.value_head.bias.fill_(3)
     bc = tmp_path / "bc.pt"
@@ -184,6 +219,12 @@ def test_cli_bc_init_zeros_only_fresh_critic_and_resume_keeps_adamw(tmp_path, mo
                 "device=cpu",
                 "--override",
                 "hiddenDim=8",
+                "--override",
+                f"criticMode={mode}",
+                "--override",
+                "klCoef=0.018",
+                "--override",
+                "allowFailedBcGate=true",
                 flag,
                 str(path),
             ]
@@ -191,14 +232,35 @@ def test_cli_bc_init_zeros_only_fresh_critic_and_resume_keeps_adamw(tmp_path, mo
         return runs.pop()
 
     run = launch("fresh", "--init-weights", bc)
+    torch.testing.assert_close(run.model.encoder.state_dict(), source.encoder.state_dict())
     torch.testing.assert_close(run.model.macro_head.weight, source.macro_head.weight)
     assert not run.model.value_head.weight.any() and not run.model.value_head.bias.any()
+    assert run.anchor.critic_encoder is None
+    assert not any(p.requires_grad for p in run.anchor.parameters())
+    if mode == "separate":
+        actor = run.model.encoder.state_dict()
+        critic = run.model.critic_encoder.state_dict()
+        torch.testing.assert_close(actor, critic, rtol=0, atol=0)
+        assert all(actor[k].data_ptr() != critic[k].data_ptr() for k in actor)
+        assert set(run.actor_params).isdisjoint(run.critic_params)
+        assert set(run.actor_params + run.critic_params) == set(run.model.parameters())
+        assert set(run.optimizer.param_groups[0]["params"]) == set(run.model.parameters())
     batch = RolloutCollector(run.model, [Shard(Stub(0), {0: OBS})], run.recipe.gamma).collect(3)
     trainer.optimize(run, batch)
     run.finish()
     assert run.model.value_head.weight.any() and run.model.value_head.bias.any()
     path = tmp_path / "fresh" / "checkpoint.pt"
+    expected_rng = torch.get_rng_state()
+    torch.rand(7)
     resumed = launch("resumed", "--resume", path)
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+    torch.testing.assert_close(resumed.model.state_dict(), run.model.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(resumed.anchor.state_dict(), run.anchor.state_dict(), rtol=0, atol=0)
+    if mode == "separate":
+        assert all(p in resumed.optimizer.state for p in resumed.critic_params)
+    opposite = "shared" if mode == "separate" else "separate"
+    with pytest.raises(ValueError, match="critic mode mismatch"):
+        TrainingRun("ppo", replace(run.recipe, criticMode=opposite), tmp_path / "bad", resume=path)
     warm = launch("warm", "--init-weights", path)
     for restored in (resumed, warm):
         torch.testing.assert_close(
@@ -209,6 +271,9 @@ def test_cli_bc_init_zeros_only_fresh_critic_and_resume_keeps_adamw(tmp_path, mo
     assert warm.optimizer_steps == 0 and not warm.optimizer.state
 
     legacy = torch.load(path, map_location="cpu", weights_only=True)
+    assert legacy["critic_mode"] == mode
+    if mode == "shared":
+        del legacy["critic_mode"]
     del legacy["optimizer_steps"]
     legacy["optimizer"]["param_groups"][0]["weight_decay"] = 0.01
     old_path = tmp_path / "legacy.pt"
@@ -216,6 +281,111 @@ def test_cli_bc_init_zeros_only_fresh_critic_and_resume_keeps_adamw(tmp_path, mo
     migrated = launch("migrated", "--resume", old_path)
     assert migrated.optimizer_steps == 2
     torch.testing.assert_close(migrated.optimizer.state_dict(), run.optimizer.state_dict())
+
+
+def test_separate_losses_have_disjoint_gradient_paths(tmp_path):
+    recipe = replace(starter("ppo"), hiddenDim=8, device="cpu", criticMode="separate", klCoef=0.1)
+    run = TrainingRun("ppo", recipe, tmp_path)
+    batch = RolloutCollector(run.model, [Shard(Stub(0), {0: OBS})], recipe.gamma).collect(3)
+    advantage, returns = ppo.gae(batch, recipe.gaeLambda)
+    losses = clipped_objective(
+        run.model,
+        batch,
+        advantage,
+        recipe.clip,
+        returns=returns,
+        reference=reference_probs(run, batch),
+    )
+    losses["value_loss"].backward()
+    assert all(p.grad is None for p in run.actor_params)
+    assert run.model.critic_encoder.gru.weight_ih_l0.grad.norm() > 0
+    run.optimizer.zero_grad(set_to_none=True)
+    (losses["policy_loss"] - 0.01 * losses["entropy"] + 0.1 * losses["kl"]).backward()
+    assert all(p.grad is None for p in run.critic_params)
+    assert run.model.encoder.gru.weight_ih_l0.grad.norm() > 0
+
+
+@pytest.mark.parametrize("actor_scale", [0.75, 3.0])
+def test_split_clip_isolation_and_exact_adamw_deltas(tmp_path, actor_scale):
+    recipe = replace(
+        starter("ppo"), hiddenDim=8, device="cpu", criticMode="separate", weightDecay=0.7
+    )
+    actor_grads = []
+    for scale in (0.75, 1e9):
+        path = tmp_path / str(scale)
+        run = TrainingRun("ppo", recipe, path)
+        actor = run.model.macro_head.weight
+        critic = run.model.value_head.weight
+        groups = {"actor": run.actor_params, "critic": run.critic_params}
+        before = {key: [p.detach().clone() for p in params] for key, params in groups.items()}
+        loss = actor_scale * actor[0, 0] + scale * critic[0, 0]
+        run.update(lambda loss=loss: loss)
+        actor_grads.append(actor.grad.clone())
+        record = json.loads((path / "report.json").read_text())["metrics"]
+        assert record["actor_clip_fraction"] == int(actor_scale > 1)
+        assert record["critic_clip_fraction"] == int(scale > 1)
+        assert record["grad_clip_fraction"] == int(actor_scale > 1 or scale > 1)
+        for key, params in groups.items():
+            delta = torch.cat([(p.detach() - old).flatten() for p, old in zip(params, before[key])])
+            assert record[key + "_update_norm"] == pytest.approx(delta.norm().item())
+    assert actor_grads[0][0, 0].item() == pytest.approx(min(actor_scale, 1))
+    assert torch.equal(*actor_grads)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_split_cuda_updates_with_an_unused_group(tmp_path):
+    recipe = replace(starter("ppo"), hiddenDim=8, device="cuda", criticMode="separate")
+    run = TrainingRun("ppo", recipe, tmp_path)
+    for active, unused, param in (
+        ("actor", "critic", run.model.macro_head.bias),
+        ("critic", "actor", run.model.value_head.bias),
+    ):
+        run.update(lambda param=param: param[0] * 2)
+        metrics = json.loads((tmp_path / "report.json").read_text())["metrics"]
+        assert metrics[f"{active}_update_norm"] > 0
+        assert metrics[f"{active}_clip_fraction"] == 1
+        assert metrics[f"{unused}_update_norm"] == metrics[f"grad_norm_{unused}_pre_clip"] == 0
+
+
+@pytest.mark.parametrize("bad", ["actor", "critic"])
+def test_split_clip_nonfinite_rejects_both_groups_before_step(tmp_path, bad):
+    recipe = replace(starter("ppo"), hiddenDim=8, device="cpu", criticMode="separate")
+    run = TrainingRun("ppo", recipe, tmp_path)
+    actor, critic = run.model.macro_head.bias, run.model.value_head.bias
+    (actor if bad == "actor" else critic).register_hook(lambda g: g.fill_(float("inf")))
+    with patch.object(run.optimizer, "step", wraps=run.optimizer.step) as step:
+        with pytest.raises(RuntimeError, match="Non-finite"):
+            run.update(lambda: actor[0] + critic[0])
+        step.assert_not_called()
+    assert run.optimizer_steps == run.step == 0 and not run.optimizer.state
+
+
+def test_ppo_bc_gate_requires_matching_passing_report(tmp_path):
+    bc = tmp_path / "checkpoint.pt"
+    recipe = replace(
+        starter("ppo"), hiddenDim=8, device="cpu", criticMode="separate", initWeights=str(tmp_path)
+    )
+    source = Policy(StateEncoder(recipe.blockIds, 8))
+    selected = {"checkpoint_step": 42, "val_attack_f1": 0.41}
+    save_checkpoint(source, bc, algorithm="bc", step=42, best_gate=selected)
+    out = tmp_path / "ppo"
+    with pytest.raises(FailedBcGate, match="missing.*bc_health.json"):
+        TrainingRun("ppo", recipe, out)
+    report = {"checkpointStep": 42, "passed": True, "gatePassed": True, "best_gate": selected}
+    path = tmp_path / "bc_health.json"
+    for invalid in (
+        {},
+        dict(report, passed=False),
+        dict(report, checks={"val_attack_f1": {"passed": False}}),
+        dict(report, checkpointStep=41),
+        dict(report, best_gate=dict(selected, val_attack_f1=0.38)),
+    ):
+        path.write_text(json.dumps(invalid))
+        with pytest.raises(FailedBcGate, match="Gate #2"):
+            TrainingRun("ppo", recipe, out)
+    assert not out.exists()
+    path.write_text(json.dumps(report))
+    assert TrainingRun("ppo", recipe, out).optimizer_steps == 0
 
 
 def test_combat_rates_use_current_fighting_frames_without_completions(tmp_path, monkeypatch):

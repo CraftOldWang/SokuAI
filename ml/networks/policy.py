@@ -1,11 +1,15 @@
 """【ml/networks/ 共享策略层】
-用同一个 StateEncoder 预测宏动作、给定宏动作后的延迟和局面价值。
+用 StateEncoder 预测宏动作和给定宏动作后的延迟，局面价值可使用独立编码器。
 训练器可指定已执行的动作重算概率，采集器通过 infer 跳过辅助头。
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass
+from itertools import chain
+from typing import Literal
 
 import torch
 from torch import Tensor, nn
@@ -46,7 +50,7 @@ class DelayHead(nn.Module):
 
 
 class ValueHead(nn.Linear):
-    """从共享特征估计每个局面的标量价值，供训练时计算优势。"""
+    """从编码特征估计每个局面的标量价值，供训练时计算优势。"""
 
     def __init__(self, width: int):
         """将 width 维特征线性映射为单列估值。"""
@@ -107,6 +111,7 @@ class PolicyOutput:
     value: Tensor
     hidden: Tensor
     aux: dict[str, Tensor]
+    critic_hidden: Tensor | None = None
 
     def log_prob(self, delay: Tensor) -> Tensor:
         """将宏动作与其条件延迟的对数概率相加，得到每行实际动作组合的联合对数概率。"""
@@ -119,7 +124,7 @@ class PolicyOutput:
 
 
 class Policy(nn.Module):
-    """一次编码供策略、价值及可选辅助任务共享，先选宏动作再预测延迟。"""
+    """先选宏动作再预测延迟，价值头可使用独立的循环状态。"""
 
     def __init__(
         self,
@@ -129,6 +134,7 @@ class Policy(nn.Module):
         delay_head: nn.Module | None = None,
         value_head: nn.Module | None = None,
         aux_heads: dict[str, nn.Module] | None = None,
+        critic_mode: Literal["shared", "separate"] = "shared",
     ):
         """用编码器隐藏宽度构造默认输出头，也可单独替换各头并注册具名辅助任务。"""
         super().__init__()
@@ -138,6 +144,29 @@ class Policy(nn.Module):
         self.delay_head = delay_head or DelayHead(h)
         self.value_head = value_head or ValueHead(h)
         self.aux_heads = nn.ModuleDict(aux_heads or {})
+        if critic_mode not in ("shared", "separate"):
+            raise ValueError(f"Unknown critic mode: {critic_mode}")
+        self.critic_encoder = deepcopy(encoder) if critic_mode == "separate" else None
+
+    @property
+    def critic_mode(self) -> Literal["shared", "separate"]:
+        """根据是否有独立编码器返回当前模式。"""
+        return "shared" if self.critic_encoder is None else "separate"
+
+    def actor_parameters(self) -> Iterator[nn.Parameter]:
+        """返回动作预测编码器、动作头及辅助头的参数。"""
+        return chain(
+            self.encoder.parameters(),
+            self.macro_head.parameters(),
+            self.delay_head.parameters(),
+            self.aux_heads.parameters(),
+        )
+
+    def critic_parameters(self) -> Iterator[nn.Parameter]:
+        """返回价值头和独立 critic 编码器的参数。"""
+        if self.critic_encoder is None:
+            return self.value_head.parameters()
+        return chain(self.critic_encoder.parameters(), self.value_head.parameters())
 
     def forward(
         self,
@@ -154,6 +183,7 @@ class Policy(nn.Module):
         auxiliary: bool = True,
         critic: bool = True,
         macro_noise: Tensor | None = None,
+        critic_hidden: Tensor | None = None,
     ) -> PolicyOutput:
         """指定 macro 可重放标签，否则按 sample 采样或取最高分动作。
 
@@ -161,9 +191,25 @@ class Policy(nn.Module):
         输出包含延迟分数，具体档位由调用方选择。macro_noise 为按环境预采的指数噪声。
         """
         x, h = self.encoder(dense, tokens, hidden, round_start=round_start, forced=forced)
-        return self.heads(
-            x, h, macro, macro_mask, delay_mask, sample, auxiliary, critic, macro_noise
+        critic_features, critic_state = None, None
+        if critic and self.critic_encoder is not None:
+            critic_features, critic_state = self.critic_encoder(
+                dense, tokens, critic_hidden, round_start=round_start, forced=forced
+            )
+        output = self.heads(
+            x,
+            h,
+            macro,
+            macro_mask,
+            delay_mask,
+            sample,
+            auxiliary,
+            critic,
+            macro_noise,
+            critic_features=critic_features,
         )
+        output.critic_hidden = critic_state
+        return output
 
     def heads(
         self,
@@ -176,6 +222,8 @@ class Policy(nn.Module):
         auxiliary: bool = False,
         critic: bool = False,
         macro_noise: Tensor | None = None,
+        *,
+        critic_features: Tensor | None = None,
     ) -> PolicyOutput:
         """采样和示范学习只计算选中宏的延迟分布。"""
         logits: Tensor = self.macro_head(x)
@@ -197,7 +245,13 @@ class Policy(nn.Module):
                 (bits & (1 << torch.arange(DELAYS, device=bits.device))) == 0, -torch.inf
             )
         aux = {k: head(x) for k, head in self.aux_heads.items()} if auxiliary else {}
-        value = self.value_head(x).squeeze(-1) if critic else x.new_empty(0)
+        if critic and self.critic_encoder is not None and critic_features is None:
+            raise ValueError("Separate critic evaluation requires critic features")
+        value = (
+            self.value_head(x if critic_features is None else critic_features).squeeze(-1)
+            if critic
+            else x.new_empty(0)
+        )
         return PolicyOutput(logits, delay, macro, value, h, aux)
 
     def joint(
@@ -229,6 +283,7 @@ class Policy(nn.Module):
         sample: bool = False,
         critic: bool = True,
         macro_noise: Tensor | None = None,
+        critic_hidden: Tensor | None = None,
     ) -> PolicyOutput:
         """关闭梯度并跳过 aux_heads，保留宏动作、延迟分数、估值和下一步隐藏状态。"""
         return self.forward(
@@ -243,4 +298,5 @@ class Policy(nn.Module):
             auxiliary=False,
             critic=critic,
             macro_noise=macro_noise,
+            critic_hidden=critic_hidden,
         )

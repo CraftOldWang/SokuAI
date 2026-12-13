@@ -50,8 +50,8 @@ def clipped_objective(
         """按有效权重或全部样本取均值。"""
         return x.mean() if weights is None else (x * weights).sum() / weights.sum().clamp_min(1e-12)
 
-    features, _ = unroll(model, batch, batch.hidden)
-    policy = model.joint(features, batch.macro_mask, batch.delay_mask)
+    actor_features, _ = unroll(model, batch, batch.hidden)
+    policy = model.joint(actor_features, batch.macro_mask, batch.delay_mask)
     log_ratio = (policy.selected(batch.macro, batch.delay) - batch.log_prob).clamp(-20.0, 20.0)
     ratio = log_ratio.exp()
     stats = {}
@@ -62,7 +62,14 @@ def clipped_objective(
     actor = -mean(torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage))
     value = actor.new_zeros(())
     if returns is not None:
-        value = mean((model.value_head(features).squeeze(-1) - returns).square())
+        critic_features = actor_features
+        if model.critic_encoder is not None:
+            if batch.critic_hidden is None:
+                raise ValueError("Separate critic requires initial critic_hidden")
+            critic_features, _ = model.critic_encoder.sequence(
+                batch.dense, batch.tokens, batch.critic_hidden, batch.reset, batch.forced
+            )
+        value = mean((model.value_head(critic_features).squeeze(-1) - returns).square())
     entropy = mean(policy.entropy())
     kl = mean(policy.kl(reference)) if reference is not None else actor.new_zeros(())
     return {

@@ -5,6 +5,7 @@
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from time import perf_counter
 from typing import Literal
 
 import torch
@@ -61,6 +62,9 @@ def _lanes(batch: TransitionBatch, index: Tensor, ids: list[int]) -> TransitionB
         dense=select(batch.dense),
         tokens=select(batch.tokens),
         hidden=batch.hidden.index_select(0, index),
+        critic_hidden=(
+            batch.critic_hidden.index_select(0, index) if batch.critic_hidden is not None else None
+        ),
         macro=select(batch.macro),
         delay=select(batch.delay),
         log_prob=select(batch.log_prob),
@@ -99,8 +103,16 @@ def _diagnostics(
     }
 
 
-def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int | None = None) -> None:
+def optimize(
+    run: TrainingRun,
+    batch: TransitionBatch,
+    epochs: int | None = None,
+    *,
+    update_started: float | None = None,
+) -> None:
     """整批固定优势、归一化统计和参考概率，每轮打乱环境列并保留时间顺序。"""
+    if update_started is None:
+        update_started = perf_counter() - batch.metrics.get("rollout_ms", 0.0) / 1000
     r = run.recipe
     advantage, returns = gae(batch, r.gaeLambda, r.gaeMode)
     adv_stats = torch.std_mean(advantage, correction=0)
@@ -143,6 +155,7 @@ def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int | None = None
         batches,
         epochs=r.epochs if epochs is None else epochs,
         rollout=batch.metrics,
+        update_started=update_started,
         evaluate=lambda: _diagnostics(run.model, batch, returns, r.clip),
     )
 
@@ -168,6 +181,7 @@ def train(
         run.model, shards, recipe.gamma, micro_batch=recipe.batchSize, sink=run.sink
     )
     for _ in range(recipe.updates):
+        started = perf_counter()
         batch = collector.collect(steps)
-        optimize(run, batch, epochs)
+        optimize(run, batch, epochs, update_started=started)
     return run.finish()

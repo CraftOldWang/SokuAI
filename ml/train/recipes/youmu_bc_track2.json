@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "bc",
+  "blockIds": [
+    "self",
+    "environment",
+    "actions",
+    "cards",
+    "projectiles",
+    "myon",
+    "macro-context",
+    "combat-state",
+    "move-timing",
+    "projectile-threats"
+  ],
+  "rewardTerms": [],
+  "recurrentSemantics": {
+    "resetOnRound": true,
+    "observeForcedSpan": false
+  },
+  "opponentMix": {
+    "lua": 0.5,
+    "selfplay": 0.5
+  },
+  "luaDifficulties": {
+    "normal": 0.5,
+    "hard": 0.3,
+    "super": 0.2
+  },
+  "sourceType": "human_replay",
+  "hiddenDim": 256,
+  "learningRate": 0.002,
+  "gamma": 0.997,
+  "seed": 7,
+  "batchSize": 4096,
+  "groupSize": 4,
+  "clip": 0.2,
+  "gaeLambda": 0.95,
+  "optimizer": "adamw",
+  "updates": 6034,
+  "stepsPerUpdate": 64,
+  "workers": 6,
+  "envsPerWorker": 2,
+  "epochs": 1,
+  "device": "cuda",
+  "datasetPath": "output/track2/bc_dataset",
+  "deckPolicy": "mainstream",
+  "saveEvery": 431,
+  "bcLanes": 64,
+  "bcWindowSteps": 64,
+  "weightDecay": 0.0001,
+  "delayLossWeight": 0.5,
+  "waitWeight": 1,
+  "classWeights": [
+    1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1,
+    4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4,
+    1, 1, 1
+  ]
+}

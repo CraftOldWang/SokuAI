@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -83,7 +84,14 @@ def save_checkpoint(model: Policy, path: Path, **training: object) -> None:
     """原子写入完整参数、模型元数据和可选的续训状态。"""
     temp = path.with_suffix(".pt.tmp")
     torch.save(
-        {**training, **metadata(model), **normalization(model), "weights": model.state_dict()}, temp
+        {
+            **training,
+            **metadata(model),
+            **normalization(model),
+            "critic_mode": model.critic_mode,
+            "weights": model.state_dict(),
+        },
+        temp,
     )
     temp.replace(path)
 
@@ -99,7 +107,11 @@ def load_checkpoint(
 
 
 def restore_model(
-    data: dict[str, Any], model: Policy | None = None, semantics: RecurrentSemantics | None = None
+    data: dict[str, Any],
+    model: Policy | None = None,
+    semantics: RecurrentSemantics | None = None,
+    *,
+    initialize_critic: bool = False,
 ) -> Policy:
     """校验并恢复已经读入内存的模型，续训时复用同一份检查点。"""
     # Older checkpoints also carried a transport digest. Ignore only that legacy field.
@@ -134,13 +146,23 @@ def restore_model(
         raise ValueError("Contract fingerprint mismatch")
     if semantics is not None and recipe["recurrentSemantics"] != semantics:
         raise ValueError("Recurrent semantics mismatch")
+    critic_mode: Literal["shared", "separate"] = data.get("critic_mode", "shared")
+    if critic_mode not in ("shared", "separate"):
+        raise ValueError(f"Invalid checkpoint critic mode: {critic_mode}")
+    if initialize_critic and (data.get("algorithm") != "bc" or critic_mode != "shared"):
+        raise ValueError("Critic initialization requires a shared BC checkpoint")
     if model is None:
         model = Policy(
             StateEncoder(
                 tuple(recipe["blockIds"]),
                 data["hiddenDim"],
                 recipe["recurrentSemantics"],
-            )
+            ),
+            critic_mode=critic_mode,
+        )
+    if not initialize_critic and model.critic_mode != critic_mode:
+        raise ValueError(
+            f"Checkpoint critic mode mismatch: saved {critic_mode}, requested {model.critic_mode}"
         )
     expected = _metadata(model, expected_fingerprints)
     if "modelFingerprint" not in data:
@@ -148,28 +170,63 @@ def restore_model(
         del expected["modelFingerprint"]
     if any(data.get(k) != v for k, v in expected.items()):
         raise ValueError("Checkpoint metadata mismatch")
-    load_weights(model, data["weights"])
+    load_weights(model, data["weights"], initialize_critic=initialize_critic)
     if any(data.get(key) != value for key, value in normalization(model).items()):
         raise ValueError("Checkpoint normalization mismatch")
+    if initialize_critic:
+        if model.critic_encoder is not None:
+            critic = deepcopy(model.encoder)
+            critic.gru.flatten_parameters()
+            assert _storage_ids(model.encoder).isdisjoint(_storage_ids(critic))
+            model.critic_encoder = critic
+        with torch.no_grad():
+            for parameter in model.value_head.parameters():
+                parameter.zero_()
     return model
 
 
-def load_weights(model: Policy, weights: dict[str, torch.Tensor]) -> None:
+def _storage_ids(encoder: StateEncoder) -> set[int]:
+    return {
+        tensor.untyped_storage().data_ptr()
+        for tensor in (*encoder.parameters(), *encoder.buffers())
+        if tensor.numel()
+    }
+
+
+def load_weights(
+    model: Policy, weights: dict[str, torch.Tensor], *, initialize_critic: bool = False
+) -> None:
     """旧检查点使用 GRUCell 的参数名，加载时补上单层 GRU 的层号。"""
     state = weights.copy()
     for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
         key = "encoder.gru." + name
         if key in state and key + "_l0" not in state:
             state[key + "_l0"] = state.pop(key)
-    model.load_state_dict(state, strict=True)
-    model.encoder.gru.flatten_parameters()
-    for group in model.encoder.groups:
-        if state[f"encoder.embeddings.{group.name}.weight"][0].count_nonzero():
+    if initialize_critic and model.critic_encoder is not None:
+        # A BC checkpoint has actor weights and an unused value head.
+        state = {key: value for key, value in state.items() if not key.startswith("value_head.")}
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        expected_missing = {
+            key for key in model.state_dict() if key.startswith(("critic_encoder.", "value_head."))
+        }
+        if set(missing) != expected_missing or unexpected:
+            raise ValueError(f"BC checkpoint weights mismatch: {missing=}, {unexpected=}")
+    else:
+        model.load_state_dict(state, strict=True)
+    _validate_encoder(model.encoder, state, "encoder.")
+    if not initialize_critic and model.critic_encoder is not None:
+        _validate_encoder(model.critic_encoder, state, "critic_encoder.")
+
+
+def _validate_encoder(encoder: StateEncoder, state: dict[str, torch.Tensor], prefix: str) -> None:
+    encoder.gru.flatten_parameters()
+    for group in encoder.groups:
+        if state[f"{prefix}embeddings.{group.name}.weight"][0].count_nonzero():
             raise ValueError("Invalid embedding padding")
     if not (
-        model.encoder.denseMean.isfinite().all()
-        and model.encoder.denseStd.isfinite().all()
-        and (model.encoder.denseStd >= 0.001).all()
+        encoder.denseMean.isfinite().all()
+        and encoder.denseStd.isfinite().all()
+        and (encoder.denseStd >= 0.001).all()
     ):
         raise ValueError("Invalid normalization")
 
@@ -178,7 +235,9 @@ def export_weights(model: Policy, path: Path) -> None:
     """按 JsMacroBackend 的命名导出 JSON，省去价值头和辅助头。"""
     weights = {}
     for key, tensor in model.state_dict().items():
-        if key.startswith(("value_head.", "aux_heads.", "encoder.dense")):
+        if not key.startswith(("encoder.", "macro_head.", "delay_head.")) or key.startswith(
+            "encoder.dense"
+        ):
             continue
         name = (
             key.removeprefix("encoder.")

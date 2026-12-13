@@ -41,6 +41,7 @@ class ReadyActor:
     def __init__(self, model: Policy, width: int):
         self.model = model
         self.width = width
+        self.critic = model.critic_encoder is None
         self._graph: torch.cuda.CUDAGraph | None = None
         self._inputs: ActorInput | None = None
         self._output: ActorOutput | None = None
@@ -54,6 +55,7 @@ class ReadyActor:
             forced=inputs.forced,
             macro_mask=inputs.macro_mask,
             delay_mask=inputs.delay_mask,
+            critic=self.critic,
             macro_noise=inputs.macro_noise,
         )
         delay = (out.delay_logits.softmax(-1) / inputs.delay_noise).argmax(-1)
@@ -127,6 +129,6 @@ class ReadyActor:
         return ActorOutput(
             out.actions[:count].clone(),
             out.log_prob[:count].clone(),
-            out.value[:count].clone(),
+            out.value[:count].clone() if self.critic else out.value,
             out.state[:count].clone(),
         )

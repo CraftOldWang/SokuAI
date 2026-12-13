@@ -10,11 +10,94 @@ import torch
 
 from actor_parity import reference
 from ml.datasets import BCDataset
-from ml.networks import load_checkpoint
+from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
 from ml.train import bc
 from ml.train.recipes import starter
 from ml.train.run import TrainingRun
 from training_fixtures import WIDTH, TOKENS
+
+
+def test_actor_export_is_byte_identical_with_separate_critic(tmp_path):
+    block_ids = starter("ppo").blockIds
+    torch.manual_seed(58)
+    shared = Policy(StateEncoder(block_ids, 8), aux_heads={"unused": torch.nn.Linear(8, 2)})
+    torch.manual_seed(58)
+    separate = Policy(
+        StateEncoder(block_ids, 8),
+        aux_heads={"unused": torch.nn.Linear(8, 2)},
+        critic_mode="separate",
+    )
+    assert separate.critic_encoder is not None
+    with torch.no_grad():
+        separate.critic_encoder.out_ln.bias.fill_(4)
+        separate.value_head.get_parameter("bias").fill_(7)
+        separate.aux_heads["unused"].get_parameter("bias").fill_(9)
+        separate.register_buffer("training_only", torch.tensor(13))
+    shared_path = tmp_path / "shared" / "actor.json"
+    separate_path = tmp_path / "separate" / "actor.json"
+    for model, path in ((shared, shared_path), (separate, separate_path)):
+        path.parent.mkdir()
+        export_weights(model, path)
+    assert shared_path.read_bytes() == separate_path.read_bytes()
+    assert set(json.loads(separate_path.read_bytes())["weights"]) == {
+        "self_act_emb.weight",
+        "opp_act_emb.weight",
+        "self_card_emb.weight",
+        "opp_card_emb.weight",
+        "owner_emb.weight",
+        "enc.0.weight",
+        "enc.0.bias",
+        "enc.1.weight",
+        "enc.1.bias",
+        "gru.weight_ih_l0",
+        "gru.weight_hh_l0",
+        "gru.bias_ih_l0",
+        "gru.bias_hh_l0",
+        "out_ln.weight",
+        "out_ln.bias",
+        "macro_head.weight",
+        "macro_head.bias",
+        "macro_emb.weight",
+        "delay_head.0.weight",
+        "delay_head.0.bias",
+        "delay_head.2.weight",
+        "delay_head.2.bias",
+    }
+
+
+def test_separate_checkpoint_and_actor_only_inference(tmp_path):
+    model = Policy(StateEncoder(starter("ppo").blockIds, 8), critic_mode="separate")
+    assert model.critic_encoder is not None
+    with torch.no_grad():
+        model.critic_encoder.out_ln.bias.fill_(5)
+    checkpoint = tmp_path / "model.pt"
+    save_checkpoint(model, checkpoint, algorithm="ppo")
+    assert torch.load(checkpoint, weights_only=True)["critic_mode"] == "separate"
+    restored = load_checkpoint(checkpoint)
+    assert restored.critic_mode == "separate"
+    assert restored.critic_encoder is not None
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+    dense = torch.randn(2, WIDTH)
+    tokens = torch.zeros(2, TOKENS, dtype=torch.long)
+    carry = torch.randn(2, 8)
+    expected_features, expected_hidden = restored.critic_encoder(dense, tokens, carry)
+    with_critic = restored.infer(dense, tokens, critic_hidden=carry)
+    torch.testing.assert_close(with_critic.critic_hidden, expected_hidden)
+    torch.testing.assert_close(
+        with_critic.value, restored.value_head(expected_features).squeeze(-1)
+    )
+
+    def reject_critic(*_args):
+        pytest.fail("actor-only inference entered the critic")
+
+    restored.critic_encoder.register_forward_pre_hook(reject_critic)
+    restored.value_head.register_forward_pre_hook(reject_critic)
+    actor = restored.infer(dense, tokens, critic=False)
+    torch.testing.assert_close(actor.macro_logits, with_critic.macro_logits, rtol=0, atol=0)
+    torch.testing.assert_close(actor.delay_logits, with_critic.delay_logits, rtol=0, atol=0)
+    torch.testing.assert_close(actor.hidden, with_critic.hidden, rtol=0, atol=0)
+    assert actor.critic_hidden is None and actor.value.numel() == 0
 
 
 def test_train_statistics_and_export_parity(tmp_path):

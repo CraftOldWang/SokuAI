@@ -4,6 +4,7 @@ import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 
 from ml.networks import Policy, export_weights
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
@@ -118,7 +119,9 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
                 rebalance=assignment.assign,
             )
             for _ in range(r.updates):
-                ppo.optimize(run, reported(collector.collect(r.stepsPerUpdate)))
+                started = perf_counter()
+                batch = reported(collector.collect(r.stepsPerUpdate))
+                ppo.optimize(run, batch, update_started=started)
         else:
             grouped = GroupedRolloutCollector(run.model, None, r.gamma, r.groupSize, sink=run.sink)
             groups = count // r.groupSize
