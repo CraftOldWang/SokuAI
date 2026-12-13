@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 Record = dict[str, Any]
+Roots = Path | Sequence[Path]
 
 
 def read_json(path: Path) -> Record:
@@ -56,16 +59,19 @@ def read_report(directory: Path) -> Record:
             if source in values:
                 row[card] = values[source]
         # 统一看板用嵌套路径绘图。旧版训练记录缺少分项时不补零。
-        if "rollout.worker_imbalance_ratio" in values:
+        imbalance = values.get("rollout.worker_imbalance_ratio")
+        if any(k.startswith(("rollout.", "train.", "worker.")) for k in values):
             row["pipeline"] = {
                 "fps": values.get("rollout.fps"),
                 "totalFps": values.get("train.total_fps"),
-                "imbalance": values["rollout.worker_imbalance_ratio"],
-                "imbalanced": values["rollout.worker_imbalance_ratio"] > 1.5,
+                "imbalance": imbalance,
+                "imbalanced": imbalance is not None and imbalance > 1.5,
                 "cudaMs": values.get("train.cuda_ms"),
                 "worker": {k[7:]: v for k, v in values.items() if k.startswith("worker.")},
             }
-        if "rollout_ms" in values and "train_ms" in values:
+        if "update_wall_ms" in values:
+            row["updateSec"] = values["update_wall_ms"] / 1000
+        elif "rollout_ms" in values and "train_ms" in values:
             row["updateSec"] = (values["rollout_ms"] + values["train_ms"]) / 1000
         rows[step] = row
 
@@ -81,7 +87,11 @@ def read_report(directory: Path) -> Record:
                         raise
                     break
     if latest.is_file():
-        ingest(read_json(latest))
+        try:
+            ingest(read_json(latest))
+        except (FileNotFoundError, json.JSONDecodeError):
+            if not rows:
+                raise
     return {
         "algorithm": algorithm,
         "arch": "bc_macro" if algorithm == "bc" else "gru_macro",
@@ -188,6 +198,7 @@ REPORTS = {
     "eval": "eval.json",
     "coach": "coach.json",
     "benchmarks": "benchmarks.json",
+    "scorecard": "scorecard.json",
     "validation": "validation.json",
     "bc_health": "bc_health.json",
 }
@@ -199,7 +210,27 @@ def regular(path: Path) -> bool:
     return not path.is_symlink() and path.is_file()
 
 
-def run_paths(root: Path) -> dict[str, Path]:
+def regular_directory(path: Path) -> bool:
+    """排除符号链接和 Windows 目录联接。"""
+    return path.is_dir() and not path.is_symlink() and not (
+        hasattr(path, "is_junction") and path.is_junction()
+    )
+
+
+def checkpoints(directory: Path) -> list[Path]:
+    """只收录有评测产物的更新目录。"""
+    names = ("eval.json", "coach.json", "scorecard.json", "benchmarks.json")
+    return sorted(
+        (
+            p for p in directory.glob("u[0-9]*")
+            if p.name[1:].isdecimal() and regular_directory(p)
+            and any(regular(p / name) for name in names)
+        ),
+        key=lambda p: int(p.name[1:]),
+    )
+
+
+def _root_paths(root: Path) -> dict[str, Path]:
     """发现根目录和直接子目录的实验，兼容旧版独立指标文件。"""
     if not root.is_dir():
         return {}
@@ -209,11 +240,35 @@ def run_paths(root: Path) -> dict[str, Path]:
             tag = path.stem.removeprefix("youmu_").removesuffix("_metrics")
             if tag not in paths or path.name.startswith("youmu_"):
                 paths[tag] = path.with_suffix(".json")
+    direct = any(regular(root / name) for name in FILES)
     for folder in (root, *root.iterdir()):
-        if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+        if not regular_directory(folder):
             continue
-        if any(regular(folder / name) for name in FILES):
+        if direct and folder != root and re.fullmatch(r"u[0-9]+", folder.name):
+            continue
+        if any(regular(folder / name) for name in FILES) or (folder != root and checkpoints(folder)):
             paths[folder.name] = folder
+    return paths
+
+
+def run_paths(root: Roots) -> dict[str, Path]:
+    """多个来源使用父目录简称，重名时按参数顺序编号。"""
+    roots = list(dict.fromkeys([root] if isinstance(root, Path) else root))
+    if len(roots) == 1:
+        return _root_paths(roots[0])
+    paths: dict[str, Path] = {}
+    used: set[str] = set()
+    for directory in roots:
+        base = directory.parent if directory.name in {"runs", "models", "ml-models"} else directory
+        name = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", base.absolute().name) or "root"
+        prefix = name
+        suffix = 2
+        while prefix in used:
+            prefix = f"{name}-{suffix}"
+            suffix += 1
+        used.add(prefix)
+        for tag, path in _root_paths(directory).items():
+            paths[f"{prefix}/{tag}"] = path
     return paths
 
 
@@ -253,7 +308,8 @@ def load_run(path: Path, *, summary_only: bool = False) -> Record:
     if any(source.is_symlink() for source in sources):
         raise ValueError("Linked run file")
     data = read_metrics(directory if modern else path)
-    data["mtime"] = max(source.stat().st_mtime_ns for source in sources if regular(source)) / 1e9
+    times = [source.stat().st_mtime_ns for source in sources if regular(source)]
+    data["mtime"] = (max(times) if times else directory.stat().st_mtime_ns) / 1e9
     if summary_only:
         return data
     if modern:
@@ -281,7 +337,7 @@ def load_run(path: Path, *, summary_only: bool = False) -> Record:
     return data
 
 
-def discover_runs(root: Path, tag: str | None = None, *, summary_only: bool = False) -> list[tuple[Record, Record]]:
+def discover_runs(root: Roots, tag: str | None = None, *, summary_only: bool = False) -> list[tuple[Record, Record]]:
     """按最近更新时间返回摘要和对应数据，指定名称时只读取该实验。"""
     runs: list[tuple[Record, Record]] = []
     for name, path in run_paths(root).items():
@@ -300,6 +356,7 @@ def discover_runs(root: Path, tag: str | None = None, *, summary_only: bool = Fa
             "tag": name, "mtime": data["mtime"], "live": time.time() - data["mtime"] < 120,
             "updatesCount": len(rows), "latestUpdate": rows[-1].get("update") if rows else None,
             "elapsedTime": total, "avgUpdateTime": mean,
+            "elapsedSeconds": elapsed, "avgUpdateSeconds": average,
         }
         runs.append((summary, data))
     return sorted(runs, key=lambda pair: (-pair[0]["mtime"], pair[0]["tag"]))

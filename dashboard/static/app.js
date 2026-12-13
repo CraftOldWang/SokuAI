@@ -28,11 +28,31 @@ function series(key, label, color, side = 'left', percent = false) {
   };
 }
 
-function chartConfigs(updates, baseline, arch) {
-  if (updates.some((row) => Number.isFinite(row.loss)))
+function chartConfigs(updates, baseline, arch, algorithm) {
+  const workerStages = {
+    advance_ms: '战斗推进',
+    p1_plan_ms: '己方规划',
+    opp_plan_ms: '对手规划',
+    opp_infer_ms: '对手推理',
+  };
+  const workerKeys = [...new Set([
+    ...Object.keys(workerStages),
+    ...updates.flatMap((row) => Object.keys(row).filter((key) => key.startsWith('worker.'))
+      .map((key) => key.slice(7))),
+  ])];
+  const modernKeys = [
+    'loss', 'value_loss', 'grad_norm_pre_clip', 'grad_norm_actor_pre_clip',
+    'grad_norm_critic_pre_clip', 'actor_clip_fraction', 'critic_clip_fraction', 'clip_fraction',
+    'actor_update_norm', 'critic_update_norm', 'damage_dealt_per_1k', 'damage_taken_per_1k',
+    'win_rate', 'explained_variance', 'approx_kl', 'rollout.fps', 'train.total_fps',
+    'rollout.worker_imbalance_ratio', 'train.cuda_ms', 'critic_rollout_ms', 'update_wall_ms',
+    ...workerKeys.map((key) => `worker.${key}`),
+  ];
+  if (algorithm === 'ppo' || updates.some((row) => modernKeys.some((key) => Number.isFinite(row[key]))))
     return [
       {
         title: 'Training loss',
+        section: 'comparison',
         left: 'Loss',
         xLabel: 'Update',
         series: [series('loss', 'Loss', 0)],
@@ -43,12 +63,14 @@ function chartConfigs(updates, baseline, arch) {
         series: [series('optimizer_steps', '实际更新', 0)],
       },
       {
-        title: '裁剪前梯度范数',
+        title: '裁剪前梯度范数 · Actor 与 Critic',
         left: 'L2',
         floor: 0,
         series: [
           series('grad_norm_pre_clip', '均值', 0),
           series('grad_norm_pre_clip_max', '最大值', 1),
+          series('grad_norm_actor_pre_clip', 'Actor', 2),
+          series('grad_norm_critic_pre_clip', 'Critic', 3),
         ],
       },
       {
@@ -69,17 +91,31 @@ function chartConfigs(updates, baseline, arch) {
         series: [
           series('grad_clip_fraction', '梯度超限的优化步', 0, 'left', true),
           series('clip_fraction', '更新后概率比超限的决策', 1, 'left', true),
+          series('actor_clip_fraction', 'Actor 梯度超限的优化步', 2, 'left', true),
+          series('critic_clip_fraction', 'Critic 梯度超限的优化步', 3, 'left', true),
         ],
       },
       {
-        title: '更新后策略变化',
-        left: '近似 KL',
-        series: [series('approx_kl', '相对采集策略', 0)],
+        title: '实际参数更新范数',
+        left: 'L2',
+        floor: 0,
+        series: [series('actor_update_norm', 'Actor', 0), series('critic_update_norm', 'Critic', 1)],
+      },
+      {
+        title: '策略状态',
+        left: 'KL',
+        right: '策略熵',
+        series: [
+          series('approx_kl', 'PPO 近似 KL', 0),
+          series('kl', '相对 BC 的 KL', 2),
+          series('entropy', '策略熵', 1, 'right'),
+        ],
       },
       {
         title: '价值预测',
         left: '解释方差',
-        series: [series('explained_variance', '采集时估值', 0)],
+        right: '损失',
+        series: [series('explained_variance', '解释方差', 0), series('value_loss', '价值损失', 1, 'right')],
       },
       {
         title: '每千战斗帧伤害',
@@ -90,10 +126,55 @@ function chartConfigs(updates, baseline, arch) {
           series('damage_taken_per_1k', '承受', 1),
         ],
       },
+      {
+        title: '胜率',
+        section: 'comparison',
+        left: '%',
+        leftRange: [0, 100],
+        series: [series('win_rate', '胜率', 0, 'left', true)],
+      },
+      {
+        title: '采集与训练吞吐',
+        section: 'pipeline',
+        left: 'FPS',
+        floor: 0,
+        series: [series('rollout.fps', '采集', 0), series('train.total_fps', '含训练', 1)],
+      },
+      {
+        title: '工作进程负载与训练耗时',
+        section: 'pipeline',
+        left: '最慢 / 平均',
+        right: 'ms / 更新',
+        baselines: [{ label: '失衡阈值 1.5×', value: 1.5, color: palette[4] }],
+        series: [series('rollout.worker_imbalance_ratio', '耗时比', 0), series('train.cuda_ms', '训练 CUDA', 2, 'right')],
+      },
+      {
+        title: '采集与更新耗时',
+        section: 'pipeline',
+        left: 'ms / 更新',
+        floor: 0,
+        series: [
+          series('rollout_ms', '采集', 0),
+          series('train_ms', '训练', 1),
+          series('critic_rollout_ms', 'Critic 采集', 2),
+          series('update_wall_ms', '总耗时', 3),
+        ],
+      },
+      {
+        title: '工作进程耗时合计',
+        section: 'pipeline',
+        left: 'ms / 更新',
+        floor: 0,
+        series: workerKeys.map((key, i) => series(`worker.${key}`, workerStages[key] ?? key, i)),
+      },
     ]
       .map((config) => ({
         ...config,
         series: config.series.filter((line) => updates.some((row) => valueAt(row, line) !== null)),
+      }))
+      .map((config) => ({
+        ...config,
+        right: config.series.some((line) => line.side === 'right') ? config.right : undefined,
       }))
       .filter((config) => config.series.length);
   if (arch === 'bc_macro')
@@ -333,9 +414,77 @@ function element(parent, name, className, label) {
   return node;
 }
 
+let tooltipOwner;
+let tooltipLines;
+
+function showLiveTooltip(node, lines, point) {
+  const tooltip = document.getElementById('live-tooltip') ?? element(document.body, 'div', 'live-tooltip');
+  if (!tooltip.id) {
+    tooltip.id = 'live-tooltip';
+    tooltip.setAttribute('role', 'tooltip');
+  }
+  if (tooltipOwner !== node) {
+    tooltipOwner?.removeAttribute('aria-describedby');
+    tooltipOwner = node;
+    node.setAttribute('aria-describedby', tooltip.id);
+  }
+  if (tooltipLines !== lines) {
+    tooltipLines = lines;
+    tooltip.replaceChildren();
+    lines.forEach((line, i) => element(tooltip, i === 0 ? 'strong' : 'div', '', line));
+  }
+  tooltip.hidden = false;
+  const { width, height } = tooltip.getBoundingClientRect();
+  const viewport = document.documentElement;
+  const margin = 8;
+  const offset = 14;
+  const position = (coordinate, size, edge) => {
+    const after = coordinate + offset;
+    const preferred = after + size <= edge - margin ? after : coordinate - offset - size;
+    return Math.max(margin, Math.min(preferred, edge - size - margin));
+  };
+  tooltip.style.left = position(point.clientX, width, viewport.clientWidth) + 'px';
+  tooltip.style.top = position(point.clientY, height, viewport.clientHeight) + 'px';
+}
+
+function hideLiveTooltip(node) {
+  if (tooltipOwner !== node) return;
+  const tooltip = document.getElementById('live-tooltip');
+  if (tooltip) tooltip.hidden = true;
+  node?.removeAttribute('aria-describedby');
+  tooltipOwner = undefined;
+}
+
+function attachTooltip(node, lines) {
+  if (node.tabIndex < 0) node.tabIndex = 0;
+  const show = (point) => showLiveTooltip(node, typeof lines === 'function' ? lines() : lines, point);
+  const hide = () => hideLiveTooltip(node);
+  node.addEventListener('pointerenter', (event) => {
+    // 横向滚动到键盘焦点时，静止指针也会进入另一格。
+    if (tooltipOwner !== document.activeElement) show(event);
+  });
+  node.addEventListener('pointermove', show);
+  node.addEventListener('pointerleave', hide);
+  node.addEventListener('focusin', () => {
+    const { left, bottom } = node.getBoundingClientRect();
+    show({ clientX: left, clientY: bottom });
+  });
+  node.addEventListener('focusout', (event) => {
+    if (!node.contains(event.relatedTarget)) hide();
+  });
+  node.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') hide();
+  });
+}
+
+function rawValueAt(row, line) {
+  const value = row[line.key] ?? line.key.split('.').reduce((obj, key) => obj?.[key], row);
+  return Number.isFinite(value) ? value : null;
+}
+
 function valueAt(row, line) {
-  const value = line.key.split('.').reduce((obj, key) => obj?.[key], row);
-  return Number.isFinite(value) ? (line.percent ? value * 100 : value) : null;
+  const value = rawValueAt(row, line);
+  return value !== null && line.percent ? value * 100 : value;
 }
 
 function domain(values, floor) {
@@ -534,7 +683,18 @@ function behaviorConfigs(updates) {
   return configs.filter((config) => config.series.length);
 }
 
-function drawChart(config, updates, chartIndex, container = charts) {
+const initial = document.getElementById('chart-data');
+const byId = (id) => document.getElementById(id);
+const offline = initial
+  ? [JSON.parse(initial.textContent), ...Object.values(JSON.parse(byId('static-runs').textContent))]
+  : null;
+const compared = new Set();
+let primary,
+  pending,
+  paused = false;
+const format = (value) => (Number.isFinite(value) ? String(+value.toPrecision(6)) : (value ?? '—'));
+
+function drawChart(config, updates, container = charts) {
   const panel = element(container, 'article', 'panel');
   element(panel, 'h2', '', config.title);
   const keys = element(panel, 'div', 'chart-keys');
@@ -610,7 +770,7 @@ function drawChart(config, updates, chartIndex, container = charts) {
 
   for (const line of baselines) {
     const height = y(line.value, 'left');
-    const mark = svgNode(svg, 'line', {
+    svgNode(svg, 'line', {
       x1: left,
       x2: right,
       y1: height,
@@ -619,7 +779,6 @@ function drawChart(config, updates, chartIndex, container = charts) {
       'stroke-width': 2,
       'stroke-dasharray': '7 6',
     });
-    svgNode(mark, 'title', {}, line.label + ': ' + line.value);
   }
   for (const line of config.series) {
     let path = '';
@@ -670,66 +829,82 @@ function drawChart(config, updates, chartIndex, container = charts) {
     visibility: 'hidden',
     'pointer-events': 'none',
   });
-  const tooltip = element(plot, 'div', 'tooltip');
-  tooltip.hidden = true;
-  tooltip.id = 'tooltip-' + chartIndex;
-  tooltip.setAttribute('aria-live', 'polite');
+  const highlights = svgNode(svg, 'g', { visibility: 'hidden', 'pointer-events': 'none' });
+  const markers = config.series.map((line) => svgNode(highlights, 'circle', {
+    r: 6, fill: line.color, class: 'cursor-point',
+  }));
   svg.setAttribute('tabindex', '0');
-  svg.setAttribute('aria-describedby', tooltip.id);
+  svg.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Escape');
   let activeIndex = null;
+  let lines;
 
-  function show(index) {
-    if (activeIndex === index) return;
-    activeIndex = index;
+  function show(index, pointer) {
     const row = updates[index];
-    svg.dataset.activeUpdate = row.update;
-    cursor.setAttribute('x1', x(row.update));
-    cursor.setAttribute('x2', x(row.update));
-    cursor.setAttribute('visibility', 'visible');
-    tooltip.replaceChildren();
-    element(tooltip, 'strong', '', (config.xLabel || 'Update') + ' ' + row.update);
-    for (const line of config.series) {
-      const value = valueAt(row, line);
-      let label = '—';
-      if (value !== null) {
-        label = line.percent ? Number(value.toPrecision(15)) + '%' : String(value);
-        const macros = row.behavior?.byOpponent?.[line.macroKey]?.top2Macros;
-        if (line.macroKey && macros?.length) label += ' (macro IDs ' + macros.join(', ') + ')';
-      }
-      element(tooltip, 'div', '', line.label + ': ' + label);
+    const position = x(row.update);
+    if (activeIndex !== index) {
+      activeIndex = index;
+      svg.dataset.activeUpdate = row.update;
+      cursor.setAttribute('x1', position);
+      cursor.setAttribute('x2', position);
+      cursor.setAttribute('visibility', 'visible');
+      highlights.setAttribute('visibility', 'visible');
+      lines = [(config.xLabel || 'Update') + ' ' + row.update];
+      config.series.forEach((line, i) => {
+        const raw = rawValueAt(row, line);
+        const marker = markers[i];
+        let label = '—';
+        if (raw === null) {
+          marker.setAttribute('visibility', 'hidden');
+        } else {
+          const value = valueAt(row, line);
+          marker.removeAttribute('visibility');
+          marker.setAttribute('cx', position);
+          marker.setAttribute('cy', y(value, line.side));
+          label = line.percent ? `${raw} (${value}%)` : String(raw);
+          const macros = row.behavior?.byOpponent?.[line.macroKey]?.top2Macros;
+          if (macros?.length) label += ' (macro IDs ' + macros.join(', ') + ')';
+        }
+        lines.push(line.label + ': ' + label);
+      });
+      for (const line of baselines) lines.push(line.label + ': ' + line.value);
     }
-    for (const line of baselines) element(tooltip, 'div', '', line.label + ': ' + line.value);
-    tooltip.hidden = false;
+    if (pointer) {
+      showLiveTooltip(svg, lines, pointer);
+    } else {
+      const matrix = svg.getScreenCTM();
+      if (!matrix) return;
+      const { x: clientX, y: clientY } = new DOMPoint(position, top).matrixTransform(matrix);
+      showLiveTooltip(svg, lines, { clientX, clientY });
+    }
   }
 
   function hide() {
     activeIndex = null;
     delete svg.dataset.activeUpdate;
     cursor.setAttribute('visibility', 'hidden');
-    tooltip.hidden = true;
+    highlights.setAttribute('visibility', 'hidden');
+    hideLiveTooltip(svg);
   }
 
-  svg.addEventListener('pointermove', (event) => {
-    const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(
-      svg.getScreenCTM().inverse(),
-    );
-    if (point.x < left || point.x > right || point.y < top || point.y > bottom) {
-      hide();
-      return;
+  const followPointer = (event) => {
+    const matrix = svg.getScreenCTM();
+    if (!matrix) return;
+    const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+    let start = 0;
+    let end = updates.length - 1;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (point.x > x(updates[middle].update)) start = middle + 1;
+      else end = middle;
     }
-    let nearest = 0;
-    for (let i = 1; i < updates.length; i++) {
-      if (
-        Math.abs(x(updates[i].update) - point.x) < Math.abs(x(updates[nearest].update) - point.x)
-      ) {
-        nearest = i;
-      }
-    }
-    show(nearest);
-  });
+    const previous = start > 0 && point.x - x(updates[start - 1].update) < x(updates[start].update) - point.x;
+    show(previous ? start - 1 : start, event);
+  };
+  svg.addEventListener('pointerenter', followPointer);
+  svg.addEventListener('pointermove', followPointer);
   svg.addEventListener('pointerleave', hide);
-  svg.addEventListener('focus', () => show(updates.length - 1));
-  svg.addEventListener('blur', hide);
+  svg.addEventListener('focusin', () => show(updates.length - 1));
+  svg.addEventListener('focusout', hide);
   svg.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') hide();
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
@@ -741,50 +916,37 @@ function drawChart(config, updates, chartIndex, container = charts) {
   return { svg, show, hide };
 }
 
-function renderCharts(updates, baseline, arch, preserve = false) {
+function renderCharts(updates, baseline, arch, algorithm) {
   const containers = [charts, pipelineCharts, behaviorCharts];
-  const previous = preserve
-    ? containers.flatMap((container) => [...container.querySelectorAll('svg')])
-    : [];
+  const previous = containers.flatMap((container) => [...container.querySelectorAll('svg')]);
   const focused = previous.indexOf(document.activeElement);
-  const active = previous.map((svg) => svg.dataset.activeUpdate);
+  const active = previous[focused]?.dataset.activeUpdate;
   for (const container of containers) container.replaceChildren();
-  const normal = updates.length
-    ? chartConfigs(updates, baseline, arch).filter((config) => config.title !== 'Training loss')
-    : [];
-  const pipelineRows = updates.filter((row) => row.pipeline);
-  const pipeline = pipelineConfigs(pipelineRows);
+  const configs = updates.length ? chartConfigs(updates, baseline, arch, algorithm) : [];
+  // 总览已按实验叠加损失和胜率。
+  const normal = configs.filter((config) => !config.section);
+  const modernPipeline = configs.filter((config) => config.section === 'pipeline');
+  const modernTitles = new Set(modernPipeline.map((config) => config.title));
+  const pipeline = pipelineConfigs(updates).filter((config) => !modernTitles.has(config.title));
   const behaviorRows = updates.filter((row) => row.behavior);
   const behavior = behaviorConfigs(behaviorRows);
-  document.getElementById('pipeline').hidden = !pipeline.length;
+  document.getElementById('pipeline').hidden = !(pipeline.length || modernPipeline.length);
   document.getElementById('behavior').hidden = !behavior.length;
   const groups = [
     [normal, updates, charts],
-    [pipeline, pipelineRows, pipelineCharts],
+    [[...modernPipeline, ...pipeline], updates, pipelineCharts],
     [behavior, behaviorRows, behaviorCharts],
   ];
   groups
     .flatMap(([configs, rows, container]) => configs.map((config) => ({ config, rows, container })))
     .forEach(({ config, rows, container }, index) => {
-      const chart = drawChart(config, rows, index, container);
-      if (!chart) return;
-      if (index === focused) chart.svg.focus({ preventScroll: true });
-      const selected = rows.findIndex((row) => String(row.update) === active[index]);
+      const chart = drawChart(config, rows, container);
+      if (!chart || index !== focused) return;
+      chart.svg.focus({ preventScroll: true });
+      const selected = rows.findIndex((row) => String(row.update) === active);
       if (selected >= 0) chart.show(selected);
-      else if (index === focused) chart.hide();
     });
 }
-
-const initial = document.getElementById('chart-data');
-const byId = (id) => document.getElementById(id);
-const offline = initial
-  ? [JSON.parse(initial.textContent), ...Object.values(JSON.parse(byId('static-runs').textContent))]
-  : null;
-const compared = new Set();
-let primary,
-  pending,
-  paused = false;
-const format = (value) => (Number.isFinite(value) ? String(+value.toPrecision(6)) : (value ?? '—'));
 
 function panel(parent, title, headings) {
   const box = element(parent, 'article', 'panel');
@@ -850,7 +1012,7 @@ function overview(runs) {
     奖励: last.reward ?? last.rollingAvgReward ?? (run.algorithm === 'bc' ? null : last.mean_reward),
     总耗时: run.elapsedTime,
     每轮耗时: run.avgUpdateTime,
-    [last.pipeline?.totalFps != null ? '采集 FPS' : '吞吐']: last.fps,
+    [last.pipeline?.totalFps != null ? '采集 FPS' : '吞吐']: last.pipeline?.fps ?? last.fps,
     '含训练 FPS': last.pipeline?.totalFps,
     '最慢 / 平均': Number.isFinite(last.pipeline?.imbalance)
       ? last.pipeline.imbalance.toFixed(2) + '×' + (last.pipeline.imbalanced ? ' · 负载失衡' : '')
@@ -858,13 +1020,24 @@ function overview(runs) {
   };
   const rate = last.winRate ?? last.rollingWinRate ?? (run.algorithm === 'bc' ? null : last.win_rate);
   if (Number.isFinite(rate)) stats.胜率 = format(rate * 100) + '%';
-  if (Number.isFinite(last.explainedVariance)) stats['解释方差'] = last.explainedVariance;
+  stats['解释方差'] = last.explainedVariance ?? last.explained_variance;
+  const rawStats = {
+    总耗时: Number.isFinite(run.elapsedSeconds) ? run.elapsedSeconds + ' s' : null,
+    每轮耗时: Number.isFinite(run.avgUpdateSeconds) ? run.avgUpdateSeconds + ' s' : null,
+    '最慢 / 平均': last.pipeline?.imbalance,
+    胜率: Number.isFinite(rate) ? `${rate} (${rate * 100}%)` : null,
+  };
   for (const [title, value] of Object.entries(stats)) {
     if (value == null || value === '—') continue;
     const card = element(cards, 'article', 'card');
     if (title === '最慢 / 平均' && last.pipeline.imbalanced) card.classList.add('alert');
     element(card, 'h2', '', title);
     element(card, 'strong', '', format(value));
+    const details = [title, String(rawStats[title] ?? value)];
+    if (title === '胜率' && rate === last.win_rate && Number.isFinite(last.wins) && Number.isFinite(last.losses)) {
+      details.push(`${last.wins} / (${last.wins} + ${last.losses})`);
+    }
+    attachTooltip(card, details);
   }
   for (const item of runs) {
     if (!item.recipe || !Object.keys(item.recipe).length) continue;
@@ -874,7 +1047,7 @@ function overview(runs) {
   }
   const metrics = [
     ['损失', (row) => row.loss ?? row.train_loss ?? row.policyLoss],
-    ['奖励', (row) => row.reward ?? row.rollingAvgReward ?? row.avgReward],
+    ['奖励', (row) => row.reward ?? row.rollingAvgReward ?? row.avgReward ?? row.mean_reward],
     ['胜率 (%)', (row) => row.winRate ?? row.rollingWinRate ?? row.win_rate, true],
   ];
   for (const [title, read, percent] of metrics) {
@@ -895,12 +1068,11 @@ function overview(runs) {
       drawChart(
         { title, left: title, series: lines, connect: true },
         [...steps.values()].sort((a, b) => a.update - b.update),
-        title,
         plots,
       );
   }
   if (!run.updates.length) element(plots, 'p', 'muted', '暂无训练更新');
-  renderCharts(run.updates, run.baseline ?? run.evaluations?.v01 ?? {}, run.arch, true);
+  renderCharts(run.updates, run.baseline ?? run.evaluations?.v01 ?? {}, run.arch, run.algorithm);
 }
 
 // GPU 计时可能延后返回，分位数按独立样本计算。
@@ -1030,7 +1202,10 @@ async function refresh() {
   const request = new AbortController();
   pending = request;
   try {
-    const runs = offline ?? (await getJSON('/api/runs', request.signal));
+    const [runs] = await Promise.all([
+      offline ?? getJSON('/api/runs', request.signal),
+      window.refreshComparison?.(request.signal),
+    ]);
     if (!runs.some((run) => run.tag === primary)) primary = runs[0]?.tag;
     picker(runs);
     if (!runs.length) {
@@ -1052,6 +1227,7 @@ async function refresh() {
   } catch (error) {
     if (!request.signal.aborted) byId('status').textContent = '读取失败 · ' + error.message;
   } finally {
+    if (tooltipOwner && !tooltipOwner.isConnected) hideLiveTooltip(tooltipOwner);
     if (pending === request) pending = null;
   }
 }

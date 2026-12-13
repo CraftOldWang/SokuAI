@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import quote
 
+from .compare import compare_rows
 from .data import Record, display_elapsed, load_run, read_json, timing_labels, training_timing
 
 STATIC = Path(__file__).with_name("static")
@@ -229,6 +230,7 @@ def dashboard_run(tag: str, models_dir: Path, metrics_path: Path | None = None) 
     if "updates" in metrics:
         elapsed, average, _ = training_timing(metrics)
         metrics["elapsedTime"], metrics["avgUpdateTime"] = timing_labels(elapsed, average)
+        metrics["elapsedSeconds"], metrics["avgUpdateSeconds"] = elapsed, average
     if "epochs" in metrics and "updates" not in metrics:
         best = metrics["bestValMetrics"]
         cards = [
@@ -282,13 +284,17 @@ def render_dashboard(
 
     额外训练名须唯一，发布的每个模型都要有配套的 JSON 和二进制文件。
     """
-    run = dashboard_run(tag, models_dir, metrics_path)
+    primary = metrics_path or resolve_run(models_dir, tag)
+    run = dashboard_run(tag, models_dir, primary)
+    comparison = compare_rows(primary, tag) if primary.is_dir() else []
     runs: dict[str, Record] = {}
     for path in additional_metrics:
         name = path.stem.removesuffix("_metrics")
         if name == tag or name in runs:
             raise ValueError(f"Duplicate dashboard run: {name}")
         runs[name] = dashboard_run(name, models_dir, path)
+        if path.is_dir():
+            comparison.extend(compare_rows(path, name))
     controls = ""
     if published_models:
         rows = []
@@ -314,13 +320,15 @@ def render_dashboard(
     page = (STATIC / "index.html").read_text("utf8")
     page = page.replace('<link rel="stylesheet" href="static/styles.css">',
                         "<style>" + (STATIC / "styles.css").read_text("utf8") + "</style>")
-    page = page.replace('<script src="static/app.js"></script>',
-                        "<script>" + (STATIC / "app.js").read_text("utf8") + "</script>")
+    for script in ("compare.js", "app.js"):
+        page = page.replace(f'<script src="static/{script}"></script>',
+                            "<script>" + (STATIC / script).read_text("utf8") + "</script>")
     if bo3_dir is not None:
         controls += bo3_benchmark(bo3_dir)
     return (page.replace("<!--downloads-->", controls)
                 .replace("<!--cards-->", run["cards"])
                 .replace("<!--payload-->",
+                    f'<script type="application/json" id="compare-data">{chart_data_json({"rows": comparison})}</script>'
                     f'<script type="application/json" id="chart-data">{chart_data_json(run)}</script>'
                     f'<script type="application/json" id="static-runs">{chart_data_json(runs)}</script>'))
 

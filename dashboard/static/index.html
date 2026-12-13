@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>训练与评测 · Soku AI</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="static/styles.css">
 </head>
 <body>
@@ -16,6 +17,23 @@
       <button id="refresh" hidden>立即刷新</button>
     </div>
   </header>
+  <nav aria-label="看板视图">
+    <button data-view="compare" aria-pressed="false" aria-controls="compare">跨实验 BO3 与教练对比</button>
+    <button data-view="overview" aria-pressed="true">训练总览与曲线</button>
+    <button data-view="performance" aria-pressed="false">系统与 GPU 性能监控</button>
+    <button data-view="diagnostics" aria-pressed="false">AI 教练行为体检与四项基准</button>
+  </nav>
+  <section id="compare" class="panel compare-panel" aria-labelledby="compare-heading" hidden>
+    <h2 id="compare-heading">Cross-Run BO3 &amp; Coach Comparison</h2>
+    <p id="compare-status" class="hint" role="status">正在读取评测</p>
+    <div id="compare-table-wrap" class="table-wrap compare-table-wrap" tabindex="0"
+      role="region" aria-labelledby="compare-heading" hidden>
+      <table class="compare-table" aria-describedby="compare-status">
+        <thead id="compare-columns"></thead>
+        <tbody id="compare-rows"></tbody>
+      </table>
+    </div>
+  </section>
   <!-- 以首选实验为主，勾选其他实验叠加曲线和诊断列。 -->
   <details open class="panel">
     <summary>选择实验与对比项</summary>
@@ -27,11 +45,6 @@
     </div>
   </details>
   <!--downloads-->
-  <nav aria-label="看板视图">
-    <button data-view="overview" aria-pressed="true">训练总览与曲线</button>
-    <button data-view="performance" aria-pressed="false">系统与 GPU 性能监控</button>
-    <button data-view="diagnostics" aria-pressed="false">AI 教练行为体检与四项基准</button>
-  </nav>
   <section id="overview">
     <div id="kpis" class="kpis"><!--cards--></div>
     <div id="comparison" class="charts"></div>
@@ -54,6 +67,7 @@
   </section>
 </main>
 <!--payload-->
+<script src="static/compare.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

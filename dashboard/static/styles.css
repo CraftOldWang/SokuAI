@@ -119,21 +119,37 @@ svg text {
   stroke: #a7b7cc;
   stroke-dasharray: 4 4;
 }
-.tooltip {
-  position: absolute;
-  top: 8px;
-  right: 8px;
+.cursor-point {
+  stroke: var(--panel);
+  stroke-width: 2;
+}
+.live-tooltip {
+  position: fixed;
   pointer-events: none;
-  z-index: 1;
-  padding: 8px 12px;
-  background: var(--page);
-  border: 1px solid var(--line);
+  z-index: 100;
+  width: max-content;
+  max-width: min(34rem, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  padding: 10px 14px;
+  background: #08121ff7;
+  border: 1px solid #42677f;
+  box-shadow: 0 6px 24px #0006;
   border-radius: 8px;
-  font-size: 12px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
-.tooltip strong {
+.live-tooltip strong {
   display: block;
+  color: #8fe6fb;
+  margin-bottom: 3px;
+}
+.card:focus-visible,
+table :focus-visible {
+  outline: 2px solid #62d9f3;
+  outline-offset: -2px;
 }
 .benchmark {
   margin-bottom: 14px;
@@ -301,6 +317,89 @@ td.warning {
 [hidden] {
   display: none;
 }
+.compare-panel {
+  margin-bottom: 14px;
+}
+.compare-table {
+  border-spacing: 0;
+  border-collapse: separate;
+}
+.compare-table thead {
+  z-index: 2;
+}
+.compare-table thead th {
+  background: var(--page);
+}
+.compare-table thead tr:first-child th[colspan] {
+  color: var(--muted);
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+}
+.compare-table th[aria-sort='descending']::after {
+  content: ' ↓';
+  color: #8fe6fb;
+}
+.compare-table .compare-label {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 10rem;
+  max-width: 20rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: inset -1px 0 var(--line);
+}
+.compare-table tbody .compare-label {
+  background: var(--panel);
+}
+.compare-table tbody tr:hover .compare-label {
+  background: #1c2b40;
+}
+.compare-table tbody .compare-anchor,
+.compare-table tbody .compare-anchor .compare-label {
+  background: #152f40;
+}
+.compare-table .compare-group-start {
+  border-left: 1px solid var(--line);
+}
+.compare-table td,
+.compare-table tbody th {
+  font-size: 13px;
+}
+.compare-table [data-compare-focus]:focus-visible,
+.compare-table-wrap:focus-visible {
+  outline: 2px solid #64dcf4;
+  outline-offset: -2px;
+}
+.compare-delta,
+.compare-checkpoint,
+.compare-baseline {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.compare-baseline {
+  color: #8fe6fb;
+}
+.compare-badge {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #303c4e;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+}
+.compare-badge[data-status='PASS'] {
+  background: #17392f;
+  color: #9aefb8;
+}
+.compare-badge[data-status='FAIL'] {
+  background: #492434;
+  color: #ffabb4;
+}
 @media (max-width: 600px) {
   nav button {
     flex: 1 1 auto;
@@ -312,5 +411,9 @@ td.warning {
   .card strong {
     font-size: 19px;
     overflow-wrap: anywhere;
+  }
+  .compare-table .compare-label {
+    min-width: 8rem;
+    max-width: 8rem;
   }
 }
