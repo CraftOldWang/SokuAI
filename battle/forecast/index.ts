@@ -57,13 +57,76 @@ import { resolveHits } from '../core/resolve-hits.mjs';
 // Forecasts operate on the engine's fighting-frame schema. History samples,
 // actor references and cards are immutable records. Their containers are not.
 type Memory = Uint8Array | Uint32Array | Float32Array;
+type FighterLists = {
+  history: PlayerState['history'];
+  deck: PlayerState['deck'];
+  childrenA: PlayerState['childrenA'];
+  afterimages: PlayerState['afterimages'];
+  destroyedCards: PlayerState['destroyedCards'];
+};
+type ManagerLists = Pick<ObjectManager, 'slots' | 'order' | 'unusedIndexes'>;
 interface ReceiptArena {
-  fighters?: Uint8Array[];
+  fighters: Uint8Array[];
+  fighterLists: [FighterLists, FighterLists];
+  managers: [ManagerLists, ManagerLists];
   objects: [Uint8Array[], Uint8Array[]];
   rng: Uint32Array[];
   ground: Float32Array[];
+  effects: BattleState['effectManager']['list'];
+  trace: InputRecorder;
 }
 
+const terminalArenas: ReceiptArena[] = [];
+const newFighterLists = (): FighterLists => ({
+  history: [],
+  deck: [],
+  childrenA: [],
+  afterimages: [],
+  destroyedCards: [],
+});
+const newManagerLists = (): ManagerLists => ({ slots: [], order: [], unusedIndexes: [] });
+function leaseArena(): ReceiptArena {
+  return (
+    terminalArenas.pop() ?? {
+      fighters: [],
+      fighterLists: [newFighterLists(), newFighterLists()],
+      managers: [newManagerLists(), newManagerLists()],
+      objects: [[], []],
+      rng: [],
+      ground: [],
+      effects: [],
+      trace: new InputRecorder(),
+    }
+  );
+}
+function returnArena(arena: ReceiptArena) {
+  for (const lists of arena.fighterLists) {
+    lists.history.length = 0;
+    lists.deck.length = 0;
+    lists.childrenA.length = 0;
+    lists.afterimages.length = 0;
+    lists.destroyedCards.length = 0;
+  }
+  for (const lists of arena.managers) {
+    lists.slots.length = 0;
+    lists.order.length = 0;
+    lists.unusedIndexes.length = 0;
+  }
+  arena.effects.length = 0;
+  // Nesting is possible, but only retain a small worker-local free list.
+  if (terminalArenas.length < 8) terminalArenas.push(arena);
+}
+const abandonedArenas = new FinalizationRegistry(returnArena);
+
+function copyList<T>(source: T[], scratch?: T[]): T[] {
+  if (!scratch) return source.slice();
+  scratch.length = source.length;
+  for (let i = 0; i < source.length; i++) {
+    if (i in source) scratch[i] = source[i];
+    else delete scratch[i];
+  }
+  return scratch;
+}
 function copyMemory<T extends Memory>(source: T, arena?: T[], key = 0): T {
   if (!arena) return source.slice() as T;
   const buffer = arena[key];
@@ -71,18 +134,19 @@ function copyMemory<T extends Memory>(source: T, arena?: T[], key = 0): T {
   buffer.set(source);
   return buffer;
 }
-function cloneFighter(p: PlayerState, arena: Uint8Array[] | undefined, side: Side): PlayerState {
+function cloneFighter(p: PlayerState, side: Side, arena?: ReceiptArena): PlayerState {
   const next = { ...p };
-  next.mem = copyMemory(p.mem, arena, side);
-  next.history = p.history.slice();
-  next.deck = p.deck.slice();
+  const lists = arena?.fighterLists[side];
+  next.mem = copyMemory(p.mem, arena?.fighters, side);
+  next.history = copyList(p.history, lists?.history);
+  next.deck = copyList(p.deck, lists?.deck);
   next.inputManager = { ...p.inputManager };
   next.inputData = cloneInputData(p.inputData);
   next.hand = { ...p.hand, cards: p.hand.cards.slice(), used: p.hand.used.slice() };
-  next.childrenA = p.childrenA.slice();
+  next.childrenA = copyList(p.childrenA, lists?.childrenA);
   next.sprite = p.sprite && { ...(p.sprite as object) };
-  next.afterimages = p.afterimages.slice();
-  next.destroyedCards = p.destroyedCards.slice();
+  next.afterimages = copyList(p.afterimages, lists?.afterimages);
+  next.destroyedCards = copyList(p.destroyedCards, lists?.destroyedCards);
   return next;
 }
 function cloneInputData(input: PlayerInputData): PlayerInputData {
@@ -110,13 +174,22 @@ function cloneObject(
   next.tail = tail && { ...tail, points: tail.points.slice() };
   return next;
 }
-function cloneManager(m: ObjectManager, memory?: Uint8Array[]): ObjectManager {
-  const slots = m.slots.slice();
+function cloneManager(
+  m: ObjectManager,
+  memory?: Uint8Array[],
+  lists?: ManagerLists,
+): ObjectManager {
+  const slots = copyList(m.slots, lists?.slots);
   for (const handle of m.order) {
     const index = handle & 65535;
     slots[index] = cloneObject(slots[index]!, memory, index);
   }
-  return { ...m, slots, order: m.order.slice(), unusedIndexes: m.unusedIndexes.slice() };
+  return {
+    ...m,
+    slots,
+    order: copyList(m.order, lists?.order),
+    unusedIndexes: copyList(m.unusedIndexes, lists?.unusedIndexes),
+  };
 }
 function copyRecords<T>(records: T[]): T[] {
   return records.map((record) => ({ ...record }));
@@ -125,6 +198,7 @@ function forkForecastFrame(
   s: BattleState,
   receiptOnly: boolean,
   arena?: ReceiptArena,
+  compact = false,
 ): BattleState {
   // Legacy snapshots can carry a second object/effect list with shared refs.
   if (
@@ -148,19 +222,21 @@ function forkForecastFrame(
   return {
     ...s,
     players: [
-      cloneFighter(s.players[0], arena?.fighters, 0),
-      cloneFighter(s.players[1], arena?.fighters, 1),
+      cloneFighter(s.players[0], 0, compact ? arena : undefined),
+      cloneFighter(s.players[1], 1, compact ? arena : undefined),
     ],
     rng: { ...s.rng, mt: copyMemory(s.rng.mt, arena?.rng) },
     objects: [],
     effects: [],
     objectManagers: [
-      cloneManager(s.objectManagers[0], arena?.objects[0]),
-      cloneManager(s.objectManagers[1], arena?.objects[1]),
+      cloneManager(s.objectManagers[0], arena?.objects[0], arena?.managers[0]),
+      cloneManager(s.objectManagers[1], arena?.objects[1], arena?.managers[1]),
     ],
     effectManager: {
       ...s.effectManager,
-      list: receiptOnly ? s.effectManager.list.slice() : copyRecords(s.effectManager.list),
+      list: receiptOnly
+        ? copyList(s.effectManager.list, arena?.effects)
+        : copyRecords(s.effectManager.list),
     },
     groundHeight: copyMemory(s.groundHeight, arena?.ground),
     wallPin: [...s.wallPin],
@@ -194,51 +270,124 @@ function partsOf(p: InputOwner): InputParts {
   return [p.inputData, p.inputData.keyInput, p.inputData.bufferedKeyInput, p.inputManager];
 }
 
-// A neutral timeline includes landings, interrupts, hits, card effects, and
-// character-specific animation updates. Two inputs follow the same world
-// transition if every input field read by that transition has the same value.
-// Retain the *new* input history in either case (it can affect later commands).
-function recordInput(p: PlayerState) {
-  const raw = partsOf(p);
-  const reads: InputTraceEntry[] = [],
-    writes: InputTraceEntry[] = [];
-  const touched = raw.map(() => new Set<PropertyKey>());
-  const proxies = raw.map(
-    (obj, part) =>
-      new Proxy(obj as unknown as Record<PropertyKey, unknown>, {
-        get(target, key) {
-          if (part === INPUT && key === 'keyInput' && target[key] === raw[KEY]) return proxies[KEY];
-          if (part === INPUT && key === 'bufferedKeyInput' && target[key] === raw[BUFFER])
-            return proxies[BUFFER];
-          if (!touched[part].has(key)) {
-            touched[part].add(key);
-            reads.push([part, key, target[key]]);
+function fieldBits(fields: readonly string[]): Record<PropertyKey, number | undefined> {
+  const bits = Object.create(null);
+  for (let i = 0; i < fields.length; i++) bits[fields[i]] = 1 << i;
+  return bits;
+}
+const inputFields = fieldBits([
+  'keyInput',
+  'bufferedKeyInput',
+  'keyUpA',
+  'keyUpB',
+  'keyUpC',
+  'keyUpD',
+  'keyUpE',
+  'keyUpF',
+  'bufferTimer',
+  'commandInputBuffer',
+  'movementCombination',
+  'commandCombination',
+]);
+const keyFields = fieldBits([
+  'horizontalAxis',
+  'verticalAxis',
+  'a',
+  'b',
+  'c',
+  'd',
+  'changeCard',
+  'spellcard',
+]);
+type InputRecord = Record<PropertyKey, unknown>;
+
+// Two words share a world transition if the first reads of its input fields
+// agree. The ordered writes still have to be replayed on the new input history.
+class InputRecorder {
+  readonly reads: InputTraceEntry[] = [];
+  readonly writes: InputTraceEntry[] = [];
+  readonly #flags = new Uint16Array(4);
+  readonly #extra = new Map<PropertyKey, number>();
+  readonly #proxies: InputParts;
+  #player?: PlayerState;
+  raw?: InputParts;
+
+  constructor() {
+    this.#proxies = [
+      this.#proxy(INPUT, inputFields),
+      this.#proxy(KEY, keyFields),
+      this.#proxy(BUFFER, keyFields),
+      this.#proxy(MANAGER, keyFields),
+    ] as unknown as InputParts;
+  }
+
+  #proxy(part: number, fields: Record<PropertyKey, number | undefined>) {
+    const current = () => this.raw![part] as unknown as InputRecord;
+    const partBit = 1 << part;
+    return new Proxy<InputRecord>(
+      {},
+      {
+        get: (_, key) => {
+          const target = current();
+          if (part === INPUT && key === 'keyInput' && target[key] === this.raw![KEY])
+            return this.#proxies[KEY];
+          if (part === INPUT && key === 'bufferedKeyInput' && target[key] === this.raw![BUFFER])
+            return this.#proxies[BUFFER];
+          const bit = fields[key];
+          if (bit !== undefined) {
+            if (!(this.#flags[part] & bit)) {
+              this.#flags[part] |= bit;
+              this.reads.push([part, key, target[key]]);
+            }
+          } else {
+            const touched = this.#extra.get(key) ?? 0;
+            if (!(touched & partBit)) {
+              this.#extra.set(key, touched | partBit);
+              this.reads.push([part, key, target[key]]);
+            }
           }
           return target[key];
         },
-        set(target, key, value) {
-          touched[part].add(key);
-          writes.push([part, key, value]);
-          target[key] = value;
+        set: (_, key, value) => {
+          const bit = fields[key];
+          if (bit !== undefined) this.#flags[part] |= bit;
+          else this.#extra.set(key, (this.#extra.get(key) ?? 0) | partBit);
+          this.writes.push([part, key, value]);
+          current()[key] = value;
           return true;
         },
-      }),
-  ) as unknown as InputParts;
-  p.inputData = proxies[INPUT];
-  p.inputManager = proxies[MANAGER];
-  return {
-    reads,
-    writes,
-    raw,
-    resume() {
-      p.inputData = proxies[INPUT];
-      p.inputManager = proxies[MANAGER];
-    },
-    finish() {
-      p.inputData = raw[INPUT];
-      p.inputManager = raw[MANAGER];
-    },
-  };
+        has: (_, key) => key in current(),
+        ownKeys: () => Reflect.ownKeys(current()),
+        getOwnPropertyDescriptor: (_, key) => Reflect.getOwnPropertyDescriptor(current(), key),
+        getPrototypeOf: () => Reflect.getPrototypeOf(current()),
+        deleteProperty: (_, key) => Reflect.deleteProperty(current(), key),
+      },
+    );
+  }
+
+  start(player: PlayerState) {
+    this.#player = player;
+    this.raw = partsOf(player);
+    this.resume();
+    return this;
+  }
+  resume() {
+    this.#player!.inputData = this.#proxies[INPUT];
+    this.#player!.inputManager = this.#proxies[MANAGER];
+  }
+  detach() {
+    this.#player!.inputData = this.raw![INPUT];
+    this.#player!.inputManager = this.raw![MANAGER];
+  }
+  clear() {
+    if (this.#player) this.detach();
+    this.#player = undefined;
+    this.raw = undefined;
+    this.#flags.fill(0);
+    this.#extra.clear();
+    this.reads.length = 0;
+    this.writes.length = 0;
+  }
 }
 
 function installInput(p: PlayerState, raw: InputOwner) {
@@ -704,13 +853,26 @@ function createForecastTree(
   // Checkpoints and continuations own their memory, so this arena can be reused
   // even when the next terminal starts from a different wait or command prefix.
   // 完整回执保留角色内存，物件、随机数和地形都不会离开本次末帧推演。
-  const arena: ReceiptArena = {
-    fighters: compactReceipts ? [] : undefined,
-    objects: [[], []],
-    rng: [],
-    ground: [],
-  };
-  const cloneTerminal = (s: BattleState) => forkForecastFrame(s, true, arena);
+  const lease = {};
+  let arena: ReceiptArena | undefined;
+  let closed = false;
+  function scratch() {
+    if (closed) throw Error('Forecast session is closed');
+    if (!arena) {
+      arena = leaseArena();
+      abandonedArenas.register(lease, arena, lease);
+    }
+    return arena;
+  }
+  function close() {
+    closed = true;
+    if (arena) {
+      abandonedArenas.unregister(lease);
+      returnArena(arena);
+      arena = undefined;
+    }
+  }
+  const cloneTerminal = (s: BattleState) => forkForecastFrame(s, true, scratch(), compactReceipts);
   function node(
     state: BattleState,
     shareDispatch: boolean,
@@ -750,6 +912,7 @@ function createForecastTree(
     }
   }
   function step(parent: ForecastNode, word: InputWord, receiptOnly = false): ReceiptFrame {
+    if (closed) throw Error('Forecast session is closed');
     const saved = parent.children?.get(word);
     if (saved) return saved.state;
     // Fighting-frame receipts consume only fighter fields. Once character
@@ -779,13 +942,13 @@ function createForecastTree(
     }
     if (!result) {
       const clone = receiptOnly ? cloneTerminal : cloneForecastFrame;
-      let trace: ReturnType<typeof recordInput> | undefined,
+      let trace: InputRecorder | undefined,
         projection: Projection | undefined,
         lock = 0;
       const afterInputs =
         parent.state.matchState === MATCH_PHASE.FIGHTING
           ? (s: BattleState) => {
-              trace = recordInput(s.players[side]);
+              trace = scratch().trace.start(s.players[side]);
             }
           : undefined;
       /** 只在输入字段吻合时复用分派前的战局，否则调用原始判定。 */
@@ -793,7 +956,7 @@ function createForecastTree(
         if (trace && p === ctx.state.players[side] && !trace.writes.length) {
           if ((metadata ? parent.shareDispatch : parent === root) && !parent.checkpoint) {
             const reads = trace.reads.slice();
-            trace.finish();
+            trace.detach();
             parent.checkpoint = {
               reads,
               state: (receiptOnly ? cloneReceiptFrame : cloneForecastFrame)(ctx.state),
@@ -803,83 +966,93 @@ function createForecastTree(
           const facts = metadata && groundDispatch(ctx, p, side);
           if (facts) projection = { facts, reads: trace.reads.slice() };
           const gates = metadata && lockedDispatch(ctx, p, metadata);
-          if (gates && staysLocked(gates, trace.raw)) {
+          if (gates && staysLocked(gates, trace.raw!)) {
             lock = gates;
             return;
           }
         }
         dispatchInput(ctx, p);
       }
-      let after;
-      const checkpoint = parent.checkpoint;
-      if (checkpoint) {
-        const input = candidate(parent, word);
-        if (agrees(checkpoint.reads, input.parts)) {
-          after = clone(checkpoint.state);
-          parent.inputs!.delete(word);
-          installInput(after.players[side], input.raw);
-          trace = recordInput(after.players[side]);
-          // These prefix reads are required for reuse on later inputs too.
-          trace.reads.push(...checkpoint.reads);
-          finishDispatchFrame(
-            after,
-            parent.state,
-            side,
-            word,
-            data,
-            dispatch,
-            receiptOnly,
-            receiptOnly && Boolean(metadata),
-          );
+      try {
+        let after;
+        const checkpoint = parent.checkpoint;
+        if (checkpoint) {
+          const input = candidate(parent, word);
+          if (agrees(checkpoint.reads, input.parts)) {
+            after = clone(checkpoint.state);
+            parent.inputs!.delete(word);
+            installInput(after.players[side], input.raw);
+            trace = scratch().trace.start(after.players[side]);
+            // These prefix reads are required for reuse on later inputs too.
+            trace.reads.push(...checkpoint.reads);
+            finishDispatchFrame(
+              after,
+              parent.state,
+              side,
+              word,
+              data,
+              dispatch,
+              receiptOnly,
+              receiptOnly && Boolean(metadata),
+            );
+          }
         }
-      }
-      if (!after) {
-        const polled = parent.inputs?.get(word);
-        if (polled) parent.inputs!.delete(word);
-        const read: typeof applyInput = polled
-          ? (p, w, freeze, data, ctx) => {
-              if (p === ctx.state.players[side]) installInput(p, polled.raw);
-              else applyInput(p, w, freeze, data, ctx);
-            }
-          : applyInput;
-        after = advance(parent.state, side ? 0 : word, side ? word : 0, data, {
-          cloneFrame: clone,
-          applyInput: read,
-          afterInputs,
-          dispatchInput: dispatch,
-          fighterReceiptOnly: receiptOnly,
-        });
-      }
-      trace?.finish();
-      if (receiptOnly) {
-        const players: ReceiptFrame['players'] = compactReceipts ? [] : after.players;
-        if (compactReceipts) players[side] = projectReceipt(after.players[side]);
-        const state = { players };
+        if (!after) {
+          const polled = parent.inputs?.get(word);
+          if (polled) parent.inputs!.delete(word);
+          const read: typeof applyInput = polled
+            ? (p, w, freeze, data, ctx) => {
+                if (p === ctx.state.players[side]) installInput(p, polled.raw);
+                else applyInput(p, w, freeze, data, ctx);
+              }
+            : applyInput;
+          after = advance(parent.state, side ? 0 : word, side ? word : 0, data, {
+            cloneFrame: clone,
+            applyInput: read,
+            afterInputs,
+            dispatchInput: dispatch,
+            fighterReceiptOnly: receiptOnly,
+          });
+        }
+        trace?.detach();
+        if (receiptOnly) {
+          const players: ReceiptFrame['players'] = compactReceipts ? [] : after.players;
+          if (compactReceipts) players[side] = projectReceipt(after.players[side]);
+          const state = { players };
+          if (trace)
+            parent.receipts.push({
+              reads: trace.reads.slice(),
+              writes: trace.writes.slice(),
+              lock,
+              projection,
+              next: { state },
+            });
+          (parent.receiptWords ??= new Map()).set(word, state);
+          return state;
+        }
+        result = node(after, parent.shareDispatch && word === 0);
         if (trace)
-          parent.receipts.push({
-            reads: trace.reads,
-            writes: trace.writes,
+          parent.transitions.push({
+            reads: trace.reads.slice(),
+            writes: trace.writes.slice(),
             lock,
             projection,
-            next: { state },
+            next: result,
           });
-        (parent.receiptWords ??= new Map()).set(word, state);
-        return state;
+      } catch (error) {
+        trace?.clear();
+        trace = undefined;
+        close();
+        throw error;
+      } finally {
+        trace?.clear();
       }
-      result = node(after, parent.shareDispatch && word === 0);
-      if (trace)
-        parent.transitions.push({
-          reads: trace.reads,
-          writes: trace.writes,
-          lock,
-          projection,
-          next: result,
-        });
     }
     (parent.children ??= new Map()).set(word, result);
     return result.state;
   }
   function projectAction(parent: ForecastNode, word: InputWord, kind: ProjectedInput) {
+    if (closed) throw Error('Forecast session is closed');
     if (!metadata || parent.children?.has(word)) return;
     let input;
     for (const transitions of [parent.transitions, parent.receipts]) {
@@ -896,11 +1069,13 @@ function createForecastTree(
   const root = node(state, true);
   return {
     root,
+    close,
     fork(parent: ForecastNode, word: InputWord) {
       step(parent, word);
       return parent.children!.get(word)!;
     },
     waitNode(state: BattleState) {
+      if (closed) throw Error('Forecast session is closed');
       return node(state, true);
     },
     receipt(parent: ForecastNode, word: InputWord) {
@@ -958,6 +1133,15 @@ export class ForecastSession {
   /** 为旧宏接口保留原有的末帧结果结构。 @internal */
   legacyReceipt(node: ForecastNode, input: InputWord): ReceiptFrame {
     return this.#tree.receipt(node, input);
+  }
+
+  /** Return the terminal scratch lease. Retained checkpoints and receipts stay valid. */
+  close(): void {
+    this.#tree.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 

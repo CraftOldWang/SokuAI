@@ -226,7 +226,7 @@ export function createYoumuMacroExecutor({
       if (exactHold) {
         const ground = onGround({ state, data }, p);
         if (plan.awaitAirAttack && !ground) {
-          const ctx = prepare(state, side, data, scratch, actionable, advanceOptions);
+          using ctx = prepare(state, side, data, scratch, actionable, advanceOptions);
           if (airAttackOpen(ctx)) return finish();
         }
         if (
@@ -296,7 +296,7 @@ export function createYoumuMacroExecutor({
       saved.v4 === v4 &&
       saved.defensePlanVersion === (defensePlanVersion ?? 2) &&
       decisionPlans.gate === myonDeliveryGate;
-    const ctx = cached
+    using ctx = cached
       ? saved
       : prepare(state, side, data, scratch, actionable, advanceOptions, v4, defensePlanVersion);
     const row = cached ? decisionPlans.rows[macroId] : undefined;

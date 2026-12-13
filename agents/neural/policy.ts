@@ -327,7 +327,7 @@ function createMacroAgent(
         let maskStart = profiler && performance.now();
         const knownForced = actionable && isKnownForcedTick?.(state, side, policy.charId, data);
         // 跳过强制观察时，攻击硬直帧可先判断能否出招，再决定是否运行网络。
-        const precheck =
+        using precheck =
           !knownForced &&
           lazyMask &&
           actionable &&
@@ -371,7 +371,8 @@ function createMacroAgent(
           if (lazyMask && !knownForced) {
             const candidates = rankMacros(result.macroLogits);
             maskStart = profiler && performance.now();
-            const session = precheck ?? createLazyPlanSession(state, side, options);
+            using localSession = precheck ? undefined : createLazyPlanSession(state, side, options);
+            const session = precheck ?? localSession!;
             macroId = candidates.find(session.planSingleMacro);
             forced = !precheck && actionable && !session.hasDecision(macroId);
             if (!forced) ({ bits, cancel } = session.completeMacro(macroId));

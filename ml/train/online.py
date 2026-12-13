@@ -14,6 +14,7 @@ from ml.sampling import EpisodeSpec
 from ml.sampling.opponents import OpponentAssignment
 
 from .curricula import BalancedCurriculum
+from .curricula.balanced import LookaheadSchedule
 from .grpo import trainer as grpo
 from .ppo import trainer as ppo
 from .recipes import Recipe
@@ -34,6 +35,7 @@ def online_curriculum(
     ]
     rows: list[dict[str, str]] = []
     characters: dict[str, int] = {}
+    block_counts: dict[str, int] = {}
     if recipe.snapshotPoolPath:
         args.extend(["--snapshots", recipe.snapshotPoolPath, "--source-type", recipe.sourceType])
         if recipe.snapshotPoolSha256:
@@ -44,7 +46,7 @@ def online_curriculum(
         *recipe.frozenOpponents,
         *(k.removeprefix("neural:") for k in recipe.opponentMix if k.endswith(".json")),
     ]
-    if recipe.snapshotPoolPath or (paths and recipe.workers > 1):
+    if recipe.snapshotPoolPath or (paths and (recipe.workers > 1 or recipe.lookaheadBlockSize)):
         metadata = json.loads(
             subprocess.check_output(
                 [
@@ -59,9 +61,10 @@ def online_curriculum(
             )
         )
         rows, characters = metadata["rows"], metadata["characters"]
+        block_counts = metadata["blockCounts"]
         if recipe.snapshotPoolPath and not rows:
             raise ValueError("Empty training pool")
-    return BalancedCurriculum(recipe, rows, characters), args
+    return BalancedCurriculum(recipe, rows, characters, block_counts), args
 
 
 def train_online(run: TrainingRun, creationflags: int) -> Policy:
@@ -84,13 +87,15 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
             raise ValueError("Expected frozenOpponents for neural opponents")
         return spec
 
-    def schedule_ppo(count: int) -> list[EpisodeSpec]:
+    def start(spec: EpisodeSpec) -> EpisodeSpec:
         """记录将交给 worker 的实际模型路径和 Lua 难度。"""
-        specs = [resolve(spec) for spec in curriculum.schedule(count).take(count)]
-        for spec in specs:
-            name = f"lua:{spec.difficulty}" if spec.opponent == "lua" else spec.opponent
-            starts[name, spec.anchor is not None] += 1
-        return specs
+        spec = resolve(spec)
+        name = f"lua:{spec.difficulty}" if spec.opponent == "lua" else spec.opponent
+        starts[name, spec.anchor is not None] += 1
+        return spec
+
+    def schedule_ppo(count: int) -> list[EpisodeSpec]:
+        return [start(spec) for spec in curriculum.schedule(count).take(count)]
 
     def reported(batch: TransitionBatch) -> TransitionBatch:
         """只有重置、采集均成功后才发布累计对手和快照统计。"""
@@ -117,26 +122,41 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
         creationflags=creationflags,
     ) as pool:
         if r.algorithm == "ppo":
-            specs = schedule_ppo(count)
-            assignment = OpponentAssignment(
-                [spec.opponent for spec in specs], curriculum.characters, r.workers
-            )
-            shards = pool.reset([specs[i] for i in assignment.order])
+            lookahead = None
+            assignment = None
+            if r.lookaheadBlockSize:
+                lookahead = LookaheadSchedule(r, curriculum, run.lookahead_state)
 
-            collector = RolloutCollector(
+                def dispatch(slots: list[int]) -> dict[int, EpisodeSpec]:
+                    assert lookahead is not None
+                    return {i: start(s) for i, s in lookahead.dispatch(slots).items()}
+
+                initial = dispatch(list(range(count)))
+                shards = pool.reset([initial[i] for i in range(count)])
+            else:
+                specs = schedule_ppo(count)
+                assignment = OpponentAssignment(
+                    [spec.opponent for spec in specs], curriculum.characters, r.workers
+                )
+                shards = pool.reset([specs[i] for i in assignment.order])
+
+            with RolloutCollector(
                 run.model,
                 shards,
                 r.gamma,
                 micro_batch=r.batchSize,
                 sink=run.sink,
-                refill=lambda: schedule_ppo(1)[0],
-                lane_order=assignment.order,
-                rebalance=assignment.assign,
-            )
-            for _ in range(r.updates):
-                started = perf_counter()
-                batch = reported(collector.collect(r.stepsPerUpdate))
-                ppo.optimize(run, batch, update_started=started)
+                refill=(lambda: schedule_ppo(1)[0]) if assignment else None,
+                lane_order=assignment.order if assignment else None,
+                rebalance=assignment.assign if assignment else None,
+                refill_slots=dispatch if lookahead else None,
+            ) as collector:
+                for _ in range(r.updates):
+                    started = perf_counter()
+                    batch = reported(collector.collect(r.stepsPerUpdate))
+                    if lookahead:
+                        run.lookahead_state = lookahead.state_dict()
+                    ppo.optimize(run, batch, update_started=started)
         else:
             grouped = GroupedRolloutCollector(run.model, None, r.gamma, r.groupSize, sink=run.sink)
             groups = count // r.groupSize

@@ -812,7 +812,7 @@ export type MacroPlan =
   | { hold: true; expected?: never }
   | {
       hold?: false;
-      words: InputWord[];
+      words: readonly InputWord[];
       /** 预计经过的帧数，包括等待段。 */
       elapsed: number;
       /** 执行完成时预计观察到的动作 ID。 */

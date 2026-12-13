@@ -10,8 +10,11 @@ import math
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from collections.abc import Mapping, Sequence
-from struct import Struct, pack, unpack
+from struct import Struct, pack
 from typing import IO
+
+import numpy as np
+from numpy.typing import NDArray
 
 from contracts import (
     RecurrentSemantics,
@@ -23,7 +26,7 @@ from ml.sampling import EpisodeSpec
 from ml.networks import Layout
 from ml.networks.policy import DELAYS, MACROS
 
-from .transitions import Observation, Transition
+from .transitions import BufferField, Observation, Transition
 
 PROTOCOL = load_worker_protocol_contract()
 HEADER = Struct("<HHIII")
@@ -112,6 +115,8 @@ class BinaryTransport:
 
 DECISION_EXTRA = 2 * MACROS + 2
 SUMMARY = Struct("<fIIIffffffIff")
+UINT32 = Struct("<I")
+RESULT = Struct("<fIf")
 
 
 @dataclass(frozen=True)
@@ -143,16 +148,36 @@ def reset_payload(episodes: Mapping[int, EpisodeSpec]) -> bytes:
     return bytes(data)
 
 
+@dataclass(frozen=True)
+class _ObservationFields:
+    size: int
+    dense: NDArray[np.intp]
+    tokens: NDArray[np.intp]
+    validity: NDArray[np.intp]
+
+
 @lru_cache(maxsize=32)
-def _observation_fields(layout: Layout) -> tuple[Struct, Struct, Struct]:
-    """按布局编译三种视图，用填充字节跳过交错槽中属于其他列的数据。"""
-    dense = tokens = validity = "<"
+def _observation_fields(layout: Layout) -> _ObservationFields:
+    """保存布局中各输入列的字节偏移，包括未按四字节对齐的实体槽。"""
+    offset = 0
+    dense: list[int] = []
+    tokens: list[int] = []
+    validity: list[int] = []
     for d, t, n in layout.entries:
-        rows = n or 1
-        dense += f"{d}f{4 * t + bool(n)}x" * rows
-        tokens += (f"{4 * d}x{t}i" + ("x" if n else "")) * rows
-        validity += (f"{4 * (d + t)}x" + ("B" if n else "")) * rows
-    return Struct(dense), Struct(tokens), Struct(validity)
+        for _ in range(n or 1):
+            dense.extend(range(offset, offset + 4 * d, 4))
+            offset += 4 * d
+            tokens.extend(range(offset, offset + 4 * t, 4))
+            offset += 4 * t
+            if n:
+                validity.append(offset)
+                offset += 1
+    return _ObservationFields(
+        offset,
+        np.asarray(dense, dtype=np.intp),
+        np.asarray(tokens, dtype=np.intp),
+        np.asarray(validity, dtype=np.intp),
+    )
 
 
 class Decoder:
@@ -162,7 +187,7 @@ class Decoder:
         self.data = memoryview(payload)
         self.offset = 0
         self.fields = _observation_fields(layout)
-        if unpack("<I", self.take(4))[0] != len(ids):
+        if UINT32.unpack(self.take(UINT32.size))[0] != len(ids):
             raise ValueError("Unexpected worker record count")
 
     def take(self, n: int) -> memoryview:
@@ -180,36 +205,43 @@ class Decoder:
 
     def observation(self, *, final: bool = False) -> Observation:
         """实体块逐槽交错存放，按模型输入拆成三组。"""
-        floats, ids, flags = self.fields
-        raw = self.take(floats.size)
-        dense = floats.unpack(raw)
-        tokens = ids.unpack(raw)
-        validity = flags.unpack(raw)
-        if max(validity, default=0) > 1:
+        fields = self.fields
+        raw = self.take(fields.size)
+        # Byte stride permits reading words at the unaligned offsets in entity blocks.
+        words: NDArray[np.uint32] = np.ndarray(
+            (max(0, fields.size - 3),), dtype="<u4", buffer=raw, strides=(1,)
+        )
+        dense = words[fields.dense].view(np.dtype("<f4"))
+        tokens = words[fields.tokens].view(np.dtype("<i4"))
+        validity = np.frombuffer(raw, dtype=np.uint8)[fields.validity]
+        if (validity > 1).any():
             raise ValueError("Invalid boolean")
-        if not all(map(math.isfinite, dense)):
+        if not np.isfinite(dense).all():
             raise ValueError("Nonfinite observation")
         return Observation(
-            dense,
-            tokens,
-            validity,
+            BufferField(dense),
+            BufferField(tokens),
+            BufferField(validity),
             round_start=self.boolean() if final else False,
         )
 
     def decision(self, env_id: int) -> Observation:
-        if unpack("<I", self.take(4))[0] != env_id:
+        if UINT32.unpack(self.take(UINT32.size))[0] != env_id:
             raise ValueError("Unexpected worker route")
         obs = self.observation()
-        masks, delays = self.take(MACROS), self.take(MACROS)
+        masks = np.frombuffer(self.take(MACROS), dtype=np.uint8)
+        delays = np.frombuffer(self.take(MACROS), dtype=np.uint8)
         forced, reset = self.boolean(), self.boolean()
-        if (
-            max(masks) != 1
-            or max(delays) >= 1 << DELAYS
-            or any(m and not d for m, d in zip(masks, delays))
-        ):
+        if masks.max() != 1 or delays.max() >= 1 << DELAYS or (masks & (delays == 0)).any():
             raise ValueError("Invalid action mask")
         return Observation(
-            obs.dense, obs.tokens, obs.validity, tuple(masks), tuple(delays), reset, forced
+            obs.dense,
+            obs.tokens,
+            obs.validity,
+            BufferField(masks),
+            BufferField(delays),
+            reset,
+            forced,
         )
 
     def finish(self) -> None:
@@ -245,7 +277,7 @@ def decode_result(
     rows = []
     for env_id in ids:
         obs = reader.decision(env_id)
-        reward, dt, discount = unpack("<fIf", reader.take(12))
+        reward, dt, discount = RESULT.unpack(reader.take(RESULT.size))
         row = Transition(
             env_id,
             obs,

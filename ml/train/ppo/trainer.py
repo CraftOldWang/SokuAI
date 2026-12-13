@@ -18,7 +18,7 @@ from ml.networks.policy import JointLogProbs
 from ml.rollout import RolloutCollector, Shard, TransitionBatch
 from ml.sampling import EpisodeSpec
 from ml.train.curricula import BalancedCurriculum, Curriculum
-from ml.train.objective import clipped_objective, reference_probs, unroll
+from ml.train.objective import ObjectiveBatch, clipped_objective, reference_probs, unroll
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
 
@@ -42,23 +42,19 @@ def ppo_loss(
     model: Policy, batch: TransitionBatch, advantage: Tensor, returns: Tensor, clip: float
 ) -> Tensor:
     """用采集时的记忆与掩码重算动作概率，取裁剪前后较小的策略目标取负，再加一半价值均方误差。"""
-    return clipped_objective(model, batch, advantage, clip, returns=returns)["loss"]
+    return clipped_objective(model, batch, advantage, clip, returns=returns, diagnostics=False)[
+        "loss"
+    ]
 
 
-def _lanes(batch: TransitionBatch, index: Tensor, ids: list[int]) -> TransitionBatch:
-    """按环境列同步选取完整轨迹、块首记忆和末观测。"""
+def _lanes(batch: TransitionBatch, index: Tensor) -> ObjectiveBatch:
+    """按环境列选取目标所需的整段输入和块首记忆。"""
 
     def select(x: Tensor) -> Tensor:
         """保留整段时间轴，沿第二维选列。"""
         return x.index_select(1, index)
 
-    return TransitionBatch(
-        reward=select(batch.reward),
-        duration_frames=select(batch.duration_frames),
-        discount=select(batch.discount),
-        terminated=select(batch.terminated),
-        truncated=select(batch.truncated),
-        final_obs=[[row[i] for i in ids] for row in batch.final_obs],
+    return ObjectiveBatch(
         dense=select(batch.dense),
         tokens=select(batch.tokens),
         hidden=batch.hidden.index_select(0, index),
@@ -68,13 +64,10 @@ def _lanes(batch: TransitionBatch, index: Tensor, ids: list[int]) -> TransitionB
         macro=select(batch.macro),
         delay=select(batch.delay),
         log_prob=select(batch.log_prob),
-        value=select(batch.value),
-        next_value=select(batch.next_value),
         macro_mask=select(batch.macro_mask) if batch.macro_mask is not None else None,
         delay_mask=select(batch.delay_mask) if batch.delay_mask is not None else None,
         reset=select(batch.reset),
         forced=select(batch.forced),
-        valid=select(batch.valid),
     )
 
 
@@ -124,11 +117,11 @@ def optimize(
         """按本轮排列逐批计算损失，尾批按实际列数计权。"""
         order = torch.randperm(envs) if width < envs else None
         for start in range(0, envs, width):
-            part, adv, targets, ref = batch, advantage, returns, reference
+            part: TransitionBatch | ObjectiveBatch = batch
+            adv, targets, ref = advantage, returns, reference
             if order is not None:
-                ids = order[start : start + width]
-                index = ids.to(advantage.device)
-                part = _lanes(batch, index, ids.tolist())
+                index = order[start : start + width].to(advantage.device)
+                part = _lanes(batch, index)
                 adv = advantage.index_select(1, index)
                 targets = returns.index_select(1, index)
                 if reference is not None:
@@ -147,8 +140,8 @@ def optimize(
                 value_coef=r.valueCoef,
                 entropy_coef=r.entropyCoef,
                 kl_coef=r.klCoef,
+                diagnostics=False,
             )
-            del losses["approx_kl"], losses["clip_fraction"]
             yield adv.numel(), losses
 
     run.update_batches(
@@ -177,11 +170,11 @@ def train(
     run = TrainingRun("ppo", recipe, run_dir, model, sink, timer)
     queue = (curriculum or BalancedCurriculum(recipe)).schedule(episodes)
     shards = [reset(spec) for spec in queue.take(episodes)]
-    collector = RolloutCollector(
+    with RolloutCollector(
         run.model, shards, recipe.gamma, micro_batch=recipe.batchSize, sink=run.sink
-    )
-    for _ in range(recipe.updates):
-        started = perf_counter()
-        batch = collector.collect(steps)
-        optimize(run, batch, epochs, update_started=started)
+    ) as collector:
+        for _ in range(recipe.updates):
+            started = perf_counter()
+            batch = collector.collect(steps)
+            optimize(run, batch, epochs, update_started=started)
     return run.finish()

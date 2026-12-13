@@ -75,11 +75,13 @@ async function main() {
       ? await readJson<{ snapshots: LegacyRow[]; targetChar?: number }>(values.snapshots)
       : { snapshots: [], targetChar: undefined };
     const characters: Record<string, number> = {};
+    const blockCounts: Record<string, number> = {};
     for (const path of JSON.parse(values['opponent-paths'] ?? '[]') as string[]) {
-      const model = await readJson<{ recipe?: unknown; charId?: number }>(path);
+      const model = await readJson<{ recipe?: { blockIds?: string[] }; charId?: number }>(path);
       const id = model.recipe ? 5 : (model.charId ?? 5);
       if (!Number.isInteger(id) || id < 0 || id >= 20) throw Error('Invalid opponent character');
       characters[path] = id;
+      blockCounts[path] = model.recipe?.blockIds?.length ?? 0;
     }
     const rows = snapshots.map((row, i) => ({
       id: String(i),
@@ -88,7 +90,7 @@ async function main() {
       targetChar: String(row.targetChar ?? targetChar ?? 5),
       opponent: String(row.opponent),
     }));
-    process.stdout.write(JSON.stringify({ rows, characters }));
+    process.stdout.write(JSON.stringify({ rows, characters, blockCounts }));
     return;
   }
   const deckPolicy = values['deck-policy'];

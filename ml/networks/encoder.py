@@ -119,6 +119,30 @@ def embedding_groups(layout: Layout) -> tuple[EmbeddingGroup, ...]:
     return tuple(groups)
 
 
+@dataclass(frozen=True)
+class SequenceSegment:
+    start: int
+    end: int
+    reset: Tensor
+    dest: Tensor | None
+    position: Tensor | None
+
+
+def sequence_segments(reset: Tensor, skip: Tensor | None) -> tuple[SequenceSegment, ...]:
+    """Build the reset cuts and gather/scatter indices shared by recurrent encoders."""
+    cuts = [0, *(reset[1:].any(1).nonzero().flatten() + 1).tolist(), len(reset)]
+    segments = []
+    for start, end in zip(cuts, cuts[1:]):
+        dest = position = None
+        if skip is not None:
+            paused = skip[start:end, :, None]
+            position = (~paused).long().cumsum(0)
+            # Forced observations occupy the end of each lane in reverse order.
+            dest = torch.where(paused, end - start - paused.long().cumsum(0), position - 1)
+        segments.append(SequenceSegment(start, end, reset[start, :, None], dest, position))
+    return tuple(segments)
+
+
 class StateEncoder(nn.Module):
     """将每行观测与上一决策的记忆送入 GRU，分别提供给输出头和下一次决策。"""
 
@@ -198,9 +222,16 @@ class StateEncoder(nn.Module):
         hidden: Tensor,
         reset: Tensor,
         forced: Tensor | None = None,
+        *,
+        segments: tuple[SequenceSegment, ...] | None = None,
     ) -> tuple[Tensor, Tensor]:
         """返回各步归一化特征和最后一步的原始记忆。"""
-        states, hidden = self.sequence_states(dense, tokens, hidden, reset, forced)
+        if segments is None:
+            states, hidden = self.sequence_states(dense, tokens, hidden, reset, forced)
+        else:
+            states, hidden = self.sequence_states(
+                dense, tokens, hidden, reset, forced, segments=segments
+            )
         return self.out_ln(states), hidden
 
     def sequence_states(
@@ -210,26 +241,26 @@ class StateEncoder(nn.Module):
         hidden: Tensor,
         reset: Tensor,
         forced: Tensor | None = None,
+        *,
+        segments: tuple[SequenceSegment, ...] | None = None,
     ) -> tuple[Tensor, Tensor]:
         """按 [时间, 环境] 展开，先重置再跳过强制帧，返回各步原始状态和末步记忆。
 
         只在重置时拆段。各列把可观察步移到前部，按累计步数取回强制帧之前的记忆。
         """
         inputs = self.project(dense, tokens)
-        skip = forced if not self.semantics["observeForcedSpan"] else None
-        cuts = [0, *(reset[1:].any(1).nonzero().flatten() + 1).tolist(), len(inputs)]
+        if segments is None:
+            skip = forced if not self.semantics["observeForcedSpan"] else None
+            segments = sequence_segments(reset, skip)
         states = []
         with _gru_precision(inputs.is_cuda):
-            for start, end in zip(cuts, cuts[1:]):
-                hidden = hidden.masked_fill(reset[start, :, None], 0)
-                segment = inputs[start:end]
-                if skip is None:
+            for s in segments:
+                hidden = hidden.masked_fill(s.reset, 0)
+                segment = inputs[s.start : s.end]
+                dest, position = s.dest, s.position
+                if dest is None or position is None:
                     span, _ = self.gru(segment, hidden.unsqueeze(0))
                 else:
-                    paused = skip[start:end, :, None]
-                    position = (~paused).long().cumsum(0)
-                    # 强制帧排在末尾，每个输入有唯一写入位置。
-                    dest = torch.where(paused, len(segment) - paused.long().cumsum(0), position - 1)
                     compact = torch.empty_like(segment).scatter_(
                         0, dest.expand_as(segment), segment
                     )

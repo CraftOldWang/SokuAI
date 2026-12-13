@@ -9,6 +9,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from time import perf_counter
+from types import TracebackType
+from typing import Self
 
 import torch
 from torch import Tensor
@@ -20,7 +22,7 @@ from ml.networks.policy import DELAYS, MACROS
 from ml.sampling import EpisodeSpec
 
 from .actor import ActorInput, ActorOutput, ReadyActor
-from .staging import stage
+from .staging import Staging
 from .subprocess_transport import ReadyWorkers
 from .transitions import Observation, Transition, TransitionBatch
 from .transport import Action, Telemetry
@@ -73,8 +75,30 @@ class _ShardHistory:
 
     state: Tensor
     reset: Sequence[bool]
-    columns: dict[str, list[Tensor]] = field(default_factory=dict)
     rows: list[list[Transition]] = field(default_factory=list)
+
+
+class _RolloutStorage:
+    """按时间与物理列直接写入。交给调用者的批次独占其张量。"""
+
+    def __init__(self, steps: int, lanes: int):
+        self.steps = steps
+        self.lanes = lanes
+        self.data: dict[str, Tensor] = {}
+
+    def write(
+        self, key: str, t: int, rows: Tensor, lanes: slice | Tensor, *, fill: int = 0
+    ) -> Tensor:
+        column = self.data.get(key)
+        if column is None:
+            column = self.data[key] = rows.new_empty((self.steps, self.lanes, *rows.shape[1:]))
+        target = column[t]
+        if isinstance(lanes, Tensor):
+            target.fill_(fill)
+            target.index_copy_(0, lanes, rows)
+        else:
+            target[lanes].copy_(rows)
+        return target
 
 
 @dataclass
@@ -107,6 +131,7 @@ class RolloutCollector:
         sink: MetricSink | None = None,
         timer: CudaEventTimer | None = None,
         refill: Callable[[], EpisodeSpec] | None = None,
+        refill_slots: Callable[[list[int]], dict[int, EpisodeSpec]] | None = None,
         asynchronous: bool | None = None,
         lane_order: Sequence[int] | None = None,
         rebalance: Callable[[dict[int, str]], dict[int, int]] | None = None,
@@ -128,6 +153,9 @@ class RolloutCollector:
             ):
                 raise ValueError("Worker model mismatch")
         self.refill = refill
+        if refill_slots is not None and (refill is not None or rebalance is not None):
+            raise ValueError("Slot refill requires exclusive control of refill assignments")
+        self.refill_slots = refill_slots
         self.asynchronous = (
             all(isinstance(s.worker, WorkerClient) for s in shards)
             if asynchronous is None
@@ -153,10 +181,36 @@ class RolloutCollector:
             enabled=self.critic_hidden is not None and self.hidden.is_cuda
         )
         self._ready_actor = ReadyActor(model, min(micro_batch, len(self.hidden)))
+        self._staging = Staging(self.hidden.device, size)
+        self._readers: ReadyWorkers[_WorkerReply] | None = None
+        self._noise: tuple[Tensor, Tensor] | None = None
+        self._physical: _RolloutStorage | None = None
+        self._closed = False
 
         self.pending_reset = torch.zeros(
             len(self.hidden), dtype=torch.bool, device=self.hidden.device
         )
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """停止发起读任务，释放采集器拥有的锁页缓冲区。"""
+        self._closed = True
+        readers, self._readers = self._readers, None
+        if readers is not None:
+            readers.close()
+        self._staging.close()
+        self._noise = None
+        self._physical = None
 
     def _bootstrap(
         self,
@@ -166,7 +220,7 @@ class RolloutCollector:
     ) -> Tensor:
         """只对截断末帧和采集块末尾仍存活的环境补算估值。"""
         device = state.device
-        staged = stage(observations, device, include_masks=False)
+        staged = self._staging.stage(observations, include_masks=False)
         encoder = self.model.encoder if encoder is None else encoder
         x, _ = encoder(
             staged.dense,
@@ -209,6 +263,8 @@ class RolloutCollector:
     @torch.no_grad()
     def collect(self, steps: int, *, grouped: bool = False) -> TransitionBatch:
         """按时间采集，分组模式只推进各分支首段并跳过价值头。"""
+        if self._closed:
+            raise RuntimeError("Rollout collector is closed")
         if steps < 1:
             raise ValueError("Expected positive rollout length")
         started = perf_counter()
@@ -219,8 +275,16 @@ class RolloutCollector:
             and self.asynchronous
             and (len(self.shards) > 1 or self._logical_lanes != tuple(range(len(self.hidden))))
         ):
-            with ReadyWorkers[_WorkerReply](len(self.shards)) as readers:
-                return self._collect_ready(steps, started, readers)
+            if self._readers is None:
+                self._readers = ReadyWorkers(len(self.shards))
+            try:
+                return self._collect_ready(steps, started, self._readers)
+            except BaseException:
+                # Leave pipe shutdown to the worker owner so blocked system reads can exit.
+                self._readers.close(wait=False)
+                self._readers = None
+                self.close()
+                raise
         stats = _RolloutStats([0.0] * len(self.shards))
         initial = self.hidden
         device = initial.device
@@ -231,7 +295,7 @@ class RolloutCollector:
             else None
         )
         inline_value = not grouped and critic is None
-        history: dict[str, list[Tensor]] = {}
+        storage = _RolloutStorage(steps, size)
         finals: list[list[Observation | None]] = []
         routes = [(s, key) for s in self.shards for key in s.observations]
         active = list(range(size))
@@ -244,7 +308,7 @@ class RolloutCollector:
             if mask_layout is not None and layout != mask_layout:
                 raise ValueError("Action mask layout changed during rollout")
             mask_layout = layout
-            batch = stage(obs, device)
+            batch = self._staging.stage(obs)
             indices = torch.tensor(active, device=device) if len(active) < size else None
 
             def full(x: Tensor, fill: int = 0) -> Tensor:
@@ -255,7 +319,7 @@ class RolloutCollector:
 
             def add(key: str, x: Tensor, fill: int = 0) -> None:
                 """将当前时间步的数据按原始环境列号写入批次。"""
-                history.setdefault(key, []).append(full(x, fill))
+                storage.write(key, t, x, slice(None) if indices is None else indices, fill=fill)
 
             reset = self.pending_reset if indices is None else self.pending_reset[indices]
             flags = torch.tensor(
@@ -318,16 +382,29 @@ class RolloutCollector:
                 probabilities[0] if len(probabilities) == 1 else torch.cat(probabilities),
             )
             rows: list[Transition] = []
+            lane = 0
             for index, shard in ready:
                 reply, telemetry = self._receive(index, requests[id(shard)])
                 if (
-                    self.refill is not None
+                    (self.refill is not None or self.refill_slots is not None)
                     and not grouped
                     and isinstance(shard.worker, WorkerClient)
                 ):
-                    refill = {r.env_id: self.refill() for r in reply if r.terminated or r.truncated}
+                    ended = [
+                        (active[lane + j], row.env_id)
+                        for j, row in enumerate(reply)
+                        if row.terminated or row.truncated
+                    ]
+                    if self.refill_slots is not None and ended:
+                        assignments = self._specs_for_slots([slot for slot, _ in ended])
+                        refill = {env_id: assignments[slot] for slot, env_id in ended}
+                    elif self.refill is not None:
+                        refill = {env_id: self.refill() for _, env_id in ended}
+                    else:
+                        refill = {}
                     if refill:
                         self._reset(index, refill)
+                lane += len(reply)
                 stats.add(index, reply, telemetry)
                 rows.extend(reply)
 
@@ -347,7 +424,7 @@ class RolloutCollector:
                     [getattr(r, name) for r in rows], dtype=dtype, pin_memory=device.type == "cuda"
                 )
                 add(name, column.to(device, non_blocking=True))
-            self.pending_reset = history["terminated"][-1] | history["truncated"][-1]
+            self.pending_reset = storage.data["terminated"][t] | storage.data["truncated"][t]
             self.hidden = full(state).masked_fill(self.pending_reset[:, None], 0)
             if critic is not None:
                 critic.record(t, active, rows, last=t == steps - 1)
@@ -368,7 +445,7 @@ class RolloutCollector:
             for reading in self.timer.poll_ready():
                 self.sink.observe("rollout.cuda_ms", reading)
 
-        data = {key: torch.stack(values) for key, values in history.items()}
+        data = {key: value[: len(finals)] for key, value in storage.data.items()}
         return self._finish(data, finals, initial, stats, started, grouped=grouped, critic=critic)
 
     def _receive(
@@ -397,14 +474,25 @@ class RolloutCollector:
     def _sampling_noise(self, steps: int, initial: Tensor) -> tuple[Tensor, Tensor]:
         """按原时间和微批次顺序生成 multinomial 单样本使用的指数噪声。"""
         size = len(initial)
-        macro = initial.new_empty((steps, size, MACROS))
-        delay = initial.new_empty((steps, size, DELAYS))
+        if self._noise is None or len(self._noise[0]) != steps:
+            self._noise = (
+                initial.new_empty((steps, size, MACROS)),
+                initial.new_empty((steps, size, DELAYS)),
+            )
+        macro, delay = self._noise
         for t in range(steps):
             for start in range(0, size, self.micro_batch):
                 sl = slice(start, start + self.micro_batch)
                 macro[t, sl].exponential_()
                 delay[t, sl].exponential_()
         return macro.view(-1, MACROS), delay.view(-1, DELAYS)
+
+    def _specs_for_slots(self, slots: list[int]) -> dict[int, EpisodeSpec]:
+        assert self.refill_slots is not None
+        specs = self.refill_slots(sorted(slots))
+        if specs.keys() != set(slots):
+            raise ValueError("Invalid slot refill assignments")
+        return specs
 
     def _refill_at(
         self,
@@ -414,8 +502,13 @@ class RolloutCollector:
     ) -> dict[int, dict[int, EpisodeSpec]]:
         """按原始列序抽样，再在本步空出的槽位间调整对手开销。"""
         refills: dict[int, dict[int, EpisodeSpec]] = {}
-        assert self.refill is not None
         slots = {lane: (i, env_id) for lane, i, env_id in ended}
+        if self.refill_slots is not None:
+            for lane, spec in self._specs_for_slots(list(slots)).items():
+                i, env_id = slots[lane]
+                refills.setdefault(i, {})[env_id] = spec
+            return refills
+        assert self.refill is not None
         logical = self._logical_lanes
         sampled = {lane: self.refill() for lane in sorted(slots, key=logical.__getitem__)}
         placement = {lane: lane for lane in slots}
@@ -455,6 +548,10 @@ class RolloutCollector:
             histories.append(_ShardHistory(initial[offset:end], resets[offset:end]))
             offset = end
         macro_noise, delay_noise = self._sampling_noise(steps, initial)
+        storage = self._physical
+        if storage is None or storage.steps != steps:
+            storage = _RolloutStorage(steps, size)
+        self._physical = None
         ready = list(range(len(self.shards)))
         remaining = len(ready) * steps
         # 每次换位只影响下一步，已经写入的轨迹沿用当时的物理列号。
@@ -468,10 +565,14 @@ class RolloutCollector:
                     o for index in ready for o in self.shards[index].observations.values()
                 ]
                 layout = (len(observations[0].macro_mask), len(observations[0].delay_mask))
+                if mask_layout is None:
+                    for key, width in zip(("macro_mask", "delay_mask"), layout):
+                        if key in storage.data and storage.data[key].size(-1) != width:
+                            del storage.data[key]
                 if mask_layout is not None and layout != mask_layout:
                     raise ValueError("Action mask layout changed during rollout")
                 mask_layout = layout
-                batch = stage(observations, device)
+                batch = self._staging.stage(observations)
                 positions = torch.tensor(
                     [
                         len(histories[i].rows) * size + self._logical_lanes[lane]
@@ -533,7 +634,7 @@ class RolloutCollector:
                     self.shards[i].worker.submit(request)
                     readers.submit(i, partial(self._receive, i, request))
                     offset = end
-                # 各字段按分片保存视图，收尾后再拼接。
+                # 直接按分片的独立时间写入整批存储。
                 columns = {
                     "dense": batch.dense,
                     "tokens": batch.tokens,
@@ -563,8 +664,10 @@ class RolloutCollector:
                     end = offset + len(ranges[i])
                     history = histories[i]
                     history.state = columns["state"][offset:end]
+                    t = len(history.rows)
+                    destinations = slice(ranges[i].start, ranges[i].stop)
                     for key, values in columns.items():
-                        history.columns.setdefault(key, []).append(values[offset:end])
+                        storage.write(key, t, values[offset:end], destinations)
                     offset = end
                 for reading in self.timer.poll_ready():
                     self.sink.observe("rollout.cuda_ms", reading)
@@ -582,7 +685,11 @@ class RolloutCollector:
                 history.rows.append(rows)
                 history.reset = [r.terminated or r.truncated for r in rows]
                 remaining -= 1
-                if self.refill is not None and telemetry is not None and any(history.reset):
+                if (
+                    (self.refill is not None or self.refill_slots is not None)
+                    and telemetry is not None
+                    and any(history.reset)
+                ):
                     pending_reset.setdefault(t, []).extend(
                         (lane, i, row.env_id)
                         for lane, row, ended in zip(ranges[i], rows, history.reset)
@@ -601,10 +708,11 @@ class RolloutCollector:
                         resetting += 1
             ready.sort()
 
-        return self._assemble_ready(histories, orders, initial, stats, started)
+        return self._assemble_ready(storage, histories, orders, initial, stats, started)
 
     def _assemble_ready(
         self,
+        storage: _RolloutStorage,
         histories: list[_ShardHistory],
         orders: list[tuple[int, ...]],
         initial: Tensor,
@@ -615,10 +723,7 @@ class RolloutCollector:
         device = initial.device
         steps, size = len(orders), len(initial)
         pin = device.type == "cuda"
-        data = {
-            key: torch.cat([torch.stack(history.columns[key]) for history in histories], dim=1)
-            for key in histories[0].columns
-        }
+        data = storage.data.copy()
         state = data.pop("state")
         rows_by_time = [
             [row for history in histories for row in history.rows[t]] for t in range(steps)
@@ -671,6 +776,10 @@ class RolloutCollector:
             initial = initial.index_select(0, physical[0])
             if critic is not None:
                 critic.initial = critic.initial.index_select(0, physical[0])
+        else:
+            # 原序返回时只有内部记忆不外借。重排列时可复用全部物理列。
+            storage.data = {"state": state}
+        self._physical = storage
         return self._finish(data, finals, initial, stats, started, grouped=False, critic=critic)
 
     def _finish(

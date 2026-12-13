@@ -42,6 +42,26 @@ export function coverShots(state: BattleState, side: Side) {
   return state.objectManagers[side].slots.filter(coverShot);
 }
 
+/** Count cover shots and keep the nearest in slot order on ties. */
+export function nearestCoverShot(state: BattleState, side: Side) {
+  const target = state.players[1 - side];
+  const { slots } = state.objectManagers[side];
+  let count = 0;
+  let nearest: BattleObject | undefined;
+  let distance = 0;
+  for (let i = 0; i < slots.length; i++) {
+    const shot = slots[i];
+    if (!coverShot(shot)) continue;
+    count++;
+    const next = Math.hypot(shot.positionX - target.positionX, shot.positionY - target.positionY);
+    if (!nearest || !(distance <= next)) {
+      nearest = shot;
+      distance = next;
+    }
+  }
+  return { count, nearest };
+}
+
 /** 只需判断掩护是否存在时，在首个匹配物件处停止。 */
 export function hasCoverShot(state: BattleState, side: Side) {
   return state.objectManagers[side].slots.some(coverShot);
@@ -52,13 +72,23 @@ const forecastCache = new WeakMap<
   { frame: number; data: BattleData; ticks: number[] }
 >();
 /** 先查半灵动作的结束时机，必要时用空输入推演并按席位缓存结果。 */
-export function myonBusyFrames(state: BattleState, side: Side, data: BattleData) {
-  const m = persistentMyon(state, side);
+export function myonBusyFrames(
+  state: BattleState,
+  side: Side,
+  data: BattleData,
+  m = persistentMyon(state, side),
+) {
   if (!m || m.sequenceId === 0) return 0;
   const p = state.players[side],
     opp = state.players[1 - side];
-  const end = ({ 2: 90, 5: 90, 9: 120, 10: 150 } as Record<number, number>)[m.sequenceId];
-  if (end && !getTimeStopFrames(p) && !getTimeStopFrames(opp) && ![602, 605].includes(p.actionId)) {
+  const end = busyEnd[m.sequenceId];
+  if (
+    end &&
+    !getTimeStopFrames(p) &&
+    !getTimeStopFrames(opp) &&
+    p.actionId !== 602 &&
+    p.actionId !== 605
+  ) {
     return (
       m.hitstop + (p.actionId >= 50 && p.actionId < 150 ? 1 : Math.max(1, end + 1 - m.currentFrame))
     );
@@ -85,6 +115,8 @@ export function myonBusyFrames(state: BattleState, side: Side, data: BattleData)
   return cache.ticks[side];
 }
 
+const busyEnd: Partial<Record<number, number>> = { 2: 90, 5: 90, 9: 120, 10: 150 };
+
 // Player writes after advancing the move to this pose (or to sequence 1).
 const releasePose = new Map([
   [410, -1],
@@ -102,18 +134,42 @@ const releasePose = new Map([
   [572, -1],
   [573, -1],
 ]);
+const startups = new WeakMap<BattleData, Map<number, number>>();
+function deliveryStartup(data: BattleData, target: number, pose: number) {
+  let durations = startups.get(data);
+  if (!durations) startups.set(data, (durations = new Map()));
+  if (durations.has(target)) return durations.get(target)!;
+  const poses = moveSequences(data, 5, target)?.[0]?.poses;
+  let startup = -1;
+  if (poses) {
+    startup = 0;
+    const end = pose < 0 ? poses.length : Math.min(pose, poses.length);
+    for (let i = 0; i < end; i++) startup += poses[i].duration;
+  }
+  durations.set(target, startup);
+  return startup;
+}
+
+export type MyonDelivery = { present: boolean; busy: number };
+
+export function myonDelivery({ state, side, data }: Context): MyonDelivery {
+  const myon = persistentMyon(state, side);
+  return { present: myon !== null, busy: myonBusyFrames(state, side, data, myon) };
+}
+
 /** 比较指令写入时刻和半灵归还时刻，同帧写入会被清掉，须更晚到达。 */
-export function deliveryAllowed(ctx: Context, target: number, tick: number) {
+export function deliveryAllowed(
+  ctx: Context,
+  target: number,
+  tick: number,
+  delivery?: MyonDelivery,
+) {
   const pose = releasePose.get(target);
   if (pose === undefined) return true;
-  if (!persistentMyon(ctx.state, ctx.side)) return false;
-  const busy = myonBusyFrames(ctx.state, ctx.side, ctx.data);
+  const { present, busy } = delivery ?? myonDelivery(ctx);
+  if (!present) return false;
   if (!busy) return true;
-  const poses = moveSequences(ctx.data, 5, target)?.[0]?.poses;
-  if (!poses) return false;
-  const startup = poses
-    .slice(0, pose < 0 ? poses.length : pose)
-    .reduce((sum, q) => sum + q.duration, 0);
+  const startup = deliveryStartup(ctx.data, target, pose);
   // tick zero commits on the next live input. A write on the return tick is erased.
-  return ctx.freeze + tick + 1 + startup > busy;
+  return startup >= 0 && ctx.freeze + tick + 1 + startup > busy;
 }

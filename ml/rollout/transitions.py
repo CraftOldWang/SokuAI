@@ -6,20 +6,65 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from typing import cast, overload
 
+import numpy as np
+from numpy.typing import NDArray
 from torch import Tensor
+
+
+class BufferField[T: (int, float)](Sequence[T]):
+    """不可变的协议字段。暂存直接复制数组，逐元素读取时才装箱。"""
+
+    __slots__ = ("values",)
+
+    def __init__(self, values: NDArray[np.float32 | np.int32 | np.uint8]):
+        values.flags.writeable = False
+        self.values = values
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    @overload
+    def __getitem__(self, index: int) -> T: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[T, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> T | tuple[T, ...]:
+        if isinstance(index, slice):
+            return tuple(self.values[index].tolist())
+        return cast(T, self.values[index].item())
+
+    def __iter__(self) -> Iterator[T]:
+        return iter(self.values.tolist())
+
+    def __add__[U: (int, float)](self, other: Sequence[U]) -> tuple[T | U, ...]:
+        return tuple(self) + tuple(other)
+
+    def __radd__[U: (int, float)](self, other: Sequence[U]) -> tuple[T | U, ...]:
+        return tuple(other) + tuple(self)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, BufferField):
+            return bool(np.array_equal(self.values, other.values))
+        return isinstance(other, tuple) and tuple(self) == other
+
+    def __hash__(self) -> int:
+        return hash(tuple(self))
 
 
 @dataclass(frozen=True)
 class Observation:
     """一个环境的决策输入，含实体有效位、合法宏动作、各动作的延迟位集及回合起点标志。"""
 
-    dense: tuple[float, ...]
-    tokens: tuple[int, ...] = ()
-    validity: tuple[int, ...] = ()
-    macro_mask: tuple[int, ...] = ()
-    delay_mask: tuple[int, ...] = ()
+    dense: tuple[float, ...] | BufferField[float]
+    tokens: tuple[int, ...] | BufferField[int] = ()
+    validity: tuple[int, ...] | BufferField[int] = ()
+    macro_mask: tuple[int, ...] | BufferField[int] = ()
+    delay_mask: tuple[int, ...] | BufferField[int] = ()
     round_start: bool = False
     forced: bool = False
 

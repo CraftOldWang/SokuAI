@@ -12,8 +12,8 @@ import {
   type AdvanceOptions,
 } from '../../battle/forecast/index.ts';
 import { isBorderEscapeLocked, isOnGround as onGround } from '../../battle/queries/index.ts';
-import { youmuReplayPlan } from '../timeline/youmu.ts';
-import { deliveryAllowed } from '../mechanics/myon.ts';
+import { closeYoumuReplayPlans, youmuReplayPlan } from '../timeline/youmu.ts';
+import { deliveryAllowed, myonDelivery, type MyonDelivery } from '../mechanics/myon.ts';
 import { canScheduleCardCycle } from '../mechanics/cards.ts';
 import { loadDefaultMacroMatchData } from '../match-data.ts';
 import { cloneForecastFrame, forecastTimeline, type Timeline } from '../timeline/generic.ts';
@@ -91,6 +91,11 @@ type Context = ReturnType<typeof createScratch> & {
   affordable: boolean;
   handStable: boolean;
   skillCard: boolean;
+  heldButtons: number;
+  freshButtons: number;
+  bufferedButtons: number;
+  delivery?: MyonDelivery;
+  oneTick?: ReturnType<typeof resolveOneTick>;
   checkRecovery: boolean;
   instant: boolean;
   replayPlan?: ReturnType<typeof youmuReplayPlan>;
@@ -113,6 +118,7 @@ const BE_WORD = [DOWN, DOWN | BACK, FORWARD, BACK];
 const BE_GROUND = [220, 222, 223, 224];
 const GROUND_NORMAL = [300, 330, 303, 304, 302, 0, 400, 402, 401, 410, 412, 411];
 const AIR_NORMAL = [306, 0, 308, 0, 307, 309, 404, 406, 0, 414, 416, 415];
+const AIR_ATTACK_PROBES = [32, 28, 30, 33, 34, 35, 37, 38, 39];
 const NORMAL_WORD = [
   A,
   BACK | A,
@@ -237,8 +243,16 @@ export function fallback(p: PlayerState, opp: PlayerState) {
     : 0;
 }
 
+const moveLocks = new WeakMap<BattleData, Map<number, number>>();
 function moveLock(data: BattleData, action: number) {
-  return sequenceRing(data, action)?.[0]?.moveLock ?? -1;
+  let locks = moveLocks.get(data);
+  if (!locks) moveLocks.set(data, (locks = new Map()));
+  let lock = locks.get(action);
+  if (lock === undefined) {
+    lock = sequenceRing(data, action)?.[0]?.moveLock ?? -1;
+    locks.set(action, lock);
+  }
+  return lock;
 }
 
 // Per-perspective clock. Observe every engine frame, including forced spans and holds.
@@ -323,12 +337,19 @@ export function createScratch() {
     poses: new Uint8Array(TIMELINE),
     sequences: new Uint16Array(TIMELINE),
     spirit: new Int16Array(TIMELINE),
+    variants: new Uint8Array(4),
     // A guard-held forecast can wait 180 wall frames during spell stop.
     words: new Uint16Array(5),
     accepted: new Int16Array(DELAY_COUNT),
     planWords: new Uint16Array(DELAY_COUNT * 5),
     lengths: new Uint8Array(DELAY_COUNT),
     expected: new Int16Array(DELAY_COUNT),
+    [Symbol.dispose]() {
+      const ctx = this as Context;
+      ctx.oneTick?.timeline?.close();
+      ctx.oneTick = undefined;
+      if (ctx.state) closeYoumuReplayPlans(ctx.state, ctx.side, ctx.data);
+    },
   };
 }
 
@@ -448,8 +469,11 @@ export function prepare(
     opp = state.players[1 - side];
   // Reuse the allocated arrays. Initialize all scalar fields for this frame.
   const ctx = scratch as Context;
+  ctx[Symbol.dispose]();
   ctx.instant = false;
   ctx.replayPlan = null;
+  ctx.oneTick = undefined;
+  ctx.delivery = undefined;
   ctx.p = p;
   ctx.side = side;
   ctx.opp = opp;
@@ -484,6 +508,22 @@ export function prepare(
   // Mountain Vapor replaces the hand before inputs on its opening tick.
   ctx.handStable = ctx.weather !== 11 || byte(p, VAPOR_SHUFFLED) !== 0;
   ctx.skillCard = ctx.card >= 100 && ctx.card <= 111;
+  for (let slot = 0; slot < 4; slot++) ctx.variants[slot] = skillVariant(p, slot);
+  const keys = p.inputManager;
+  ctx.heldButtons =
+    (keys.a ? A : 0) |
+    (keys.b ? B : 0) |
+    (keys.c ? C : 0) |
+    (keys.d ? D : 0) |
+    (keys.changeCard ? AB : 0) |
+    (keys.spellcard ? BC : 0);
+  ctx.freshButtons = (keys.a === 1 ? A : 0) | (keys.b === 1 ? B : 0) | (keys.c === 1 ? C : 0);
+  const buffered = p.inputData.bufferedKeyInput;
+  ctx.bufferedButtons =
+    (buffered.a ? A : 0) |
+    (buffered.b ? B : 0) |
+    (buffered.c ? C : 0) |
+    (buffered.spellcard ? BC : 0);
   ctx.checkRecovery = actionable && ctx.fighting && !ctx.freeze && recoveryBoundary(p, ctx.ground);
   return ctx;
 }
@@ -517,7 +557,7 @@ function specialTarget(ctx: Context, macro: number, tick: number) {
   const lock = ctx.locks[tick];
   const slot = (macro - 43) >> 1;
   const c = (macro - 43) & 1;
-  const variant = skillVariant(p, slot);
+  const variant = ctx.variants[slot];
   if (ctx.spirit[tick] < 200 || (id >= 300 && !ctx.contact)) return 0;
   if (!ground && (slot !== 3 || variant !== 2)) return 0;
   if (slot === 0 && c && variant === 0) return 0;
@@ -626,28 +666,6 @@ function historyDirection(word: number) {
   return ((word & 4) >> 2) | ((word & 8) >> 2) | ((word & 1) << 2) | ((word & 2) << 2);
 }
 
-function heldKey(p: PlayerState, button: number) {
-  const input = p.inputManager;
-  return button === A
-    ? input.a
-    : button === B
-      ? input.b
-      : button === C
-        ? input.c
-        : button === D
-          ? input.d
-          : button === AB
-            ? input.changeCard
-            : button === BC
-              ? input.spellcard
-              : 0;
-}
-
-function bufferedButtons(p: PlayerState) {
-  const b = p.inputData.bufferedKeyInput;
-  return (b.a ? A : 0) | (b.b ? B : 0) | (b.c ? C : 0) | (b.spellcard ? BC : 0);
-}
-
 const BE_PATTERN = [D, D];
 const DASH_PATTERN = [
   [5, 6, 5, 6],
@@ -715,7 +733,7 @@ function specialCommand(ctx: Context, length: number, padding: number, tick: num
   for (const slot of SPECIAL_PRIORITY) {
     const button = matchMotion(ctx, ctx.words, length, padding, MOTION[slot], true);
     if (button !== B && button !== C) continue;
-    const alternate = slot !== 0 || skillVariant(ctx.p, 0) !== 0;
+    const alternate = slot !== 0 || ctx.variants[0] !== 0;
     const macro = 43 + slot * 2 + Number(button === C && alternate);
     if (specialTarget(ctx, macro, tick)) return macro;
   }
@@ -840,7 +858,7 @@ export function makeRecipe(
 
   if (!pattern) {
     const key = buttonFor(word);
-    const release = key !== D && heldKey(p, key) && wall === 0;
+    const release = key !== D && ctx.heldButtons & key && wall === 0;
     if (release) return 0;
     words[0] = word;
     if (ground && (macro === 11 || macro === 12 || (macro >= 8 && macro <= 10))) {
@@ -896,8 +914,8 @@ function compileForecast(ctx: Context, macro: number) {
   )
     return false;
   if (isDashAttack(macro) && nearGround) {
-    if (!(ctx.flags[0] & 1) || p.inputData.movementCombination || bufferedButtons(p)) return false;
-    const hasButton = !!heldKey(p, A << (macro - 40));
+    if (!(ctx.flags[0] & 1) || p.inputData.movementCombination || ctx.bufferedButtons) return false;
+    const hasButton = Boolean(ctx.heldButtons & (A << (macro - 40)));
     ctx.accepted[0] = hasButton && !frozen ? 2 : 1;
     ctx.expected[0] = DASH_ATTACK[macro - 40];
     ctx.lengths[0] = 2;
@@ -927,7 +945,7 @@ function compileForecast(ctx: Context, macro: number) {
     if (
       tick > 0 &&
       p.inputData.bufferTimer > frozen &&
-      bufferedButtons(p) &&
+      ctx.bufferedButtons &&
       ctx.flags[0] & 1 &&
       macro !== 52 &&
       !(macro >= 21 && macro <= 27)
@@ -949,19 +967,17 @@ const oneTickCache = new WeakMap<
     data: BattleData;
     frame: number;
     sides: Map<AdvanceOptions, Map<number, OneTick>>[];
-    timelines: Timeline[];
   }
 >();
 const probeOptions = { cloneFrame: cloneForecastFrame };
 
-function nextPlayer(ctx: Context, word: number) {
+function resolveOneTick(ctx: Context) {
   let cached = oneTickCache.get(ctx.state);
   if (!cached || cached.data !== ctx.data || cached.frame !== ctx.state.frame) {
     cached = {
       data: ctx.data,
       frame: ctx.state.frame,
       sides: [new Map(), new Map()],
-      timelines: [],
     };
     oneTickCache.set(ctx.state, cached);
   }
@@ -979,14 +995,17 @@ function nextPlayer(ctx: Context, word: number) {
       : probeOptions;
   let words = cache.get(key);
   if (!words) cache.set(key, (words = new Map()));
-  if (!words.has(word)) {
+  return { key, words, timeline: undefined as Timeline | undefined };
+}
+
+function nextPlayer(ctx: Context, word: number) {
+  const resolved = (ctx.oneTick ??= resolveOneTick(ctx));
+  const { key, words } = resolved;
+  let receipt = words.get(word);
+  if (receipt === undefined) {
     let next;
     if (key === probeOptions) {
-      const timeline = (cached.timelines[ctx.side] ??= forecastTimeline(
-        ctx.state,
-        ctx.side,
-        ctx.data,
-      ));
+      const timeline = (resolved.timeline ??= forecastTimeline(ctx.state, ctx.side, ctx.data));
       // Card cycling reads the resulting key state as well as the action.
       next =
         word & AB
@@ -1000,7 +1019,7 @@ function nextPlayer(ctx: Context, word: number) {
     // Keep a compact receipt for subsequent lookups.
     const p = next.players[ctx.side];
     if (!('inputData' in p)) throw Error('Full forecast receipt required');
-    words.set(word, {
+    receipt = {
       id: p.actionId,
       sequence: p.sequenceId,
       frame: p.currentFrame,
@@ -1009,9 +1028,10 @@ function nextPlayer(ctx: Context, word: number) {
       airDashCount: p.airDashCount,
       cycle: p.inputData.keyInput.changeCard,
       penny: byte(p, PENNY_LATCH),
-    });
+    };
+    words.set(word, receipt);
   }
-  return words.get(word)!;
+  return receipt;
 }
 
 function receiptMatches(ctx: Context, macro: number, next: OneTick) {
@@ -1041,7 +1061,7 @@ function receiptMatches(ctx: Context, macro: number, next: OneTick) {
   } else if (isDashAttack(macro)) matches = target === DASH_ATTACK[macro - 40];
   else if (isSpecial(macro)) {
     const slot = (macro - 43) >> 1,
-      variant = skillVariant(p, slot),
+      variant = ctx.variants[slot],
       c = (macro - 43) & 1;
     const ground = SKILL_BASE[slot] + variant * 5 + c;
     matches =
@@ -1093,13 +1113,12 @@ function compileInstant(ctx: Context, macro: number) {
   else if (macro === 52) egoWord = AB;
   if (!egoWord) return false;
   const button = buttonFor(egoWord);
-  const buffered = bufferedButtons(p);
   const livePose = ctx.flags[0] & 1 || p.poseCancellable;
   const reuse =
     livePose &&
     ((button & (A | B | C) &&
-      heldKey(p, button) &&
-      (heldKey(p, button) === 1 || buffered & button)) ||
+      ctx.heldButtons & button &&
+      (ctx.freshButtons | ctx.bufferedButtons) & button) ||
       (isSpecial(macro) && p.inputData.commandCombination));
   if (!ctx.checkRecovery && !reuse) return false;
   if (((macro === 51 || macro === 54) && !ctx.affordable) || (macro === 52 && ctx.hand.length <= 1))
@@ -1159,6 +1178,12 @@ export function compile(ctx: Context, macro: number, myonDeliveryGate: boolean =
     }
     return true;
   }
+  if (
+    (macro === 54 && !ctx.skillCard) ||
+    (macro === 51 && !ctx.affordable) ||
+    (macro === 44 && ctx.variants[0] === 0)
+  )
+    return false;
   if (macro === 52 && ctx.v4) {
     if (!canPlanCardCycle(ctx.state, ctx.side)) return false;
     ctx.accepted.fill(-1);
@@ -1178,7 +1203,10 @@ export function compile(ctx: Context, macro: number, myonDeliveryGate: boolean =
     return legal;
   // 启用半灵送达检查时，C 系射击和 22B/C 逐桶验证；某一延迟被剔除后，其他延迟仍可保留。
   for (let b = 0; b < DELAY_COUNT; b++) {
-    if (ctx.accepted[b] >= 0 && !deliveryAllowed(ctx, ctx.expected[b], ctx.accepted[b]))
+    if (
+      ctx.accepted[b] >= 0 &&
+      !deliveryAllowed(ctx, ctx.expected[b], ctx.accepted[b], (ctx.delivery ??= myonDelivery(ctx)))
+    )
       ctx.accepted[b] = -1;
   }
   return ctx.accepted.some((tick) => tick >= 0);
@@ -1187,9 +1215,9 @@ export function compile(ctx: Context, macro: number, myonDeliveryGate: boolean =
 /** 检查当前空中姿势能否接入任一候选攻击。 */
 export function airAttackOpen(ctx: Context) {
   if (ctx.ground || ctx.freeze) return false;
-  return [32, 28, 30, 33, 34, 35, 37, 38, 39].some(
-    (macro) => compile(ctx, macro) && ctx.accepted[0] === 0,
-  );
+  for (const macro of AIR_ATTACK_PROBES)
+    if (compile(ctx, macro) && ctx.accepted[0] === 0) return true;
+  return false;
 }
 
 /** 根据移动、飞行和蓄力状态判断是否允许继续按住指定宏。 */
@@ -1218,7 +1246,7 @@ export function extractMacroMasks(state: BattleState, side: Side, options: Youmu
   const v4 = options.v4 || options.v5;
   const gate = options.myonDeliveryGate ?? Boolean(options.v3 || v4);
   const plans = options.decisionPlans;
-  const ctx = prepare(
+  using ctx = prepare(
     state,
     side,
     options.data ?? defaultData,

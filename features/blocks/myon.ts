@@ -15,7 +15,7 @@ import { boundFeature } from './range.ts';
 import { hasMyonFlag, hasMyonTimer, hasCloneFlag } from '../../battle/queries/index.ts';
 import {
   persistentMyon,
-  coverShots,
+  nearestCoverShot,
   myonBusyFrames,
   cloneTimer,
 } from '../../macro/mechanics/myon.ts';
@@ -59,21 +59,16 @@ export function writeMyonFeatures(
         +[8, 9, 10].includes(s),
         +(s === 6),
         boundFeature(m.currentFrame / 90, 0, 2),
-        boundFeature(myonBusyFrames(state, side, data) / 90, 0, 2),
+        boundFeature(myonBusyFrames(state, side, data, m) / 90, 0, 2),
       ],
       at,
     );
   }
   out[at + 15] = +hasMyonFlag(p);
   out[at + 16] = +hasMyonTimer(p);
-  const shots = coverShots(state, side);
-  out[at + 17] = boundFeature(shots.length / 4, 0);
-  if (shots.length) {
-    const dist = (o: BattleObject) =>
-      Math.hypot(o.positionX - q.positionX, o.positionY - q.positionY);
-    const nearest = shots.reduce((a, b) => (dist(a) <= dist(b) ? a : b));
-    out.set([...relative(nearest, q), ...velocity(nearest)], at + 18);
-  }
+  const { count, nearest } = nearestCoverShot(state, side);
+  out[at + 17] = boundFeature(count / 4, 0);
+  if (nearest) out.set([...relative(nearest, q), ...velocity(nearest)], at + 18);
   out[at + 22] = boundFeature(cancelContactAge / 30, 0);
 }
 

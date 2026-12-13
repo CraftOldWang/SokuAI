@@ -15,6 +15,7 @@ import {
   type Hello,
   type EpisodeSpec,
   type DecisionPayload,
+  type TransitionRecord,
 } from './protocol.ts';
 
 /** 抽象本地或远端采样入口，支持同步和异步应答。 */
@@ -114,13 +115,28 @@ export class WorkerRuntime implements WorkerEndpoint {
       losses = 0,
       dealt = 0,
       taken = 0;
-    const envs = packet.actions.map(({ envId }) => {
+    const { actions } = packet;
+    const envs = new Array<DecisionEnv>(actions.length);
+    for (let i = 0; i < actions.length; i++) {
+      const { envId } = actions[i];
       const env = this.#envs.get(envId);
       if (!env) throw Error('Unknown environment ' + envId);
-      return env;
-    });
-    const transitions = packet.actions.map((action, i) => {
-      const { next, summary, combat, ...transition } = envs[i].step(action);
+      envs[i] = env;
+    }
+    const transitions = new Array<TransitionRecord>(actions.length);
+    for (let i = 0; i < actions.length; i++) {
+      const action = actions[i];
+      const {
+        next,
+        summary,
+        combat,
+        reward,
+        durationFrames,
+        discount,
+        terminated,
+        truncated,
+        finalObservation,
+      } = envs[i].step(action);
       if (combat) {
         fightingFrames += combat.fightingFrames;
         damageDealt += combat.damageDealt;
@@ -133,15 +149,28 @@ export class WorkerRuntime implements WorkerEndpoint {
         oppPlanMs += timing.p2MaskMs;
         oppInferMs += timing.p2NnMs;
       }
-      if (transition.terminated || transition.truncated) episodesCompleted++;
+      if (terminated || truncated) episodesCompleted++;
       if (summary) {
         wins += Number(summary.score > 0);
         losses += Number(summary.score < 0);
         dealt += summary.dealt;
         taken += summary.taken;
       }
-      return { ...transition, ...payload(action.envId, next) };
-    });
+      transitions[i] = {
+        envId: action.envId,
+        observation: next.observation,
+        macroMask: next.masks.macroMask,
+        delayMask: next.masks.delayMask,
+        forced: next.forced ?? false,
+        roundReset: next.roundReset ?? next.resetRecurrent,
+        reward,
+        durationFrames,
+        discount,
+        terminated,
+        truncated,
+        finalObservation,
+      };
+    }
     const telemetry = {
       simMs: performance.now() - start,
       advanceMs,

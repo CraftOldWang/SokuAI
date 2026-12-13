@@ -1,15 +1,37 @@
 """【ml/train/ 优化层】按采集块展开策略记忆，计算联合分布的裁剪目标。"""
 
+from dataclasses import dataclass
+
 import torch
 from torch import Tensor
 
 from ml.networks import Policy
+from ml.networks.encoder import sequence_segments
 from ml.networks.policy import JointLogProbs
 from ml.rollout import TransitionBatch
 from ml.train.run import TrainingRun
 
 
-def unroll(model: Policy, batch: TransitionBatch, hidden: Tensor) -> tuple[Tensor, Tensor]:
+@dataclass(frozen=True)
+class ObjectiveBatch:
+    """Only the minibatch tensors needed to recompute the PPO objective."""
+
+    dense: Tensor
+    tokens: Tensor
+    hidden: Tensor
+    critic_hidden: Tensor | None
+    macro: Tensor
+    delay: Tensor
+    log_prob: Tensor
+    macro_mask: Tensor | None
+    delay_mask: Tensor | None
+    reset: Tensor
+    forced: Tensor
+
+
+def unroll(
+    model: Policy, batch: TransitionBatch | ObjectiveBatch, hidden: Tensor
+) -> tuple[Tensor, Tensor]:
     """块内梯度贯穿连续决策，遇到终局后的首步或指定回合边界时清零。"""
     return model.encoder.sequence(batch.dense, batch.tokens, hidden, batch.reset, batch.forced)
 
@@ -32,7 +54,7 @@ def reference_probs(run: TrainingRun, batch: TransitionBatch) -> JointLogProbs |
 
 def clipped_objective(
     model: Policy,
-    batch: TransitionBatch,
+    batch: TransitionBatch | ObjectiveBatch,
     advantage: Tensor,
     clip: float,
     *,
@@ -43,6 +65,7 @@ def clipped_objective(
     value_coef: float = 0.5,
     entropy_coef: float = 0,
     kl_coef: float = 0,
+    diagnostics: bool = True,
 ) -> dict[str, Tensor]:
     """对有效决策计算联合熵和正向 KL；PPO 记录归一化前的优势统计。"""
 
@@ -50,7 +73,17 @@ def clipped_objective(
         """按有效权重或全部样本取均值。"""
         return x.mean() if weights is None else (x * weights).sum() / weights.sum().clamp_min(1e-12)
 
-    actor_features, _ = unroll(model, batch, batch.hidden)
+    critic_encoder = model.critic_encoder if returns is not None else None
+    segments = None
+    observes_forced = model.encoder.semantics["observeForcedSpan"]
+    if (
+        critic_encoder is not None
+        and observes_forced == critic_encoder.semantics["observeForcedSpan"]
+    ):
+        segments = sequence_segments(batch.reset, None if observes_forced else batch.forced)
+    actor_features, _ = model.encoder.sequence(
+        batch.dense, batch.tokens, batch.hidden, batch.reset, batch.forced, segments=segments
+    )
     policy = model.joint(actor_features, batch.macro_mask, batch.delay_mask)
     log_ratio = (policy.selected(batch.macro, batch.delay) - batch.log_prob).clamp(-20.0, 20.0)
     ratio = log_ratio.exp()
@@ -63,22 +96,29 @@ def clipped_objective(
     value = actor.new_zeros(())
     if returns is not None:
         critic_features = actor_features
-        if model.critic_encoder is not None:
+        if critic_encoder is not None:
             if batch.critic_hidden is None:
                 raise ValueError("Separate critic requires initial critic_hidden")
-            critic_features, _ = model.critic_encoder.sequence(
-                batch.dense, batch.tokens, batch.critic_hidden, batch.reset, batch.forced
+            critic_features, _ = critic_encoder.sequence(
+                batch.dense,
+                batch.tokens,
+                batch.critic_hidden,
+                batch.reset,
+                batch.forced,
+                segments=segments,
             )
         value = mean((model.value_head(critic_features).squeeze(-1) - returns).square())
     entropy = mean(policy.entropy())
     kl = mean(policy.kl(reference)) if reference is not None else actor.new_zeros(())
-    return {
+    parts = {
         "loss": actor + value_coef * value - entropy_coef * entropy + kl_coef * kl,
         "policy_loss": actor,
         "value_loss": value,
         "entropy": entropy,
         "kl": kl,
-        "approx_kl": mean((ratio - 1) - log_ratio),
-        "clip_fraction": mean(((ratio - 1).abs() > clip).float()),
         **stats,
     }
+    if diagnostics:
+        parts["approx_kl"] = mean((ratio - 1) - log_ratio)
+        parts["clip_fraction"] = mean(((ratio - 1).abs() > clip).float())
+    return parts

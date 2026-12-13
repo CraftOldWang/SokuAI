@@ -17,6 +17,7 @@ from ml.networks import create_layout
 from ml.sampling import OpponentPool, lua_difficulties
 
 Algorithm = Literal["bc", "ppo", "grpo"]
+AdamWBackend = Literal["scalar", "foreach", "fused"]
 TERMS = {"winLoss", "damage", "spiritGuard", "combat"}
 
 
@@ -72,6 +73,8 @@ class Recipe:
     minibatchSize: int = 1024
     gaeMode: Literal["frame", "decision"] = "frame"
     criticMode: Literal["shared", "separate"] = "shared"
+    lookaheadBlockSize: int = 0
+    adamwBackend: AdamWBackend = "scalar"
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -88,6 +91,8 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Unsupported schemaVersion")
     if data["optimizer"] not in ("adamw", "sgd"):
         raise ValueError("Unknown optimizer")
+    if data["adamwBackend"] not in ("scalar", "foreach", "fused"):
+        raise ValueError("Unknown AdamW backend")
     if data["gaeMode"] not in ("frame", "decision"):
         raise ValueError("Invalid gaeMode")
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
@@ -183,11 +188,23 @@ def parse_recipe(data: object) -> Recipe:
         "horizonFrames",
         "saveEvery",
         "quietCooldownMs",
+        "lookaheadBlockSize",
     ):
         if type(data[k]) is not int or data[k] < (
-            0 if k in ("seed", "quietCooldownMs") else 2 if k == "groupSize" else 1
+            0
+            if k in ("seed", "quietCooldownMs", "lookaheadBlockSize")
+            else 2
+            if k == "groupSize"
+            else 1
         ):
             raise ValueError("Invalid " + k)
+    if data["adamwBackend"] != "scalar" and (
+        data["optimizer"] != "adamw"
+        or data["algorithm"] != "ppo"
+        or data["device"] == "cpu"
+        or not data["lookaheadBlockSize"]
+    ):
+        raise ValueError("CUDA AdamW backends require PPO with lookahead enabled")
     for k in ("learningRate", "clip", "gamma", "gaeLambda", "freshStartRatio"):
         v = data[k]
         if (

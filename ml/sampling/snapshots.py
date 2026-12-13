@@ -23,20 +23,26 @@ class SnapshotSampler:
         self.used: set[str] = set()
 
     def sample(self, rng: Random, character: int | None) -> str | None:
+        anchor, scheduled = self.draw(rng, character)
+        self.record(anchor, scheduled)
+        return anchor
+
+    def draw(self, rng: Random, character: int | None) -> tuple[str | None, bool]:
         """脚本陪练可扮演池中任意角色。先选角色，再从对应组中均匀抽取。"""
-        self.episodes += 1
         if not self.groups or rng.random() < self.fresh_ratio:
-            return None
-        self.scheduled += 1
+            return None, False
         if character is None:
             character = rng.choice(tuple(self.groups))
         choices = self.groups.get(character)
-        if not choices:
-            return None
-        anchor = rng.choice(choices)
-        self.used.add(anchor)
-        self.matched += 1
-        return anchor
+        return (rng.choice(choices) if choices else None), True
+
+    def record(self, anchor: str | None, scheduled: bool) -> None:
+        """仅在分配对局时计数。区分快照未匹配和主动新开局。"""
+        self.episodes += 1
+        self.scheduled += scheduled
+        if anchor is not None:
+            self.used.add(anchor)
+            self.matched += 1
 
     def metrics(self) -> dict[str, float]:
         """在工作进程成功返回后统计。显式索引恢复失败会中止该批。"""

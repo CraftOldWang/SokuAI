@@ -21,6 +21,7 @@ from ml.networks import Policy, StateEncoder, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
 
+from .curricula.balanced import LookaheadState
 from .recipes import Recipe, write_snapshot
 from .throttle import idle
 
@@ -95,10 +96,22 @@ def _grad_norm(module: torch.nn.Module, zero: Tensor) -> Tensor:
     return torch.stack(norms).norm() if norms else zero
 
 
-@torch.no_grad()
-def _snapshot(parameters: tuple[torch.nn.Parameter, ...]) -> Tensor:
-    """在设备上保留参数副本，按 AdamW 实际写回的差值统计更新量。"""
-    return torch.nn.utils.parameters_to_vector(parameters)
+class ParameterUpdate:
+    """Reuse flat buffers for the same parameter-order subtraction and norm."""
+
+    def __init__(self, parameters: tuple[torch.nn.Parameter, ...]):
+        self.views = tuple(p.detach().view(-1) for p in parameters)
+        self.before = self.views[0].new_empty(sum(p.numel() for p in self.views))
+        self.after = torch.empty_like(self.before)
+
+    def snapshot(self) -> None:
+        torch.cat(self.views, out=self.before)
+
+    def norm(self) -> Tensor:
+        torch.cat(self.views, out=self.after)
+        self.before.sub_(self.after)
+        norm: Tensor = self.before.norm()
+        return norm
 
 
 class TrainingRun:
@@ -159,16 +172,34 @@ class TrainingRun:
             assert actor_ids | critic_ids == {
                 id(p) for p in self.model.parameters() if p.requires_grad
             }
+            self.actor_update = ParameterUpdate(self.actor_params)
+            self.critic_update = ParameterUpdate(self.critic_params)
         self.sink = sink or JsonlMetricSink(run_dir / "metrics.jsonl")
         self.timer = timer or CudaEventTimer(enabled=self.device.type == "cuda")
         self.writer = ReportWriter(run_dir, algorithm)
-        optimizer = {"adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}[recipe.optimizer]
-        self.optimizer: torch.optim.Optimizer = optimizer(
-            self.model.parameters(),
-            lr=recipe.learningRate,
-            foreach=False,
-            weight_decay=recipe.weightDecay if recipe.optimizer == "adamw" else 0.0,
-        )
+        backend = recipe.adamwBackend
+        if backend != "scalar" and (
+            algorithm != "ppo"
+            or recipe.optimizer != "adamw"
+            or self.device.type != "cuda"
+            or recipe.lookaheadBlockSize < 1
+        ):
+            raise ValueError("CUDA AdamW backends require PPO with lookahead enabled")
+        foreach = backend == "foreach"
+        fused = True if backend == "fused" else None
+        self.optimizer: torch.optim.Optimizer
+        if recipe.optimizer == "adamw":
+            self.optimizer = torch.optim.AdamW(
+                self.model.parameters(),
+                lr=recipe.learningRate,
+                foreach=foreach,
+                fused=fused,
+                weight_decay=recipe.weightDecay,
+            )
+        else:
+            self.optimizer = torch.optim.SGD(
+                self.model.parameters(), lr=recipe.learningRate, foreach=False, weight_decay=0.0
+            )
         self.step = 0
         self.optimizer_steps = 0
         self.best_f1: dict[str, float] | None = None
@@ -176,10 +207,17 @@ class TrainingRun:
         self.min_batch_supervised_rows: int | None = None
         self.cosine_steps = recipe.updates
         self.sequence_cursor: tuple[int, int, Tensor] | None = None
+        self.lookahead_state: LookaheadState | None = None
         self.anchor: Policy | None = None
         self.anchor_hidden: Tensor | None = None
         if resume:
-            self.optimizer.load_state_dict(data["optimizer"])
+            optimizer_state = data["optimizer"]
+            if recipe.optimizer == "adamw":
+                # torch.load mapped the step counters to CPU. The requested
+                # flags tell AdamW where they belong when it restores them.
+                for group in optimizer_state["param_groups"]:
+                    group.update(foreach=foreach, fused=fused)
+            self.optimizer.load_state_dict(optimizer_state)
             for group in self.optimizer.param_groups:
                 group["lr"] = recipe.learningRate
                 if recipe.optimizer == "adamw":
@@ -198,6 +236,8 @@ class TrainingRun:
             self.min_batch_supervised_rows = data.get("min_batch_supervised_rows")
             self.cosine_steps = max(data.get("cosine_steps", 0), self.step + recipe.updates)
             self.sequence_cursor = data.get("sequence_cursor")
+            if recipe.lookaheadBlockSize:
+                self.lookahead_state = data.get("lookahead")
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
@@ -355,15 +395,11 @@ class TrainingRun:
         gradients["actor_clip_fraction"].append((actor > 1).float())
         gradients["critic_clip_fraction"].append((critic > 1).float())
         gradients["grad_clip_fraction"].append(((actor > 1) | (critic > 1)).float())
-        before_actor = _snapshot(self.actor_params)
-        before_critic = _snapshot(self.critic_params)
+        self.actor_update.snapshot()
+        self.critic_update.snapshot()
         self.optimizer.step()
-        gradients["actor_update_norm"].append(
-            before_actor.sub_(_snapshot(self.actor_params)).norm()
-        )
-        gradients["critic_update_norm"].append(
-            before_critic.sub_(_snapshot(self.critic_params)).norm()
-        )
+        gradients["actor_update_norm"].append(self.actor_update.norm())
+        gradients["critic_update_norm"].append(self.critic_update.norm())
 
     @property
     def best_validation(self) -> dict[str, float] | None:
@@ -386,6 +422,7 @@ class TrainingRun:
             min_batch_supervised_rows=self.min_batch_supervised_rows,
             cosine_steps=self.cosine_steps,
             sequence_cursor=self.sequence_cursor,
+            **({"lookahead": self.lookahead_state} if self.lookahead_state is not None else {}),
             algorithm=self.recipe.algorithm,
             optimizer_name=self.recipe.optimizer,
             optimizer=self.optimizer.state_dict(),

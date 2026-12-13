@@ -76,6 +76,7 @@ def test_recurrent_minibatch_steps_and_diagnostics(tmp_path, mode):
         run.model, [Shard(Stub(0), dict.fromkeys(range(64), OBS))], recipe.gamma, sink=run.sink
     ).collect(128)
     batch.reward += torch.arange(64) / 64
+    batch.dense[:, :, 0] = torch.arange(64) / 64
     norms = []
     clip = torch.nn.utils.clip_grad_norm_
 
@@ -99,10 +100,11 @@ def test_recurrent_minibatch_steps_and_diagnostics(tmp_path, mode):
     assert len(norms) == (32 if mode == "separate" else 16)
     for epoch in range(2):
         calls = objective.call_args_list[epoch * 8 : (epoch + 1) * 8]
-        assert all(c.args[1].reward.shape == (128, 8) for c in calls)
-        columns = torch.cat([c.args[1].reward for c in calls], dim=1)
-        assert not torch.equal(columns, batch.reward)
-        torch.testing.assert_close(columns.sort(1).values, batch.reward.sort(1).values)
+        assert all(c.args[1].dense.shape[:2] == (128, 8) for c in calls)
+        assert all(not hasattr(c.args[1], "reward") for c in calls)
+        columns = torch.cat([c.args[1].dense[..., 0] for c in calls], dim=1)
+        assert not torch.equal(columns, batch.dense[..., 0])
+        torch.testing.assert_close(columns.sort(1).values, batch.dense[..., 0])
     assert run.step == 1 and run.optimizer.state
     assert all(s["step"] == 16 for s in run.optimizer.state.values())
     record = json.loads((tmp_path / "updates.jsonl").read_text())["metrics"]

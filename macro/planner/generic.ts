@@ -40,11 +40,14 @@ export interface GenericOptions {
   delayMask?: Uint8Array;
 }
 type Table = Map<number, Set<number>>;
+type Words = readonly number[];
+type Variants = readonly Words[];
 interface Profile {
   ground: Table;
   air: Table;
   moves: Map<number, { moveLock: number; minSpirit?: number }>;
-  attacks: { words: number[][]; dashing: number[][] }[];
+  attacks: { words: Variants; dashing: Variants }[];
+  available: Record<'ground' | 'air', (Set<number> | undefined)[]>;
   normalLocks: Record<'ground' | 'air', number[]>;
   cards: Set<number>;
 }
@@ -115,14 +118,46 @@ function attackWords(m: number, p: PlayerState, dashTicks = 1): number[] {
   const [x, y, z] = motion[(m - 43) >> 1];
   return [x, y, z | ((m - 43) % 2 ? 64 : 32)];
 }
-function wordVariants(base: number[]) {
-  const variants = [];
+function wordVariants(base: Words): Variants {
+  const variants: Words[] = [];
   for (const facing of [-1, 1]) {
-    const words = base.map((w) => world(w, facing));
-    variants.push(words, words.length === 1 ? [0, ...words] : words);
+    const words = Object.freeze(base.map((w) => world(w, facing)));
+    variants.push(words, words.length === 1 ? Object.freeze([0, words[0]]) : words);
   }
-  return variants;
+  return Object.freeze(variants);
 }
+function availableWords(variants: Variants, facing: number, previous: number) {
+  const index = facing > 0 ? 2 : 0;
+  const press = variants[index];
+  return press.length === 1 && press[0] & previous & 1008 ? variants[index + 1] : press;
+}
+
+const jumpVariants = Object.freeze(
+  Array.from({ length: 6 }, (_, i) => wordVariants([jump[i % 3] | (i >= 3 ? 128 : 0)])),
+);
+const groundedDash = [wordVariants([136]), wordVariants([132])];
+const airborneDash = [wordVariants([0, 8, 0, 8]), wordVariants([0, 4, 0, 4])];
+const flights = fly.map((direction) => wordVariants([128 | direction]));
+const techVariants = [8, 4].map((direction) =>
+  [16, 32, 128].map((button) => wordVariants([direction | button])),
+);
+const recover = Object.freeze([0]);
+const cycleWords = wordVariants([256]);
+const cardInputs = Array.from({ length: 15 }, (_, direction) => {
+  const word = 512 | direction;
+  const press = Object.freeze([word]);
+  return [Object.freeze([press]), Object.freeze([press, Object.freeze([direction, word])])];
+});
+const borderInputs = border.map((direction) =>
+  [-1, 1].map((facing) => {
+    const press = 128 | world(direction, facing);
+    const single = Object.freeze([press]);
+    return Array.from({ length: 16 }, (_, guardWord) => [
+      Object.freeze([single, Object.freeze([128 | guardWord, guardWord, press])]),
+      Object.freeze([single, Object.freeze([guardWord, press])]),
+    ]);
+  }),
+);
 /** 招式表探测只分叉一帧，复用预测层的按字段复制。 */
 function step(state: BattleState, side: Side, word: number, data: BattleData) {
   return advance(state, side ? 0 : word, side ? word : 0, data, { cloneFrame: cloneForecastFrame });
@@ -159,6 +194,7 @@ function profile(data: BattleData, p: PlayerState) {
     air: new Map(),
     moves: new Map(),
     attacks: [],
+    available: { ground: [], air: [] },
     normalLocks: { air: [], ground: [] },
     cards: new Set(),
   };
@@ -243,6 +279,7 @@ function profile(data: BattleData, p: PlayerState) {
   for (const stance of ['ground', 'air'] as const) {
     const limits = [-Infinity, -Infinity, -Infinity];
     for (const [macro, ids] of result[stance]) {
+      result.available[stance][macro] = ids;
       if (macro >= 40) continue;
       const button = macro < 34 ? 0 : macro < 37 ? 1 : 2;
       for (const id of ids)
@@ -293,36 +330,36 @@ function isHold(m: number, p: PlayerState, ground: boolean) {
   if (inRange(m, 13, 20)) return p.actionId === 214 && p.sequenceId < 5 && p.spirit > 0;
   return m === 53 && !!charge(p);
 }
-function recipe(m: number, p: PlayerState, ground: boolean) {
-  if (inRange(m, 5, 10)) return [jump[(m - 5) % 3] | (m >= 8 ? 128 : 0)];
+function recipe(m: number, p: PlayerState, ground: boolean, facing: number) {
+  if (inRange(m, 5, 10)) return availableWords(jumpVariants[m - 5], facing, p.prevWord);
   if (m === 11 || m === 12) {
-    const dir = m === 11 ? 8 : 4;
-    return ground ? [128 | dir] : [0, dir, 0, dir];
+    const variants = (ground ? groundedDash : airborneDash)[m - 11];
+    return availableWords(variants, facing, p.prevWord);
   }
-  if (inRange(m, 13, 20)) return ground ? null : [128 | fly[m - 13]];
+  if (inRange(m, 13, 20))
+    return ground ? null : availableWords(flights[m - 13], facing, p.prevWord);
   if (inRange(m, 25, 27)) {
     if ((ground && !downed(p.actionId)) || (!ground && (!inRange(p.actionId, 50, 149) || m === 27)))
       return null;
-    const button = !(p.prevWord & 16) ? 16 : !(p.prevWord & 32) ? 32 : 128;
-    return [m === 27 ? 0 : (m === 25 ? 8 : 4) | button];
+    const button = !(p.prevWord & 16) ? 0 : !(p.prevWord & 32) ? 1 : 2;
+    return m === 27 ? recover : techVariants[m - 25][button][facing > 0 ? 2 : 0];
   }
-  if (m === 52) return p.hand.cards.length > 1 ? [256] : null;
+  if (m === 52)
+    return p.hand.cards.length > 1 ? availableWords(cycleWords, facing, p.prevWord) : null;
   return null;
 }
 
 function borderWords(m: number, p: PlayerState, guardWord: number) {
-  const direction = world(border[m - 21], p.direction);
-  const press = 128 | direction;
   // The first D edge may already be in the replay's command history.
-  return [[press], p.prevWord & 128 ? [guardWord, press] : [128 | guardWord, guardWord, press]];
+  return borderInputs[m - 21][p.direction > 0 ? 1 : 0][guardWord][p.prevWord & 128 ? 1 : 0];
 }
 
 function cardWords(m: number, p: PlayerState) {
-  const word = 512 | (m === 54 ? p.prevWord & 14 || 2 : 0);
+  const direction = m === 54 ? p.prevWord & 14 || 2 : 0;
   // The engine accepts the second held tick and the short-lived button buffer.
-  return p.inputData.keyInput.spellcard || p.inputData.bufferedKeyInput.spellcard
-    ? [[word], [word & 15, word]]
-    : [[word]];
+  return cardInputs[direction][
+    p.inputData.keyInput.spellcard || p.inputData.bufferedKeyInput.spellcard ? 1 : 0
+  ];
 }
 
 /** 根据前后手牌和动作识别用卡或升级，避免把延后扣费重复计入。 */
@@ -491,7 +528,7 @@ export function createLazyPlanSession(
   const missedImmediate: boolean[] = [];
   const recipes: (ReturnType<typeof prepareRecipe> | undefined)[] = [];
   let metadata: Profile | undefined,
-    table: Table,
+    table: Profile['available']['ground'],
     timeline: Timeline,
     waits: Wait[],
     guardWait: ReturnType<typeof guardEscapeWaits>;
@@ -541,7 +578,7 @@ export function createLazyPlanSession(
   }
   function forecastRecipe(
     m: number,
-    words: number[],
+    words: Words,
     node: ForecastNode,
     ids: Set<number> | undefined,
     wake: boolean,
@@ -592,34 +629,25 @@ export function createLazyPlanSession(
       (card && (top === undefined || (m === 54 && !isSkillCard(top))))
     )
       return null;
-    const base = attack || escape || card ? null : recipe(m, p, ground);
-    if (!attack && !escape && !card && !base) return null;
+    const facing = inRange(m, 25, 26) && !ground ? ownDirection(p, q) : p.direction;
+    let words = attack || escape || card ? null : recipe(m, p, ground, facing);
+    if (!attack && !escape && !card && !words) return null;
     if (!metadata) {
       metadata = profile(data, p);
-      table = metadata[ground ? 'ground' : 'air'];
+      table = metadata.available[ground ? 'ground' : 'air'];
     }
-    const ids = table.get(m);
+    const ids = table[m];
     if ((attack && !ids) || (card && !metadata.cards.has(top))) return null;
-    const facing = inRange(m, 25, 26) && !ground ? ownDirection(p, q) : p.direction;
-    let words: number[] | undefined;
     if (attack) {
       const spec = metadata.attacks[m];
       const variants = p.actionId === 200 ? spec.dashing : spec.words;
-      const index = facing > 0 ? 2 : 0;
-      const release =
-        variants[index].length === 1 && Boolean(variants[index][0] & p.prevWord & 1008);
-      words = variants[index + Number(release)];
-    } else if (base && !highJump) {
-      words = base.map((w) => world(w, facing));
-      if (words.length === 1 && words[0] & p.prevWord & 1008 && !inRange(m, 25, 27))
-        words = [0, ...words];
+      words = availableWords(variants, facing, p.prevWord);
     }
     const wake = ground && inRange(m, 25, 27);
     const delayedCancel = guardEscape || (cancel && m !== 52);
     return {
       ids,
       words,
-      base,
       wake,
       card,
       escape,
@@ -642,18 +670,8 @@ export function createLazyPlanSession(
     if (recipes[m] === undefined) recipes[m] = prepareRecipe(m);
     const spec = recipes[m];
     if (!spec) return null;
-    const {
-      ids,
-      words,
-      base,
-      wake,
-      card,
-      escape,
-      highJump,
-      guardJump,
-      guardEscape,
-      delayedCancel,
-    } = spec;
+    const { ids, words, wake, card, escape, highJump, guardJump, guardEscape, delayedCancel } =
+      spec;
     const offsets = delayedCancel && !immediate ? DELAY_BUCKETS : IMMEDIATE;
     if (!timeline) {
       timeline = forecastTimeline(state, side, data, metadata);
@@ -670,14 +688,10 @@ export function createLazyPlanSession(
         const wait = guardEscape ? guardWait(tick) : delayed(b);
         const old = wait?.node.state.players[side];
         if (!wait || !old || old.actionId !== p.actionId) break;
-        const variants = escape
-          ? borderWords(m, old, guardWord)
-          : highJump
-            ? [[world(base![0], old.direction)]]
-            : card
-              ? cardWords(m, old)
-              : [words!];
-        for (const input of variants) {
+        const variants = escape ? borderWords(m, old, guardWord) : card ? cardWords(m, old) : null;
+        const single = highJump ? jumpVariants[m - 5][old.direction > 0 ? 2 : 0] : words;
+        for (let i = 0; i < (variants?.length ?? 1); i++) {
+          const input = variants ? variants[i] : single!;
           const result = forecastRecipe(m, input, wait.node, ids, wake, escape);
           if (!result) continue;
           candidate = { ...result, wait: wait.wall, elapsed: result.elapsed + wait.wall };
@@ -729,6 +743,9 @@ export function createLazyPlanSession(
   }
 
   return {
+    [Symbol.dispose]() {
+      timeline?.close();
+    },
     planSingleMacro,
     hasDecision,
     /** 补齐指定宏的合法延迟桶并缓存给执行器，没有方案时抛错。 */
@@ -764,7 +781,9 @@ export function createLazyPlanSession(
 export function plansFor(state: BattleState, side: Side, options: GenericOptions) {
   character(state.players[side], options.charId);
   const { sides } = framePlans(state, options.data);
-  return (sides[side] ??= createLazyPlanSession(state, side, options).allPlans());
+  if (sides[side]) return sides[side];
+  using session = createLazyPlanSession(state, side, options);
+  return (sides[side] = session.allPlans());
 }
 /** 按计划填充宏可用位和每宏的延迟位集，传入的数组会被清零重写。 */
 export function extractMacroMasks(state: BattleState, side: Side, options: GenericOptions) {

@@ -57,6 +57,7 @@ export function forecastTimeline(
   const session = new ForecastSession(state, side, data, metadata, Boolean(metadata));
   return {
     root: session.root,
+    close: () => session.close(),
     child: (parent: ForecastNode, word: number) => session.fork(parent, word),
     waitNode: (state: BattleState) => session.waitNode(state),
     receipt: (parent: ForecastNode, word: number) => session.legacyReceipt(parent, word),

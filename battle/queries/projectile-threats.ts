@@ -26,9 +26,12 @@ interface Cluster {
   nearestY: number;
   sumX: number;
   sumY: number;
+  centerX: number;
+  centerY: number;
   sumVX: number;
   sumVY: number;
   radius: number;
+  needsRadius: boolean;
   clash: number;
   ungrazeable: boolean;
   damage: number;
@@ -97,9 +100,12 @@ function makeCluster(): Cluster {
     nearestY: 0,
     sumX: 0,
     sumY: 0,
+    centerX: 0,
+    centerY: 0,
     sumVX: 0,
     sumVY: 0,
     radius: 0,
+    needsRadius: false,
     clash: 0,
     ungrazeable: false,
     damage: 0,
@@ -123,6 +129,7 @@ function resetCluster(cluster: Cluster, actionId: number) {
   cluster.sumVX = 0;
   cluster.sumVY = 0;
   cluster.radius = 0;
+  cluster.needsRadius = false;
   cluster.clash = 0;
   cluster.ungrazeable = false;
   cluster.damage = 0;
@@ -298,22 +305,24 @@ function collectOwner(
     // Clash compares signed locks and consumes collisionLimit in combat.
     const priority = ((sequence.actionLock || sequence.moveLock) << 16) >> 16;
     cluster.count++;
-    cluster.sumX += dx;
-    cluster.sumY += dy;
     cluster.sumVX += vx;
     cluster.sumVY += vy;
     cluster.clash = Math.max(cluster.clash, Math.max(0, priority) + durability);
     cluster.ungrazeable ||=
       active && (frame.attackFlags.value & (GRAZEABLE | GRAZE_DISABLED)) !== GRAZEABLE;
-    cluster.damage = Math.max(cluster.damage, frame.traits.damage);
-    cluster.approaching = Math.max(
-      cluster.approaching,
-      distance > 0 ? -(dx * vx + dy * vy) / distance : 0,
-    );
-    cluster.age = Math.min(cluster.age, object.currentFrame);
-    cluster.active ||= active;
+    if (friendly) cluster.active ||= active;
+    else {
+      cluster.sumX += dx;
+      cluster.sumY += dy;
+      cluster.damage = Math.max(cluster.damage, frame.traits.damage);
+      cluster.approaching = Math.max(
+        cluster.approaching,
+        distance > 0 ? -(dx * vx + dy * vy) / distance : 0,
+      );
+      cluster.age = Math.min(cluster.age, object.currentFrame);
+      cluster.totalDurability += durability;
+    }
     cluster.maxDurability = Math.max(cluster.maxDurability, durability);
-    cluster.totalDurability += durability;
     cluster.priority = Math.max(cluster.priority, priority);
     if (distance < cluster.nearestDistance) {
       cluster.nearestDistance = distance;
@@ -328,15 +337,20 @@ function collectOwner(
     }
   }
 
+  for (let i = 0; i < scratch.usedClusters; i++) rankCluster(scratch, scratch.clusters[i], slots);
+  if (friendly) return;
+  for (let i = 0; i < slots; i++) {
+    const group = scratch.ranked[i];
+    if (!group) break;
+    group.needsRadius = true;
+    group.centerX = group.sumX / group.count;
+    group.centerY = group.sumY / group.count;
+  }
   for (let i = 0; i < pointCount; i++) {
     const { group, x, y } = scratch.points[i];
-    if (!group) continue;
-    group.radius = Math.max(
-      group.radius,
-      Math.hypot(x - group.sumX / group.count, y - group.sumY / group.count),
-    );
+    if (!group?.needsRadius) continue;
+    group.radius = Math.max(group.radius, Math.hypot(x - group.centerX, y - group.centerY));
   }
-  for (let i = 0; i < scratch.usedClusters; i++) rankCluster(scratch, scratch.clusters[i], slots);
 }
 
 /** Fill the reused 100 scalars in projectile-threats order. Values are unbounded

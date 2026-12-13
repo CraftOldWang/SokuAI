@@ -20,6 +20,7 @@ import { extractBattleEvents } from '../../battle/events.ts';
 import { ForecastSession, setForecastAction } from '../../battle/forecast/index.ts';
 import { getInstrumentedEngine } from '../../battle/instrumentation.ts';
 import * as query from '../../battle/queries/index.ts';
+import { writeLegacyProjectileClusters } from '../../battle/queries/projectile-threats.ts';
 import {
   BORDER_ESCAPE_LOCK,
   GRAZEABLE,
@@ -169,7 +170,7 @@ test('combat state distinguishes guard stances, guard time, spirit delay and bor
   assert.equal(query.getTopCardAffordable(state, player), false);
 });
 
-test('projectile threat summary ranks eligible enemy objects and V5 clusters without mutating the frame', () => {
+test('projectile threat summary ranks eligible enemy objects and V5 clusters without mutating the frame', (t) => {
   const state = cloneBattleState(initial);
   const self = state.players[0];
   const opp = state.players[1];
@@ -181,8 +182,8 @@ test('projectile threat summary ranks eligible enemy objects and V5 clusters wit
   const assetData: BattleData = {
     ...data,
     actionSequences(character, action) {
-      if (action < 801 || action > 805) return data.actionSequences(character, action);
-      const attacking = action === 801 || action === 804;
+      if (action < 801 || action > 808) return data.actionSequences(character, action);
+      const attacking = action === 801 || action === 804 || action > 805;
       return {
         kind: 'ok',
         origin: 'sourced',
@@ -296,6 +297,32 @@ test('projectile threat summary ranks eligible enemy objects and V5 clusters wit
   for (const manager of mirrored.objectManagers) manager.order = [];
   query.collectProjectileThreatSummary(mirrored, assetData, 0, scratch);
   assert.ok(summary.every((value) => value === 0));
+
+  // Six enemy groups qualify. Only the four ranked groups contribute radius
+  // calls, including both members of each ranked multi-object group.
+  const extraEnemies = [
+    object(1, 9, 806, 220),
+    object(1, 10, 806, 260),
+    object(1, 11, 807, 300),
+    object(1, 12, 808, 350),
+    object(1, 13, 808, 450),
+  ];
+  state.objectManagers[1].slots.push(...extraEnemies);
+  state.objectManagers[1].order.push(...extraEnemies.map((entry) => entry.handle));
+  const hypot = t.mock.method(Math, 'hypot');
+  const ranked = query.collectProjectileThreatSummary(state, assetData, 0, scratch);
+  assert.deepEqual(
+    [22, 37, 52, 67].map((index) => ranked[index]),
+    [180, 40, 220, 300].map((x) => x / 1280),
+  );
+  assert.deepEqual(
+    [26, 41, 56, 71].map((index) => ranked[index]),
+    [0, 30, 20, 0].map((x) => x / 600),
+  );
+  assert.equal(hypot.mock.callCount(), 9 + 1 + 6);
+  const legacy = new Float32Array(90);
+  writeLegacyProjectileClusters(legacy, 0, state, 0, assetData, false, true);
+  assert.equal(legacy[4 * 15 + 6], Math.fround(50 / 600));
 });
 
 test('a view retains the frame it describes and exposes no player memory', () => {
@@ -447,7 +474,7 @@ test('runtime observes real guard and damage on alternate P2 inputs and records 
 test('forecast receipts and reusable prefixes agree with independent full frames for both seats', () => {
   for (const side of [SIDE.P1, SIDE.P2]) {
     const state = cloneBattleState(initial);
-    const session = new ForecastSession(state, side, data);
+    using session = new ForecastSession(state, side, data);
     for (const prefix of [[], [DOWN, DOWN | RIGHT], [A, 0, 0, 0, 0, 0]]) {
       let node = session.root,
         expected = initial;
@@ -478,6 +505,55 @@ test('forecast receipts and reusable prefixes agree with independent full frames
   }
 });
 
+test('terminal forecast leases isolate overlapping sessions, retained results and failed steps', () => {
+  const state = cloneBattleState(initial);
+  const remote = advance(initial, RIGHT | B, LEFT | A, data);
+  using nested = new ForecastSession(remote, 1, data, undefined, false);
+  const expected = advance(state, B, 0, data);
+  let nestedRuns = 0;
+  const reentrant: BattleData = {
+    ...data,
+    actionSequences(character, action) {
+      if (!nestedRuns++) {
+        const receipt = nested.legacyReceipt(nested.root, LEFT | B);
+        const exact = advance(remote, 0, LEFT | B, data);
+        assert.equal(receipt.players[1].actionId, exact.players[1].actionId);
+        assert.equal(receipt.players[1].currentFrame, exact.players[1].currentFrame);
+      }
+      return data.actionSequences(character, action);
+    },
+  };
+  using primary = new ForecastSession(state, 0, reentrant);
+  const receipt = primary.receipt(primary.root, B);
+  assert.ok(nestedRuns > 0);
+  assert.equal(receipt.actionId, expected.players[0].actionId);
+  const retainedReceipt = structuredClone(receipt);
+  const branch = primary.fork(primary.root, B);
+  assert.deepEqual(branch.state, expected);
+  primary.close();
+  assert.throws(() => primary.receipt(primary.root, 0), /Forecast session is closed/);
+
+  const broken: BattleData = {
+    ...data,
+    actionSequences() {
+      throw Error('injected forecast error');
+    },
+  };
+  using failing = new ForecastSession(state, 0, broken);
+  assert.throws(() => failing.receipt(failing.root, 0), /injected forecast error/);
+  assert.throws(() => failing.fork(failing.root, 0), /Forecast session is closed/);
+
+  using reused = new ForecastSession(remote, 1, data);
+  for (const word of [A, RIGHT | B, DOWN | C]) {
+    const next = advance(remote, 0, word, data);
+    assert.equal(reused.receipt(reused.root, word).actionId, next.players[1].actionId);
+    assert.deepEqual(reused.fork(reused.root, word).state, next);
+  }
+  assert.deepEqual(receipt, retainedReceipt);
+  assert.deepEqual(branch.state, expected);
+  assert.deepEqual(state, initial);
+});
+
 test('灵梦地面和空中攻击的预测分支与独立仿真一致', () => {
   const { UP, CHANGE_CARD, USE_CARD, D } = INPUT_BITS;
   const metadata = { normalLocks: { ground: [], air: [] }, moves: new Map() };
@@ -488,7 +564,7 @@ test('灵梦地面和空中攻击的预测分支与独立仿真一致', () => {
     setForecastAction(state, data, 1, action);
     for (let tick = 0; tick < 24 && state.players[1].actionId === action; tick++) {
       if (tick % 4 === 0) {
-        const session = new ForecastSession(state, 1, data, metadata);
+        using session = new ForecastSession(state, 1, data, metadata);
         for (const word of [0, A, LEFT | B, DOWN | C, D | RIGHT, UP, CHANGE_CARD, USE_CARD]) {
           const expected = advance(state, 0, word, data);
           const receipt = session.receipt(session.root, word);

@@ -47,6 +47,10 @@ class ReadyWorkers[T]:
     def __enter__(self) -> Self:
         return self
 
+    def close(self, *, wait: bool = True) -> None:
+        """结束读线程。挂起的系统读取由进程池关闭管道解除。"""
+        self._readers.shutdown(wait=wait, cancel_futures=True)
+
     def __exit__(
         self,
         kind: type[BaseException] | None,
@@ -54,7 +58,7 @@ class ReadyWorkers[T]:
         tb: TracebackType | None,
     ) -> None:
         # 出错时交由进程池关管道，解除其他读线程的阻塞。
-        self._readers.shutdown(wait=error is None, cancel_futures=True)
+        self.close(wait=error is None)
 
 
 class SubprocessBinaryTransport(BinaryTransport):
