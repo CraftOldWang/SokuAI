@@ -42,6 +42,9 @@ class _RolloutStats:
     losses: int = 0
     dealt: float = 0
     taken: float = 0
+    fighting_frames: int = 0
+    damage_dealt: float = 0
+    damage_taken: float = 0
     frames: int = 0
     decisions: int = 0
     completed: int = 0
@@ -57,6 +60,9 @@ class _RolloutStats:
             self.losses += telemetry.losses
             self.dealt += telemetry.mean_damage_dealt * telemetry.episodes_completed
             self.taken += telemetry.mean_damage_taken * telemetry.episodes_completed
+            self.fighting_frames += telemetry.fighting_frames
+            self.damage_dealt += telemetry.damage_dealt
+            self.damage_taken += telemetry.damage_taken
             for key in WORKER_TIMINGS:
                 self.worker_timings[key] = self.worker_timings.get(key, 0) + getattr(telemetry, key)
 
@@ -633,6 +639,9 @@ class RolloutCollector:
             "win_rate": stats.wins / max(1, stats.wins + stats.losses),
             "mean_damage_dealt": stats.dealt / max(1, stats.completed),
             "mean_damage_taken": stats.taken / max(1, stats.completed),
+            "fighting_frames": float(stats.fighting_frames),
+            "damage_dealt_per_1k": 1000 * stats.damage_dealt / max(1, stats.fighting_frames),
+            "damage_taken_per_1k": 1000 * stats.damage_taken / max(1, stats.fighting_frames),
             "mean_reward": float(data["reward"].sum()) / stats.decisions,
         }
         for key, metric in metrics.items():

@@ -201,6 +201,9 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
     losses: 0,
     meanDamageDealt: 10,
     meanDamageTaken: 20,
+    fightingFrames: 2,
+    damageDealt: 7,
+    damageTaken: 8,
     advanceMs: 0.5,
     p1PlanMs: 0.25,
     oppPlanMs: 0.125,
@@ -208,7 +211,7 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
   };
   const response: Packet = { ...route, type: 'stepResult', telemetry, transitions: [transition] };
   const bytes = encodePacket(response, layout);
-  const start = 24 + 40 + 29 * 4 + 2 * 4;
+  const start = 24 + 52 + 29 * 4 + 2 * 4;
   assert.equal(bytes.readFloatLE(start), 1.5);
   assert.equal(bytes.readInt32LE(start + 16), -1);
   assert.equal(bytes[start + 20], 1);

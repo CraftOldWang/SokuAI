@@ -69,6 +69,8 @@ class Recipe:
     freshStartRatio: float = 0.2
     snapshotCategory: str = ""
     opponentTemperature: float = 0.55
+    minibatchSize: int = 1024
+    gaeMode: Literal["frame", "decision"] = "frame"
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -85,6 +87,8 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Unsupported schemaVersion")
     if data["optimizer"] not in ("adamw", "sgd"):
         raise ValueError("Unknown optimizer")
+    if data["gaeMode"] not in ("frame", "decision"):
+        raise ValueError("Invalid gaeMode")
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
     if type(data["allowFailedBcGate"]) is not bool:
@@ -161,6 +165,7 @@ def parse_recipe(data: object) -> Recipe:
     for k in (
         "seed",
         "batchSize",
+        "minibatchSize",
         "bcLanes",
         "bcWindowSteps",
         "hiddenDim",

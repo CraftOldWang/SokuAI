@@ -37,6 +37,7 @@ def clipped_objective(
     clip: float,
     *,
     returns: Tensor | None = None,
+    adv_stats: tuple[Tensor, Tensor] | None = None,
     weights: Tensor | None = None,
     reference: JointLogProbs | None = None,
     value_coef: float = 0.5,
@@ -46,6 +47,7 @@ def clipped_objective(
     """对有效决策计算联合熵和正向 KL；PPO 记录归一化前的优势统计。"""
 
     def mean(x: Tensor) -> Tensor:
+        """按有效权重或全部样本取均值。"""
         return x.mean() if weights is None else (x * weights).sum() / weights.sum().clamp_min(1e-12)
 
     features, _ = unroll(model, batch, batch.hidden)
@@ -54,7 +56,7 @@ def clipped_objective(
     ratio = log_ratio.exp()
     stats = {}
     if returns is not None:
-        std, avg = torch.std_mean(advantage, correction=0)
+        std, avg = adv_stats if adv_stats is not None else torch.std_mean(advantage, correction=0)
         stats = {"adv_mean": avg, "adv_std": std}
         advantage = torch.where(std > 1e-8, (advantage - avg) / std.clamp_min(1e-8), advantage)
     actor = -mean(torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage))

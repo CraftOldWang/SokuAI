@@ -109,7 +109,7 @@ class BinaryTransport:
 
 
 DECISION_EXTRA = 2 * MACROS + 2
-SUMMARY = Struct("<fIIIffffff")
+SUMMARY = Struct("<fIIIffffffIff")
 
 
 @dataclass(frozen=True)
@@ -126,6 +126,9 @@ class Telemetry:
     p1_plan_ms: float
     opp_plan_ms: float
     opp_infer_ms: float
+    fighting_frames: int
+    damage_dealt: float
+    damage_taken: float
 
 
 def reset_payload(episodes: Mapping[int, EpisodeSpec]) -> bytes:
@@ -227,6 +230,8 @@ def decode_result(
                 stats.sim_ms,
                 stats.mean_damage_dealt,
                 stats.mean_damage_taken,
+                stats.damage_dealt,
+                stats.damage_taken,
                 stats.advance_ms,
                 stats.p1_plan_ms,
                 stats.opp_plan_ms,
@@ -252,4 +257,6 @@ def decode_result(
         row.validate()
         rows.append(row)
     reader.finish()
+    if stats.fighting_frames > sum(row.duration_frames for row in rows):
+        raise ValueError("Invalid fighting frame count")
     return rows, stats

@@ -118,7 +118,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
                 rebalance=assignment.assign,
             )
             for _ in range(r.updates):
-                ppo.optimize(run, reported(collector.collect(r.stepsPerUpdate)), r.epochs)
+                ppo.optimize(run, reported(collector.collect(r.stepsPerUpdate)))
         else:
             grouped = GroupedRolloutCollector(run.model, None, r.gamma, r.groupSize, sink=run.sink)
             groups = count // r.groupSize

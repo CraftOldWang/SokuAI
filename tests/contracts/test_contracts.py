@@ -18,11 +18,17 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_loads_all_three_contracts() -> None:
+    """核对观测、动作、工作进程协议及战斗统计字段。"""
     actions = load_action_contract()
     observation = load_observation_contract()
     protocol = load_worker_protocol_contract()
     assert actions.schemaVersion == observation.schemaVersion == 1
-    assert protocol.schemaVersion == 4
+    assert protocol.schemaVersion == 5
+    assert [f["name"] for f in protocol.packets["stepResult"]["fields"][-4:-1]] == [
+        "fightingFrames",
+        "damageDealt",
+        "damageTaken",
+    ]
     assert protocol.packets["reset"]["direction"] == "collector-to-worker"
     assert [f["name"] for f in protocol.decisionPayload] == [
         "observation",

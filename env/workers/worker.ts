@@ -107,6 +107,9 @@ export class WorkerRuntime implements WorkerEndpoint {
       oppPlanMs = 0,
       oppInferMs = 0;
     let episodesCompleted = 0,
+      fightingFrames = 0,
+      damageDealt = 0,
+      damageTaken = 0,
       wins = 0,
       losses = 0,
       dealt = 0,
@@ -117,7 +120,12 @@ export class WorkerRuntime implements WorkerEndpoint {
       return env;
     });
     const transitions = packet.actions.map((action, i) => {
-      const { next, summary, ...transition } = envs[i].step(action);
+      const { next, summary, combat, ...transition } = envs[i].step(action);
+      if (combat) {
+        fightingFrames += combat.fightingFrames;
+        damageDealt += combat.damageDealt;
+        damageTaken += combat.damageTaken;
+      }
       const timing = envs[i].timing;
       if (timing) {
         advanceMs += timing.advanceMs;
@@ -145,6 +153,9 @@ export class WorkerRuntime implements WorkerEndpoint {
       losses,
       meanDamageDealt: dealt / Math.max(1, episodesCompleted),
       meanDamageTaken: taken / Math.max(1, episodesCompleted),
+      fightingFrames,
+      damageDealt,
+      damageTaken,
     };
     return encodePacket(
       { workerId, requestId, type: 'stepResult', transitions, telemetry },

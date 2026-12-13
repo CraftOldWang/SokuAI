@@ -3,6 +3,7 @@
  * 宏控制器寻找决策点，Episode 逐帧计算奖励和结束条件。
  */
 
+import { isFighting } from '../battle/queries/index.ts';
 import { createLayout, type FeatureLayout, type FeatureBuffers } from '../features/index.ts';
 import type { SemiMdpTransition, RecurrentSemantics } from '../contracts/index.ts';
 import {
@@ -24,6 +25,7 @@ export interface DecisionTransition extends SemiMdpTransition<
   /** 自动重置时为新局的首个决策点。 */
   readonly next: Decision;
   readonly summary?: { score: number; dealt: number; taken: number };
+  readonly combat?: { fightingFrames: number; damageDealt: number; damageTaken: number };
 }
 /** 策略只在可选宏动作时交互，两次决策间隔可变。 */
 export interface DecisionEnv {
@@ -100,16 +102,25 @@ export class MacroEnv implements DecisionEnv {
     if (timing) timing.advanceMs = timing.p1PlanMs = timing.p2MaskMs = timing.p2NnMs = 0;
     let reward = 0,
       durationFrames = 0;
+    const combat = { fightingFrames: 0, damageDealt: 0, damageTaken: 0 };
     for (;;) {
       const word = this.#controller.word(
         durationFrames === 0 && !this.#forced ? action : undefined,
       );
       const before = this.#episode.view;
+      const fighting = isFighting(before);
       const side = this.#episode.side;
       const tick = this.#episode.step(word);
       const after = tick.observation;
-      this.#taken += Math.max(0, before.players[side].hp - after.players[side].hp);
-      this.#dealt += Math.max(0, before.players[1 - side].hp - after.players[1 - side].hp);
+      const taken = Math.max(0, before.players[side].hp - after.players[side].hp);
+      const dealt = Math.max(0, before.players[1 - side].hp - after.players[1 - side].hp);
+      this.#taken += taken;
+      this.#dealt += dealt;
+      if (fighting) {
+        combat.fightingFrames++;
+        combat.damageTaken += taken;
+        combat.damageDealt += dealt;
+      }
       reward += gamma ** durationFrames * tick.reward;
       durationFrames++;
       const { terminated, truncated } = tick;
@@ -140,6 +151,7 @@ export class MacroEnv implements DecisionEnv {
           truncated,
           finalObservation,
           summary,
+          combat,
           next,
         };
     }

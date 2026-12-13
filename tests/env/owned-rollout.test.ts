@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadMatchData, startMatch } from '../../battle/engine.ts';
+import { isFighting } from '../../battle/queries/index.ts';
 import { createLayout } from '../../features/index.ts';
 import {
   MacroEnv,
@@ -91,7 +92,9 @@ test('100 HP lethal hit credits damage and marks the cutoff round on the wire', 
   const worker = new WorkerRuntime(1, new Map([[0, env]]), layout);
   const route = { workerId: 1, requestId: 1 };
   await worker.request(encodePacket({ ...route, type: 'hello', hello: makeHello(layout) }, layout));
-  let total = 0;
+  let total = 0,
+    damage = 0,
+    fightingFrames = 0;
   let masks = d.masks.macroMask;
   for (let step = 0; step < 7; step++) {
     const actions = [{ envId: 0, macroId: step === 0 ? 28 : masks.indexOf(1), delayBucket: 0 }];
@@ -112,10 +115,15 @@ test('100 HP lethal hit credits damage and marks the cutoff round on the wire', 
     assert.ok(packet.type === 'stepResult');
     const t = packet.transitions[0];
     total += t.reward;
+    damage += packet.telemetry.damageDealt;
+    fightingFrames += packet.telemetry.fightingFrames;
+    assert.equal(packet.telemetry.damageTaken, 0);
     masks = t.macroMask;
     if (t.truncated) {
       assert.ok(Math.abs(total - 0.1) < 1e-7);
       assert.equal(packet.telemetry.meanDamageDealt, 100);
+      assert.equal(damage, 100);
+      assert.equal(fightingFrames, 7);
       assert.equal(packet.telemetry.meanDamageTaken, 0);
       assert.equal(t.finalObservation?.roundReset, true);
       return;
@@ -127,6 +135,8 @@ test('100 HP lethal hit credits damage and marks the cutoff round on the wire', 
 for (const macroMode of ['youmu', 'generic'] as const) {
   test('owned and retained frames agree for 600 ticks with ' + macroMode, async () => {
     async function trace(retainFrames: boolean) {
+      let observed = 0,
+        reported = 0;
       const frames: unknown[] = [],
         decisions: unknown[] = [];
       const reward = rewardFromRecipe({
@@ -142,6 +152,7 @@ for (const macroMode of ['youmu', 'generic'] as const) {
         observers: [
           {
             onFrame({ before, after, inputs, events }: FrameStep<BattleView>) {
+              if (isFighting(before)) observed++;
               frames.push([
                 before.frame,
                 after.frame,
@@ -167,6 +178,8 @@ for (const macroMode of ['youmu', 'generic'] as const) {
         const bits = d.masks.delayMask[macroId];
         const action = { macroId, delayBucket: 31 - Math.clz32(bits & -bits) };
         const t = env.step(action);
+        assert.ok(t.combat);
+        reported += t.combat.fightingFrames;
         decisions.push([
           d,
           action,
@@ -180,6 +193,7 @@ for (const macroMode of ['youmu', 'generic'] as const) {
         d = t.next;
       }
       assert.equal(frames.length, 600);
+      assert.equal(reported, observed);
       assert.ok(decisions.length > 5);
       return { frames, decisions };
     }

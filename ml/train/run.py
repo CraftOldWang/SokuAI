@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from math import cos, pi
 from pathlib import Path
@@ -15,7 +16,7 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
-from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
+from ml.networks import Policy, StateEncoder, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
 
@@ -52,6 +53,12 @@ def resolve_device(recipe: Recipe) -> torch.device:
     if recipe.device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA unavailable")
     return torch.device(recipe.device)
+
+
+def _grad_norm(module: torch.nn.Module, zero: Tensor) -> Tensor:
+    """合并模块内有梯度的参数，计算裁剪前的二范数。"""
+    norms = [p.grad.norm() for p in module.parameters() if p.grad is not None]
+    return torch.stack(norms).norm() if norms else zero
 
 
 class TrainingRun:
@@ -94,13 +101,10 @@ class TrainingRun:
             self.model.parameters(),
             lr=recipe.learningRate,
             foreach=False,
-            **(
-                {"weight_decay": recipe.weightDecay}
-                if algorithm == "bc" and recipe.optimizer == "adamw"
-                else {}
-            ),
+            weight_decay=recipe.weightDecay if recipe.optimizer == "adamw" else 0.0,
         )
         self.step = 0
+        self.optimizer_steps = 0
         self.best_f1: dict[str, float] | None = None
         self.best_gate: dict[str, float] | None = None
         self.min_batch_supervised_rows: int | None = None
@@ -116,7 +120,16 @@ class TrainingRun:
             self.optimizer.load_state_dict(data["optimizer"])
             for group in self.optimizer.param_groups:
                 group["lr"] = recipe.learningRate
+                if recipe.optimizer == "adamw":
+                    group["weight_decay"] = recipe.weightDecay
             self.step = int(data["step"])
+            if "optimizer_steps" in data:
+                self.optimizer_steps = int(data["optimizer_steps"])
+            else:
+                self.optimizer_steps = max(
+                    (int(s["step"]) for s in data["optimizer"]["state"].values() if "step" in s),
+                    default=0 if recipe.optimizer == "adamw" else self.step * recipe.epochs,
+                )
             if resume.parent.resolve() == run_dir.resolve():
                 self.best_f1 = data.get("best_f1")
                 self.best_gate = data.get("best_gate")
@@ -127,7 +140,12 @@ class TrainingRun:
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
         elif initial:
-            load_checkpoint(initial, self.model)
+            source = torch.load(initial, map_location="cpu", weights_only=True)
+            restore_model(source, self.model)
+            if algorithm == "ppo" and source.get("algorithm") == "bc":
+                with torch.no_grad():
+                    for parameter in self.model.value_head.parameters():
+                        parameter.zero_()
         self.model.encoder.gru.flatten_parameters()
         if recipe.klCoef and algorithm != "bc":
             self.anchor = deepcopy(self.model).eval().requires_grad_(False)
@@ -145,7 +163,27 @@ class TrainingRun:
         evaluate: Callable[[], dict[str, float]] | None = None,
         skip_step: bool = False,
     ) -> float:
-        """记录各轮均值和整批耗时，更新编号只在该批全部完成后递增。"""
+        """每轮用整批数据执行一次优化。"""
+
+        def batches() -> Iterator[tuple[int, dict[str, Tensor]]]:
+            """把单批损失转换为带权重的训练记录。"""
+            result = objective()
+            yield 1, result if isinstance(result, dict) else {"loss": result, "policy_loss": result}
+
+        return self.update_batches(
+            batches, epochs=epochs, rollout=rollout, evaluate=evaluate, skip_step=skip_step
+        )
+
+    def update_batches(
+        self,
+        batches: Callable[[], Iterator[tuple[int, dict[str, Tensor]]]],
+        *,
+        epochs: int,
+        rollout: dict[str, float] | None = None,
+        evaluate: Callable[[], dict[str, float]] | None = None,
+        skip_step: bool = False,
+    ) -> float:
+        """每小批更新一次，损失按样本数加权，梯度统计按实际优化步平均。"""
         if epochs < 1:
             raise ValueError("Expected at least one epoch")
         started = perf_counter()
@@ -158,20 +196,33 @@ class TrainingRun:
             self.sink.observe("train.learning_rate", lr)
         self.model.train()
         totals: dict[str, Tensor] = {}
+        samples = 0
+        gradients: dict[str, list[Tensor]] = defaultdict(list)
+        modules = {
+            "encoder": self.model.encoder,
+            "macro": self.model.macro_head,
+            "delay": self.model.delay_head,
+            "value": self.model.value_head,
+        }
         with self.timer.record():
             for _ in range(0 if skip_step else epochs):
-                self.optimizer.zero_grad(set_to_none=True)
-                result = objective()
-                parts = (
-                    result if isinstance(result, dict) else {"loss": result, "policy_loss": result}
-                )
-                torch.autograd.backward(parts["loss"])
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(), 1.0, error_if_nonfinite=True
-                )
-                self.optimizer.step()
-                for key, value in parts.items():
-                    totals[key] = totals.get(key, 0) + value.detach()
+                for count, parts in batches():
+                    self.optimizer.zero_grad(set_to_none=True)
+                    torch.autograd.backward(parts["loss"])
+                    if self.recipe.algorithm == "ppo":
+                        zero = parts["loss"].new_zeros(())
+                        for name, module in modules.items():
+                            gradients["grad_norm_" + name].append(_grad_norm(module, zero))
+                    norm = torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), 1.0, error_if_nonfinite=True
+                    )
+                    if gradients:
+                        gradients["grad_norm_pre_clip"].append(norm)
+                    self.optimizer.step()
+                    self.optimizer_steps += 1
+                    samples += count
+                    for key, value in parts.items():
+                        totals[key] = totals.get(key, 0) + value.detach() * count
         self.step += 1
         metrics = dict.fromkeys(
             (
@@ -190,10 +241,18 @@ class TrainingRun:
             totals = dict.fromkeys(("loss", "policy_loss"), torch.zeros((), device=self.device))
         metrics.update(rollout or {})
         metrics["learning_rate"] = float(self.optimizer.param_groups[0]["lr"])
-        metrics.update({key: float(value / epochs) for key, value in totals.items()})
+        training = {key: float(value / max(samples, 1)) for key, value in totals.items()}
+        training["optimizer_steps"] = self.optimizer_steps
+        if gradients:
+            norms = {key: torch.stack(values) for key, values in gradients.items()}
+            training.update({key: float(values.mean()) for key, values in norms.items()})
+            pre_clip = norms["grad_norm_pre_clip"]
+            training["grad_norm_pre_clip_max"] = float(pre_clip.max())
+            training["grad_clip_fraction"] = float((pre_clip > 1).float().mean())
+        metrics.update(training)
         metrics["train_cuda_ms"] = sum(self.timer.flush(synchronize=True))
         metrics["train_ms"] = (perf_counter() - started) * 1000
-        for key in (*totals, "train_cuda_ms", "train_ms"):
+        for key in (*training, "train_cuda_ms", "train_ms"):
             self.sink.observe("train." + key.removeprefix("train_"), metrics[key])
         # 两个日志使用同一指标名。总吞吐按采集和优化用时合计，排除存档和冷却。
         if rollout and "frames" in rollout:
@@ -230,6 +289,7 @@ class TrainingRun:
             self.model,
             folder / ("last.pt" if best else "checkpoint.pt"),
             step=self.step,
+            optimizer_steps=self.optimizer_steps,
             best_score=best["val_attack_f1"] if best else float("-inf"),
             best_validation=best,
             best_f1=self.best_f1,

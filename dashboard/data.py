@@ -47,6 +47,14 @@ def read_report(directory: Path) -> Record:
             raise ValueError("Invalid training algorithm")
         algorithm = name
         row = {**values, "update": step}
+        # 离线摘要卡沿用旧版字段名，曲线保留训练日志的原始键。
+        for source, card in (
+            ("explained_variance", "explainedVariance"),
+            ("approx_kl", "approxKl"),
+            ("grad_norm_pre_clip", "gradNorm"),
+        ):
+            if source in values:
+                row[card] = values[source]
         # 统一看板用嵌套路径绘图。旧版训练记录缺少分项时不补零。
         if "rollout.worker_imbalance_ratio" in values:
             row["pipeline"] = {

@@ -39,7 +39,11 @@ test('the observation registry specifies dense values, tokens and masked entity 
 
 test('the worker contract specifies a versioned header and semi-MDP transitions', () => {
   const protocol = loadWorkerProtocolContract();
-  assert.equal(protocol.schemaVersion, 4);
+  assert.equal(protocol.schemaVersion, 5);
+  assert.deepEqual(
+    protocol.packets.stepResult.fields.slice(-4, -1).map((f) => f.name),
+    ['fightingFrames', 'damageDealt', 'damageTaken'],
+  );
   assert.deepEqual(
     protocol.decisionPayload.map((f) => f.name),
     ['observation', 'macroMask', 'delayMask', 'forced', 'roundReset'],

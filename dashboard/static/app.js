@@ -37,7 +37,65 @@ function chartConfigs(updates, baseline, arch) {
         xLabel: 'Update',
         series: [series('loss', 'Loss', 0)],
       },
-    ];
+      {
+        title: '优化器累计步数',
+        left: '步',
+        series: [series('optimizer_steps', '实际更新', 0)],
+      },
+      {
+        title: '裁剪前梯度范数',
+        left: 'L2',
+        floor: 0,
+        series: [
+          series('grad_norm_pre_clip', '均值', 0),
+          series('grad_norm_pre_clip_max', '最大值', 1),
+        ],
+      },
+      {
+        title: '分组梯度范数',
+        left: 'L2 均值',
+        floor: 0,
+        series: [
+          series('grad_norm_encoder', '编码器', 0),
+          series('grad_norm_macro', '宏动作', 1),
+          series('grad_norm_delay', '延迟', 2),
+          series('grad_norm_value', '价值头', 3),
+        ],
+      },
+      {
+        title: '裁剪比例',
+        left: '占比 (%)',
+        leftRange: [0, 100],
+        series: [
+          series('grad_clip_fraction', '梯度超限的优化步', 0, 'left', true),
+          series('clip_fraction', '更新后概率比超限的决策', 1, 'left', true),
+        ],
+      },
+      {
+        title: '更新后策略变化',
+        left: '近似 KL',
+        series: [series('approx_kl', '相对采集策略', 0)],
+      },
+      {
+        title: '价值预测',
+        left: '解释方差',
+        series: [series('explained_variance', '采集时估值', 0)],
+      },
+      {
+        title: '每千战斗帧伤害',
+        left: 'HP',
+        floor: 0,
+        series: [
+          series('damage_dealt_per_1k', '造成', 0),
+          series('damage_taken_per_1k', '承受', 1),
+        ],
+      },
+    ]
+      .map((config) => ({
+        ...config,
+        series: config.series.filter((line) => updates.some((row) => valueAt(row, line) !== null)),
+      }))
+      .filter((config) => config.series.length);
   if (arch === 'bc_macro')
     return [
       {
@@ -787,8 +845,9 @@ function overview(runs) {
     算法: run.algorithm?.toUpperCase(),
     验证准确率: run.bestValMetrics?.macro_top1,
     更新步: last.update,
+    优化器步数: last.optimizer_steps,
     损失: last.loss,
-    奖励: last.reward ?? last.rollingAvgReward,
+    奖励: last.reward ?? last.rollingAvgReward ?? (run.algorithm === 'bc' ? null : last.mean_reward),
     总耗时: run.elapsedTime,
     每轮耗时: run.avgUpdateTime,
     [last.pipeline?.totalFps != null ? '采集 FPS' : '吞吐']: last.fps,
@@ -797,7 +856,7 @@ function overview(runs) {
       ? last.pipeline.imbalance.toFixed(2) + '×' + (last.pipeline.imbalanced ? ' · 负载失衡' : '')
       : null,
   };
-  const rate = last.winRate ?? last.rollingWinRate;
+  const rate = last.winRate ?? last.rollingWinRate ?? (run.algorithm === 'bc' ? null : last.win_rate);
   if (Number.isFinite(rate)) stats.胜率 = format(rate * 100) + '%';
   if (Number.isFinite(last.explainedVariance)) stats['解释方差'] = last.explainedVariance;
   for (const [title, value] of Object.entries(stats)) {

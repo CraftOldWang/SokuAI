@@ -3,8 +3,9 @@
 从批量采集器取得转移，复用同一批优势和价值目标执行多轮更新。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Literal
 
 import torch
 from torch import Tensor
@@ -12,26 +13,26 @@ from torch import Tensor
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink
 from ml.networks import Policy
+from ml.networks.policy import JointLogProbs
 from ml.rollout import RolloutCollector, Shard, TransitionBatch
 from ml.sampling import EpisodeSpec
 from ml.train.curricula import BalancedCurriculum, Curriculum
+from ml.train.objective import clipped_objective, reference_probs, unroll
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
-from ml.train.objective import clipped_objective, reference_probs
 
 
-def gae(batch: TransitionBatch, lam: float) -> tuple[Tensor, Tensor]:
-    """沿时间倒推各环境的优势，保持优势和价值目标的时间与环境维度。
-
-    非终止步的 discount = gamma^dt 已计入持续帧数，lam 每次决策只乘一次。
-    终止和截断都切断跨局递推，截断步仍用末观测的 next_value 估值。
-    """
+def gae(
+    batch: TransitionBatch, lam: float, mode: Literal["frame", "decision"] = "frame"
+) -> tuple[Tensor, Tensor]:
+    """按帧或按决策衰减优势，终止和截断都切断递推，截断保留末帧估值。"""
     delta = batch.reward + batch.discount * batch.next_value - batch.value
     trace = torch.zeros_like(delta[0])
     advantage = torch.empty_like(delta)
-    keep = ~(batch.terminated | batch.truncated)
+    decay = batch.discount * (torch.pow(lam, batch.duration_frames) if mode == "frame" else lam)
+    decay = decay.masked_fill(batch.terminated | batch.truncated, 0)
     for t in reversed(range(len(delta))):
-        trace = delta[t] + batch.discount[t] * lam * keep[t] * trace
+        trace = delta[t] + decay[t] * trace
         advantage[t] = trace
     return advantage, advantage + batch.value
 
@@ -43,25 +44,106 @@ def ppo_loss(
     return clipped_objective(model, batch, advantage, clip, returns=returns)["loss"]
 
 
-def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int) -> None:
-    """固定本批优势与价值目标，复用优化器多轮训练。"""
-    r = run.recipe
-    advantage, returns = gae(batch, r.gaeLambda)
-    reference = reference_probs(run, batch)
-    run.update(
-        lambda: clipped_objective(
-            run.model,
-            batch,
-            advantage,
-            r.clip,
-            returns=returns,
-            reference=reference,
-            value_coef=r.valueCoef,
-            entropy_coef=r.entropyCoef,
-            kl_coef=r.klCoef,
+def _lanes(batch: TransitionBatch, index: Tensor, ids: list[int]) -> TransitionBatch:
+    """按环境列同步选取完整轨迹、块首记忆和末观测。"""
+
+    def select(x: Tensor) -> Tensor:
+        """保留整段时间轴，沿第二维选列。"""
+        return x.index_select(1, index)
+
+    return TransitionBatch(
+        reward=select(batch.reward),
+        duration_frames=select(batch.duration_frames),
+        discount=select(batch.discount),
+        terminated=select(batch.terminated),
+        truncated=select(batch.truncated),
+        final_obs=[[row[i] for i in ids] for row in batch.final_obs],
+        dense=select(batch.dense),
+        tokens=select(batch.tokens),
+        hidden=batch.hidden.index_select(0, index),
+        macro=select(batch.macro),
+        delay=select(batch.delay),
+        log_prob=select(batch.log_prob),
+        value=select(batch.value),
+        next_value=select(batch.next_value),
+        macro_mask=select(batch.macro_mask) if batch.macro_mask is not None else None,
+        delay_mask=select(batch.delay_mask) if batch.delay_mask is not None else None,
+        reset=select(batch.reset),
+        forced=select(batch.forced),
+        valid=select(batch.valid),
+    )
+
+
+@torch.no_grad()
+def _diagnostics(
+    model: Policy, batch: TransitionBatch, returns: Tensor, clip: float
+) -> dict[str, float]:
+    """用最终策略重放已选动作，用采集时的估值衡量回报解释方差。"""
+    features, _ = unroll(model, batch, batch.hidden)
+    output = model.heads(
+        features.flatten(0, 1),
+        batch.hidden,
+        batch.macro.flatten(),
+        batch.macro_mask.flatten(0, 1) if batch.macro_mask is not None else None,
+        batch.delay_mask.flatten(0, 1) if batch.delay_mask is not None else None,
+    )
+    logp = output.log_prob(batch.delay.flatten()).view_as(batch.log_prob)
+    log_ratio = (logp - batch.log_prob).clamp(-20, 20)
+    change = log_ratio.expm1()
+    return {
+        "approx_kl": float((change - log_ratio).mean()),
+        "clip_fraction": float((change.abs() > clip).float().mean()),
+        "explained_variance": float(
+            1 - (returns - batch.value).var(correction=0) / (returns.var(correction=0) + 1e-8)
         ),
-        epochs=epochs,
+    }
+
+
+def optimize(run: TrainingRun, batch: TransitionBatch, epochs: int | None = None) -> None:
+    """整批固定优势、归一化统计和参考概率，每轮打乱环境列并保留时间顺序。"""
+    r = run.recipe
+    advantage, returns = gae(batch, r.gaeLambda, r.gaeMode)
+    adv_stats = torch.std_mean(advantage, correction=0)
+    reference = reference_probs(run, batch)
+    steps, envs = advantage.shape
+    width = max(1, r.minibatchSize // steps)
+
+    def batches() -> Iterator[tuple[int, dict[str, Tensor]]]:
+        """按本轮排列逐批计算损失，尾批按实际列数计权。"""
+        order = torch.randperm(envs) if width < envs else None
+        for start in range(0, envs, width):
+            part, adv, targets, ref = batch, advantage, returns, reference
+            if order is not None:
+                ids = order[start : start + width]
+                index = ids.to(advantage.device)
+                part = _lanes(batch, index, ids.tolist())
+                adv = advantage.index_select(1, index)
+                targets = returns.index_select(1, index)
+                if reference is not None:
+                    ref = JointLogProbs(
+                        reference.macro.index_select(1, index),
+                        reference.delay.index_select(1, index),
+                    )
+            losses = clipped_objective(
+                run.model,
+                part,
+                adv,
+                r.clip,
+                returns=targets,
+                adv_stats=adv_stats,
+                reference=ref,
+                value_coef=r.valueCoef,
+                entropy_coef=r.entropyCoef,
+                kl_coef=r.klCoef,
+            )
+            del losses["approx_kl"], losses["clip_fraction"]
+            yield adv.numel(), losses
+
+    run.update_batches(
+        batches,
+        epochs=r.epochs if epochs is None else epochs,
         rollout=batch.metrics,
+        evaluate=lambda: _diagnostics(run.model, batch, returns, r.clip),
     )
 
 
@@ -87,5 +169,5 @@ def train(
     )
     for _ in range(recipe.updates):
         batch = collector.collect(steps)
-        optimize(run, batch, recipe.epochs if epochs is None else epochs)
+        optimize(run, batch, epochs)
     return run.finish()

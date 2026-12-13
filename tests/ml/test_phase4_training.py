@@ -75,11 +75,16 @@ def test_encoder_heads_and_checkpoint(tmp_path: Path) -> None:
 
 
 def test_recipe_and_sampling(tmp_path: Path) -> None:
+    """校验默认训练配置、无效覆盖项和采样约束。"""
     r = starter("ppo")
+    assert r.minibatchSize == 1024 and r.gaeMode == "frame"
     assert load_recipe(write_snapshot(r, tmp_path)) == r
     doc = json.loads(json.dumps(asdict(r)))
     for changes in (
         {"schemaVersion": True},
+        {"minibatchSize": 0},
+        {"minibatchSize": True},
+        {"gaeMode": "step"},
         {"schemaVersion": 2},
         {"unknown": 1},
         {"rewardTerms": ["unknown"]},
@@ -179,6 +184,7 @@ def test_recurrent_parity(tmp_path: Path, reset: bool, forced: bool) -> None:
 
 
 def test_semimdp_and_group_normalization() -> None:
+    """验证两帧折扣、按帧衰减和组内归一化。"""
     net = Policy(StateEncoder(starter("ppo").blockIds, 8))
     batch = RolloutCollector(net, [Shard(Stub(0), {0: OBS, 1: OBS})], 0.997, micro_batch=1).collect(
         3
@@ -186,10 +192,10 @@ def test_semimdp_and_group_normalization() -> None:
     assert batch.reward.shape == (3, 2) and batch.final_obs[1][0] and not batch.hidden[-1].any()
     batch.value.zero_()
     batch.next_value.fill_(2.0)
-    adv, _ = ppo.gae(batch, 1.0)
+    adv, _ = ppo.gae(batch, 0.8)
     d = 0.997**2
     torch.testing.assert_close(
-        adv[:, 0], torch.tensor([(1 + 2 * d) * (1 + d), 1 + 2 * d, 1 + 2 * d])
+        adv[:, 0], torch.tensor([(1 + 2 * d) * (1 + d * 0.8**2), 1 + 2 * d, 1 + 2 * d])
     )
     torch.testing.assert_close(
         grpo.group_advantages(torch.tensor([1.0, 3.0, 9.0, 9.0]), 2),
@@ -200,6 +206,7 @@ def test_semimdp_and_group_normalization() -> None:
 
 
 def test_cpu_training_smoke(tmp_path: Path) -> None:
+    """用小批量核对三种算法的优化步数和权重衰减。"""
     # PyTorch loads optimizer support lazily on the first optimizer construction.
     cold = perf_counter()
     torch.optim.AdamW([nn.Parameter(torch.zeros(1))], foreach=False)
@@ -241,6 +248,10 @@ def test_cpu_training_smoke(tmp_path: Path) -> None:
         assert report["schemaVersion"] == 1 and report["algorithm"] == name
         assert report["step"] == recipe.updates
         saved = torch.load(path / "checkpoint.pt", map_location="cpu", weights_only=True)
+        assert saved["optimizer_steps"] == recipe.updates * recipe.epochs
+        assert all(
+            g["weight_decay"] == recipe.weightDecay for g in saved["optimizer"]["param_groups"]
+        )
         assert all(
             state["step"] == recipe.updates * recipe.epochs
             for state in saved["optimizer"]["state"].values()

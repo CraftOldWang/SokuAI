@@ -40,7 +40,8 @@ def cli(algorithm: str, out: Path, *options: str) -> list[str]:
 
 
 def test_two_persistent_workers(tmp_path: Path) -> None:
-    assert PROTOCOL.schemaVersion == 4
+    """验证常驻进程按新版协议返回两路战斗帧。"""
+    assert PROTOCOL.schemaVersion == 5
     layout = create_layout(("self", "actions", "projectiles"))
     path = tmp_path / "对手.json"
     export_weights(Policy(StateEncoder(layout.block_ids, 8)), path)
@@ -78,6 +79,7 @@ def test_two_persistent_workers(tmp_path: Path) -> None:
                 assert len(r.observation.macro_mask) == 55
             stats = pool.clients[i].telemetry
             assert stats and stats.episodes_completed == 2 and stats.sim_ms > 0
+            assert stats.fighting_frames == 2
     assert all(p.poll() == 0 for p in processes)
 
 
@@ -114,6 +116,7 @@ def test_frozen_generic_worker(tmp_path: Path) -> None:
 
 
 def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
+    """核对单步 PPO 更新后的诊断、续训计数及看板曲线。"""
     args = cli(
         "ppo",
         tmp_path,
@@ -165,8 +168,10 @@ def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
     journal = tmp_path / "updates.jsonl"
     rows = [json.loads(line) for line in journal.read_text().splitlines()]
     assert [row["step"] for row in rows] == [1, 2, 3, 4]
+    assert [row["metrics"]["optimizer_steps"] for row in rows] == [1, 2, 3, 4]
     for row in rows:
         metrics = row["metrics"]
+        assert metrics["approx_kl"] > 0 and metrics["fighting_frames"] > 0
         assert all(
             math.isfinite(metrics[key])
             for key in (
@@ -204,7 +209,38 @@ def test_ppo_cli_resume_and_dashboard(tmp_path: Path) -> None:
         ]
     assert rows[1]["metrics"]["kl"] > 0
     assert "rollout.worker_sim_ms" in (tmp_path / "metrics.jsonl").read_text()
-    assert '"update": 4' in render_dashboard("ppo", tmp_path, journal)
+    page = render_dashboard("ppo", tmp_path, journal)
+    assert '"update": 4' in page
+    script = page.split("const palette =", 1)[1].split("const initial =", 1)[0]
+    data = page.split('id="chart-data"', 1)[1].split(">", 1)[1].split("</script>", 1)[0]
+    code = (
+        "const palette ="
+        + script
+        + "\nconst rows = JSON.parse(require('fs').readFileSync(0)).updates;"
+        "console.log(JSON.stringify(Object.fromEntries(chartConfigs(rows,{},'gru_macro')"
+        ".flatMap(c=>c.series.map(s=>[s.key,valueAt(rows.at(-1),s)])))));"
+    )
+    curves = json.loads(
+        subprocess.check_output(["node", "-e", code], input=data, text=True, encoding="utf8")
+    )
+    for key in (
+        "optimizer_steps",
+        "grad_norm_pre_clip",
+        "grad_norm_pre_clip_max",
+        "grad_clip_fraction",
+        "grad_norm_encoder",
+        "grad_norm_macro",
+        "grad_norm_delay",
+        "grad_norm_value",
+        "explained_variance",
+        "approx_kl",
+        "clip_fraction",
+        "damage_dealt_per_1k",
+        "damage_taken_per_1k",
+    ):
+        assert curves[key] == pytest.approx(
+            rows[-1]["metrics"][key] * (100 if key.endswith("fraction") else 1)
+        )
 
 
 def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
