@@ -188,17 +188,43 @@ async function countInvalidTokens(file: string, vocab: number[], rows: number) {
   return invalid;
 }
 
+type Corpus = {
+  characterId: number;
+  selectionManifestSha256?: string;
+  totalReplays: number;
+};
+
+// 仅适用于逐帧复核过的完整 R4 高分清单。截断导出或换清单后重新审计。
+const R4_YOUMU_MANIFEST = '354726f6f7f9bc2697992148010c52bfbacac9e5ae31b779d714e17e3fa6979b';
+
 function expectedSparse(
   name: string,
   value: number | null,
   empty: Set<string>,
   opponents?: ReadonlySet<number>,
+  corpus?: Corpus,
 ) {
   // 半灵本体存在位与引擎标记在旧版语料中固定。角色独热位只豁免未出现的角色。
-  if (name === 'myon[0]' || name === 'myon[16]') return true;
+  if (name === 'myon[0]') return value === (corpus && corpus.characterId !== 5 ? 0 : 1);
+  if (name === 'myon[16]') return value === 0;
   if (value !== 0) return false;
   const identity = /^environment\.character(\d+)$/.exec(name);
   if (identity) return !opponents?.has(Number(identity[1]));
+  if (corpus?.characterId === 5) {
+    // 防御点位 0x200 在妖梦 3914 个有效姿势中均为零。全角色仅 13 的 520/521 有此位。
+    if (name === 'move-timing.self.guardPoint') return true;
+    if (name === 'move-timing.opp.guardPoint') return !!opponents?.size && !opponents.has(13);
+    if (corpus.selectionManifestSha256 === R4_YOUMU_MANIFEST && corpus.totalReplays === 300) {
+      // 196 个护甲姿势均在动作 700–799 内，3210919 帧中妖梦从未进入，对手有 828 个护甲决策。
+      if (name === 'move-timing.self.poseArmor') return !empty.has('move-timing.opp.poseArmor');
+      // 按不可擦优先排序。4098 行恰有一个不可擦敌簇，无一行同时有两个。
+      if (
+        name === 'projectile-threats.enemyCluster1.ungrazeable' ||
+        name === 'projectile-threats.enemyCluster2.ungrazeable'
+      )
+        return !empty.has('projectile-threats.enemyCluster0.ungrazeable');
+    }
+  }
   // 仅当整个槽没有出现过，才豁免第三、四个敌簇和第二个己簇的零值。
   const slot = /^(projectile-threats\.(?:enemyCluster[23]|friendlyCluster1))\./.exec(name);
   return !!slot && empty.has(slot[1] + '.present');
@@ -212,6 +238,7 @@ export async function writeDatasetHealth(
   legacyWidths?: { self: number; env: number },
   rawNonfiniteBeforeSanitization = 0,
   opponents?: ReadonlySet<number>,
+  corpus?: Corpus,
 ) {
   const { names, vocab } = describeLayout(layout);
   const observations = await scanDense(resolve(folder, 'dense.f32'), names.length, rows, names);
@@ -228,7 +255,7 @@ export async function writeDatasetHealth(
   const constant = columns.filter((c) => c.is_constant);
   const empty = new Set(constant.filter((c) => c.min === 0).map((c) => c.name));
   const expected = constant
-    .filter((c) => expectedSparse(c.name, c.min, empty, opponents))
+    .filter((c) => expectedSparse(c.name, c.min, empty, opponents, corpus))
     .map((c) => c.name);
   const unexpected = constant.map((c) => c.name).filter((name) => !expected.includes(name));
   // 保留旧报告的核心列视图，严格门槛检查整个已选布局。

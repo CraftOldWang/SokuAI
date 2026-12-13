@@ -958,6 +958,11 @@ export async function main(argv: string[]) {
       },
       total.rawNonfiniteBeforeSanitization,
       new Set(episodes.map((ep) => ep.oppChar)),
+      {
+        characterId: genericMode ? args.targetChar! : 5,
+        selectionManifestSha256: args.verifiedManifest,
+        totalReplays: selected.length,
+      },
     );
     if (!health.passed) throw Error('Dataset health gate #1 failed. Inspect health.json');
     console.log('Dataset health passed (health.json)');
