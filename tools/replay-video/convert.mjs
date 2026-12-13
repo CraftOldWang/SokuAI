@@ -58,6 +58,13 @@ async function renderReplay(browser, origin, source, raw, seconds) {
         });
       }
       if (url === origin + '/video-export.rep') return route.fulfill({ body: bytes });
+      // 播放器仍会导入旧桥接模块，回放导出只需保留入口以避开已移除的依赖。
+      if (url === origin + '/local-ai/bridge.mjs') {
+        return route.fulfill({
+          contentType: 'text/javascript',
+          body: 'export function createNeuralDriver() { throw new Error("Neural AI disabled during replay video export"); }\n',
+        });
+      }
       return url.startsWith(origin + '/') ? route.continue() : route.abort();
     });
     page.on('console', (message) => {
