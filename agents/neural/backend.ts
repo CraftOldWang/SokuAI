@@ -52,13 +52,17 @@ export interface MacroModel {
   weights: Record<string, Tensor>;
 }
 function vector(raw: Tensor, length: number, name: string) {
-  if (!raw || raw.length !== length || Array.isArray(raw[0]))
+  if (
+    !raw ||
+    raw.length !== length ||
+    (Array.isArray(raw) && raw.some((v) => typeof v !== 'number'))
+  )
     throw Error('Invalid tensor shape ' + name);
   const values = Float32Array.from(raw as ArrayLike<number>);
   if (!values.every(Number.isFinite)) throw Error('Non-finite tensor ' + name);
   return values;
 }
-function matrix(raw: Tensor, rows: number, name: string) {
+function matrix(raw: Tensor, rows: number, name: string, requireMatrix: boolean) {
   if (!Number.isSafeInteger(rows) || rows <= 0 || !raw?.length)
     throw Error('Invalid matrix ' + name);
   if (Array.isArray(raw[0])) {
@@ -66,6 +70,7 @@ function matrix(raw: Tensor, rows: number, name: string) {
     if (values.length !== rows || !values[0].length) throw Error('Invalid matrix shape ' + name);
     return values.map((row) => vector(row, values[0].length, name));
   }
+  if (requireMatrix) throw Error('Invalid matrix shape ' + name);
   const width = raw.length / rows;
   if (!Number.isInteger(width)) throw Error('Invalid matrix width ' + name);
   const values = vector(raw, raw.length, name);
@@ -80,7 +85,11 @@ function embeddingTable(raw: Tensor, name: string) {
   if (Array.isArray(raw[0])) {
     for (let row = 0; row < count; row++) {
       const weights = raw[row];
-      if (!Array.isArray(weights) || weights.length !== width)
+      if (
+        !Array.isArray(weights) ||
+        weights.length !== width ||
+        weights.some((v) => typeof v !== 'number')
+      )
         throw Error('Invalid tensor shape ' + name);
       values.set(weights, row * width);
     }
@@ -134,7 +143,7 @@ export class JsMacroBackend implements InferenceBackend {
     const input = new Float32Array(d + capacity + embeddings.reduce((n, e) => n + e.width, 0));
     /** 装载时交错权重，临时层共用工作区，返回给调用者的分数单独持有。 */
     function linear(weight: string, bias: string, width: number, n: number) {
-      const rows = matrix(w[weight], n, weight);
+      const rows = matrix(w[weight], n, weight, normalized);
       if (rows[0].length !== width) throw Error('Invalid input width ' + weight);
       const b = vector(w[bias], n, bias);
       const flat = new Float32Array(n * width);
@@ -153,17 +162,22 @@ export class JsMacroBackend implements InferenceBackend {
       const bias = vector(w[name + '.bias'], n, name);
       return (x: Float32Array) => layerNorm(x, scale, bias);
     }
-    const encode = layer('enc.0', input.length);
-    const e = w['enc.0.bias'].length;
+    const e = normalized ? h : w['enc.0.bias'].length;
+    const encode = layer('enc.0', input.length, e);
     const encNorm = norm('enc.1', e),
       outNorm = norm('out_ln', h);
     const ih = linear('gru.weight_ih_l0', 'gru.bias_ih_l0', e, 3 * h);
     const hh = linear('gru.weight_hh_l0', 'gru.bias_hh_l0', h, 3 * h);
     const macros = layer('macro_head', h, MACRO_COUNT);
-    const macroEmbedding = matrix(w['macro_emb.weight'], MACRO_COUNT, 'macro_emb.weight');
+    const macroEmbedding = matrix(
+      w['macro_emb.weight'],
+      MACRO_COUNT,
+      'macro_emb.weight',
+      normalized,
+    );
     if (
       normalized &&
-      (macroEmbedding[0].length !== 32 || ![64, 128].includes(w['delay_head.0.bias']?.length))
+      (macroEmbedding[0].length !== 32 || w['delay_head.0.bias']?.length !== (h >= 128 ? 128 : 64))
     )
       throw Error('Invalid conditional delay head');
     const delayInput = new Float32Array(h + macroEmbedding[0].length);

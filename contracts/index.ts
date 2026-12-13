@@ -120,7 +120,7 @@ export type PacketSpec = {
 
 /** 规定采样端和工作进程之间的字节序、握手、记忆规则与决策记录。 */
 export type WorkerProtocolContract = {
-  readonly schemaVersion: 5;
+  readonly schemaVersion: 6;
   readonly decisionPayload: readonly WireField[];
   readonly byteOrder: 'little-endian';
   readonly header: readonly WireField[];
@@ -157,7 +157,7 @@ export function loadObservationContract(): ObservationContract {
 
 /** 读取工作进程协议，提供握手与循环记忆的共同约定。 */
 export function loadWorkerProtocolContract(): WorkerProtocolContract {
-  return readContract<WorkerProtocolContract>('worker-protocol.json', 5);
+  return readContract<WorkerProtocolContract>('worker-protocol.json', 6);
 }
 
 function isJsonArray(value: JsonValue): value is readonly JsonValue[] {
@@ -185,6 +185,18 @@ export function computeContractFingerprint(document: JsonValue): string {
   return createHash('sha256').update(canonicalJson(document), 'utf8').digest('hex');
 }
 
+/** 依照模型的块顺序计算布局指纹，只纳入实际选中的块规格。 */
+export function computeLayoutFingerprint(
+  contract: ObservationContract,
+  blockIds: readonly string[],
+): string {
+  return computeContractFingerprint({
+    schemaVersion: contract.schemaVersion,
+    layout: contract.layout,
+    blocks: blockIds.map((id) => ({ id, spec: contract.blocks[id] })),
+  });
+}
+
 /** Compare two local contracts or a local contract and a peer's hex digest. */
 /** 可传入契约内容或十六进制摘要，双方指纹不同时抛错。 */
 export function assertContractCompatible(
@@ -210,26 +222,29 @@ export type {
   MacroState,
 } from '../types/soku.d.ts';
 
-/** 模型只依赖动作和观测契约。 */
+export function actionFingerprint(): string {
+  return computeContractFingerprint(loadActionContract());
+}
+
+/** 早期模型元数据里的动作和全局观测摘要。 */
 export function modelFingerprints() {
   return {
-    actionsFingerprint: computeContractFingerprint(loadActionContract()),
+    actionsFingerprint: actionFingerprint(),
     observationFingerprint: computeContractFingerprint(loadObservationContract()),
   };
 }
 export type ModelFingerprints = ReturnType<typeof modelFingerprints>;
 export function contractFingerprints() {
   return {
-    ...modelFingerprints(),
+    actionsFingerprint: actionFingerprint(),
     workerProtocolFingerprint: computeContractFingerprint(loadWorkerProtocolContract()),
   };
 }
-/** 一组同时标识动作、观测和工作进程协议版本的摘要。 */
+/** 标识动作和工作进程协议版本的摘要。 */
 export type ContractFingerprints = ReturnType<typeof contractFingerprints>;
 /** 逐项核对对端指纹，缺项或版本不一致时拒绝继续。 */
-export function verifyFingerprints(peer: ContractFingerprints) {
-  const local = contractFingerprints();
-  for (const key of Object.keys(local) as (keyof ContractFingerprints)[]) {
+export function verifyFingerprints(local: ContractFingerprints, peer: ContractFingerprints) {
+  for (const key of ['actionsFingerprint', 'workerProtocolFingerprint'] as const) {
     if (typeof peer?.[key] !== 'string') throw Error('Missing contract fingerprint ' + key);
     assertContractCompatible(local[key], peer[key]);
   }

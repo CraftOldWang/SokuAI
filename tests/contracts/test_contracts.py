@@ -76,7 +76,18 @@ def test_loads_all_three_contracts() -> None:
     observation = load_observation_contract()
     protocol = load_worker_protocol_contract()
     assert actions.schemaVersion == observation.schemaVersion == 1
-    assert protocol.schemaVersion == 5
+    assert protocol.schemaVersion == 6
+    assert [f["name"] for f in protocol.packets["hello"]["fields"]] == [
+        "actionsFingerprint",
+        "layoutFingerprint",
+        "workerProtocolFingerprint",
+        "denseDim",
+        "tokenDim",
+        "entityCapacity",
+        "blockIds",
+        "resetOnRound",
+        "observeForcedSpan",
+    ]
     assert [f["name"] for f in protocol.packets["stepResult"]["fields"][-4:-1]] == [
         "fightingFrames",
         "damageDealt",

@@ -3,13 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { compareActor } from '../helpers/actor-parity.ts';
 import { decodeMacroModel, type ModelSource } from '../../agents/neural/loader.ts';
-import { computeContractFingerprint } from '../../contracts/index.ts';
+import { computeContractFingerprint, loadObservationContract } from '../../contracts/index.ts';
 import {
   allocateObservation,
   createLayout,
@@ -17,13 +17,10 @@ import {
   track2CoreBlockIds,
   track2BlockIds,
 } from '../../features/index.ts';
-import { buildOpponent } from '../../env/opponents.ts';
-import { checkHello, makeHello } from '../../env/workers/protocol.ts';
+import { buildFrozenOpponent, buildOpponent } from '../../env/opponents.ts';
+import { checkHello, decodePacket, encodePacket, makeHello } from '../../env/workers/protocol.ts';
 import { loadMatchData, startMatch } from '../../battle/engine.ts';
 import { LocalSimulatorRuntime } from '../../battle/runtime.ts';
-
-const historicalObservation = '7a938aa2babd9da72de6d7cd2c7bd2452a5b11ee92b6c5f333b47c2072ef8b80';
-const legacyLayout = 'aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e';
 
 async function assertActorParity(folder: string, t: { diagnostic(message: string): void }) {
   const result = await compareActor(folder);
@@ -82,9 +79,11 @@ test('7, 9 and 10 block actors have PyTorch and Node parity', async (t) => {
       await assertActorParity(path, t);
       const actor: ModelSource = JSON.parse(await readFile(join(path, 'actor.json'), 'utf8'));
       assert.deepEqual(actor.recipe.blockIds, ids);
+      assert.deepEqual(Object.keys(actor.fingerprints), ['actionsFingerprint']);
+      const observationFingerprint = computeContractFingerprint(loadObservationContract());
       const historical: ModelSource = {
         ...actor,
-        fingerprints: { ...actor.fingerprints, observationFingerprint: historicalObservation },
+        fingerprints: { ...actor.fingerprints, observationFingerprint },
       };
       historical.modelFingerprint = modelIdentity(historical);
       if (ids.length > 7) {
@@ -97,23 +96,13 @@ test('7, 9 and 10 block actors have PyTorch and Node parity', async (t) => {
             'character_action_emb.weight',
           ],
         );
-        assert.throws(() => decodeMacroModel(historical), /fingerprint/);
-        const forgedLayout = { ...historical.recipe, layoutFingerprint: legacyLayout };
-        assert.throws(
-          () => decodeMacroModel({ ...historical, recipe: forgedLayout }),
-          /fingerprint/,
-        );
-        return;
       }
-
-      assert.equal(actor.recipe.layoutFingerprint, legacyLayout);
       const backend = decodeMacroModel(historical);
       const input = allocateObservation(backend.options.layout!);
       assert.deepEqual(
         backend.infer(input).macroLogits,
         decodeMacroModel(actor).infer(input).macroLogits,
       );
-      assert.throws(() => decodeMacroModel({ ...historical, schemaVersion: 1 }), /fingerprint/);
       assert.throws(
         () => decodeMacroModel({ ...historical, modelFingerprint: '0'.repeat(64) }),
         /fingerprint/,
@@ -124,12 +113,113 @@ test('7, 9 and 10 block actors have PyTorch and Node parity', async (t) => {
       };
       wrongAction.modelFingerprint = modelIdentity(wrongAction);
       assert.throws(() => decodeMacroModel(wrongAction), /fingerprint/);
-      const hello = makeHello(createLayout(ids));
+      for (const key of ['enc.0.weight', 'macro_emb.weight']) {
+        const flat = (actor.weights[key] as number[][]).flat();
+        assert.throws(
+          () => decodeMacroModel({ ...actor, weights: { ...actor.weights, [key]: flat } }),
+          /matrix shape/,
+        );
+      }
       assert.throws(
-        () => checkHello(hello, { ...hello, observationFingerprint: historicalObservation }),
+        () => decodeMacroModel({ ...actor, denseMean: actor.denseMean?.slice(1) }),
+        /tensor shape/,
+      );
+      assert.throws(
+        () =>
+          decodeMacroModel({
+            ...actor,
+            weights: {
+              ...actor.weights,
+              'self_act_emb.weight': (actor.weights['self_act_emb.weight'] as number[][]).slice(1),
+            },
+          }),
+        /embedding table/,
+      );
+      for (const key of ['dense', 'tokens', 'validityMask'] as const) {
+        assert.throws(
+          () => backend.infer({ ...input, [key]: input[key].slice(1) }),
+          /Inference layout mismatch/,
+        );
+      }
+      const hello = makeHello(createLayout(ids));
+      const packet = { type: 'hello', workerId: 0, requestId: 1, hello } as const;
+      assert.deepEqual(decodePacket(encodePacket(packet)), packet);
+      assert.throws(
+        () => checkHello(hello, { ...hello, layoutFingerprint: '0'.repeat(64) }),
         /fingerprint/,
       );
+      assert.throws(
+        () => checkHello(hello, { ...hello, actionsFingerprint: '0'.repeat(64) }),
+        /fingerprint/,
+      );
+      for (const key of ['denseDim', 'tokenDim', 'entityCapacity'] as const)
+        assert.throws(() => checkHello(hello, { ...hello, [key]: hello[key] + 1 }), /width/);
+
+      await writeFile(join(path, 'with-registry-digest.json'), JSON.stringify(historical));
     });
+  }
+
+  for (const mutation of ['unused', 'selected']) {
+    execFileSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `
+        import assert from 'node:assert/strict';
+        import {join} from 'node:path';
+        const [folder, mutation] = process.argv.slice(1);
+        const parse = JSON.parse;
+        JSON.parse = (source, reviver) => {
+          const doc = parse(source, reviver);
+          if (doc?.blocks?.self && doc.blocks.actions) {
+            if (mutation === 'unused')
+              doc.blocks.unused = {kind: 'dense', dtype: 'float32', width: 1};
+            else
+              doc.blocks.actions.tokens.reverse();
+          }
+          return doc;
+        };
+        const {loadMacroModel} = await import('./agents/neural/loader.ts');
+        for (const blocks of ['7', '10']) {
+          for (const name of ['actor.json', 'with-registry-digest.json']) {
+            const load = () => loadMacroModel(join(folder, blocks, name));
+            if (mutation === 'unused') await assert.doesNotReject(load);
+            else await assert.rejects(load, /fingerprint/);
+          }
+        }
+      `,
+      folder,
+      mutation,
+    ]);
+  }
+});
+
+const actorArtifacts = [
+  ['output/overnight-2026-12-13/runs/r4_bc_gate/actor.json', 7],
+  ['output/overnight-2026-12-13/runs/r4_ppo_p2/u100/actor.json', 7],
+  ['output/track2/runs/youmu_bc/actor.json', 10],
+  ['output/track2/runs/youmu_ppo_t2_p1/u100/actor.json', 10],
+] as const;
+
+for (const [file, blocks] of actorArtifacts) {
+  test(`loads the real ${blocks}-block actor ${file}`, { skip: !existsSync(file) }, async () => {
+    const actor: ModelSource = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(decodeMacroModel(actor).options.layout?.blockIds.length, blocks);
+    await buildFrozenOpponent(file);
+  });
+}
+
+test('loads v5.3 and all five v3.4 frozen opponents', async () => {
+  const models = [
+    ['youmu_ppo_macro_v5_3_final', 5],
+    ['iku_ppo_macro_v3_4_normal_final', 13],
+    ['reimu_ppo_macro_v3_4_normal_final', 0],
+    ['remilia_ppo_macro_v3_4_normal_final', 6],
+    ['sakuya_ppo_macro_v3_4_normal_final', 2],
+    ['yuyuko_ppo_macro_v3_4_normal_final', 7],
+  ] as const;
+  for (const [name, id] of models) {
+    const { charId } = await buildFrozenOpponent(`models/${name}.json`);
+    assert.equal(charId, id, name);
   }
 });
 

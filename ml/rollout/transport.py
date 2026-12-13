@@ -15,11 +15,12 @@ from typing import IO
 
 from contracts import (
     RecurrentSemantics,
+    action_fingerprint,
     compute_contract_fingerprint,
     load_worker_protocol_contract,
 )
 from ml.sampling import EpisodeSpec
-from ml.networks import Layout, fingerprints
+from ml.networks import Layout
 from ml.networks.policy import DELAYS, MACROS
 
 from .transitions import Observation, Transition
@@ -30,14 +31,15 @@ Action = tuple[int, int, int]
 
 
 def hello_payload(layout: Layout, semantics: RecurrentSemantics) -> bytes:
-    """依次打包三份契约指纹、带长度的观测块名和两个循环状态开关，供对端逐字节确认。"""
+    """打包动作、布局和协议指纹，以及观测宽度、块名和循环状态开关。"""
     hashes = b"".join(
-        bytes.fromhex(d) for d in (*fingerprints().values(), compute_contract_fingerprint(PROTOCOL))
+        bytes.fromhex(d)
+        for d in (action_fingerprint(), layout.fingerprint, compute_contract_fingerprint(PROTOCOL))
     )
     names = [key.encode("utf8") for key in layout.block_ids]
     return (
         hashes
-        + pack("<H", len(names))
+        + pack("<IIIH", layout.dense_dim, layout.token_dim, layout.capacity, len(names))
         + b"".join(pack("<H", len(name)) + name for name in names)
         + bytes([semantics["resetOnRound"], semantics["observeForcedSpan"]])
     )

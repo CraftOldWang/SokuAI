@@ -5,7 +5,7 @@
 
 import {
   loadObservationContract,
-  computeContractFingerprint,
+  computeLayoutFingerprint,
   assertContractCompatible,
 } from '../contracts/index.ts';
 import type { FeatureBlock } from './types.ts';
@@ -89,11 +89,7 @@ export function createLayout(
     entityCapacity += capacity;
     return entry;
   });
-  const fingerprint = computeContractFingerprint({
-    schemaVersion: contract.schemaVersion,
-    layout: contract.layout,
-    blocks: ids.map((id) => ({ id, spec: contract.blocks[id] })),
-  });
+  const fingerprint = computeLayoutFingerprint(contract, ids);
   if (expectedFingerprint !== undefined) assertContractCompatible(fingerprint, expectedFingerprint);
   return Object.freeze({
     entries: Object.freeze(entries),

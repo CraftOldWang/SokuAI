@@ -48,7 +48,7 @@ def cli(algorithm: str, out: Path, *options: str, variant: str = "v1") -> list[s
 
 def test_two_persistent_workers(tmp_path: Path) -> None:
     """验证常驻进程按新版协议返回两路战斗帧。"""
-    assert PROTOCOL.schemaVersion == 5
+    assert PROTOCOL.schemaVersion == 6
     layout = create_layout(("self", "actions", "projectiles"))
     path = tmp_path / "对手.json"
     export_weights(Policy(StateEncoder(layout.block_ids, 8)), path)

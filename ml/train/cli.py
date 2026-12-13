@@ -20,7 +20,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--recipe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--resume", type=Path)
+    source.add_argument(
+        "--resume",
+        type=Path,
+        help="restore the checkpoint and add the configured number of updates",
+    )
     source.add_argument("--init-weights", type=Path)
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--override", action="append", default=[], metavar="key=value")

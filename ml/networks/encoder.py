@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import cast
 
 import torch
 from torch import Tensor, nn
@@ -16,11 +15,10 @@ from torch.backends.cudnn import rnn
 
 from contracts import (
     RecurrentSemantics,
-    compute_contract_fingerprint,
+    compute_layout_fingerprint,
     load_observation_contract,
     load_worker_protocol_contract,
 )
-from contracts.schema import JsonValue
 
 
 @dataclass(frozen=True)
@@ -68,12 +66,7 @@ def create_layout(block_ids: tuple[str, ...]) -> Layout:
             entries.append(
                 (spec["width"] if spec["kind"] == "dense" else 0, len(spec.get("tokens", [])), 0)
             )
-    doc = {
-        "schemaVersion": contract.schemaVersion,
-        "layout": contract.layout,
-        "blocks": [{"id": key, "spec": contract.blocks[key]} for key in block_ids],
-    }
-    return Layout(block_ids, tuple(entries), compute_contract_fingerprint(cast(JsonValue, doc)))
+    return Layout(block_ids, tuple(entries), compute_layout_fingerprint(contract, block_ids))
 
 
 @contextmanager

@@ -1,7 +1,9 @@
 import argparse
+import hashlib
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
+from random import Random
 
 import pytest
 import torch
@@ -104,6 +106,50 @@ def test_track2_recipes():
     assert (ppo_recipe.klCoef, ppo_recipe.entropyCoef, ppo_recipe.valueCoef) == (0.018, 0.01, 0.5)
     assert (ppo_recipe.learningRate, ppo_recipe.weightDecay) == (0.00015, 0.0001)
     assert (ppo_recipe.freshStartRatio, ppo_recipe.opponentTemperature) == (0.72, 0.55)
+
+    u200 = load_recipe(recipes / "youmu_ppo_track2_u200.json")
+    assert u200 == replace(
+        ppo_recipe,
+        opponentMix={
+            "lua": 0.40,
+            "neural:output/overnight-2026-12-13/runs/r4_bc_gate/actor.json": 0.05,
+            "neural:models/iku_ppo_macro_v3_4_normal_final.json": 0.07,
+            "neural:models/reimu_ppo_macro_v3_4_normal_final.json": 0.07,
+            "neural:models/remilia_ppo_macro_v3_4_normal_final.json": 0.07,
+            "neural:models/sakuya_ppo_macro_v3_4_normal_final.json": 0.07,
+            "neural:models/yuyuko_ppo_macro_v3_4_normal_final.json": 0.07,
+            "neural:models/youmu_ppo_macro_v5_3_final.json": 0.10,
+            "neural:output/track2/runs/youmu_ppo_t2_p1/u100/actor.json": 0.10,
+        },
+        luaDifficulties={"normal": 0.5, "hard": 0.5},
+        frozenOpponents=(),
+        snapshotPoolPath="output/track2/human_snapshots/pool_u200.json",
+        snapshotPoolSha256=u200.snapshotPoolSha256,
+    )
+    assert len(u200.snapshotPoolSha256) == 64 and int(u200.snapshotPoolSha256, 16) != 0
+    pool = Path(u200.snapshotPoolPath)
+    if pool.is_file():
+        assert hashlib.sha256(pool.read_bytes()).hexdigest() == u200.snapshotPoolSha256
+
+
+def test_u200_explicit_draws_ignore_frozen_fallback():
+    recipe = load_recipe(Path("ml/train/recipes/youmu_ppo_track2_u200.json"))
+    curriculum = BalancedCurriculum(replace(recipe, frozenOpponents=("unused.json",)))
+    samples = curriculum.schedule(1024).take(1024)
+    assert {sample.opponent for sample in samples} == set(recipe.opponentMix)
+    assert {sample.difficulty for sample in samples if sample.opponent == "lua"} == {
+        "normal",
+        "hard",
+    }
+    expected = Random(recipe.seed)
+    for sample in samples:
+        (name,) = expected.choices(list(recipe.opponentMix), recipe.opponentMix.values())
+        difficulty = expected.choices(["normal", "hard"])[0] if name == "lua" else None
+        assert (sample.opponent, sample.difficulty, sample.seed) == (
+            name,
+            difficulty,
+            expected.getrandbits(32),
+        )
 
 
 @pytest.mark.parametrize("optimizer", ["adamw", "sgd"])

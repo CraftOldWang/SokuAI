@@ -68,7 +68,9 @@ class WorkerClient:
         hello = hello_payload(layout, self.semantics)
         transport.send("hello", hello)
         if transport.receive("hello", len(hello)) != hello:
-            raise ValueError("Worker fingerprint, layout or RecurrentSemantics mismatch")
+            raise ValueError(
+                "Worker fingerprint, observation widths or RecurrentSemantics mismatch"
+            )
 
     def reset(self, episodes: Mapping[int, EpisodeSpec]) -> dict[int, Observation]:
         """只重置指定的环境，保留其他对局进度。"""

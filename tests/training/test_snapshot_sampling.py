@@ -98,4 +98,13 @@ def test_character_first_sampling_and_explicit_fresh_match(tmp_path):
     train_online(run, 0)
     logged = json.loads((tmp_path / "report.json").read_text())["metrics"]
     assert logged["snapshot_restore_rate"] == 1 and logged["unique_snapshots_used"] >= 1
+    prefix = "opponent_episodes."
+    counts = {
+        key.removeprefix(prefix): val for key, val in logged.items() if key.startswith(prefix)
+    }
+    assert f"neural:{rival.resolve()}" in counts and any(name.startswith("lua:") for name in counts)
+    assert sum(counts.values()) == logged["snapshot_scheduled"]
+    for name, count in counts.items():
+        assert logged[f"opponent_snapshot_episodes.{name}"] == count
+        assert logged[f"opponent_fresh_episodes.{name}"] == 0
     assert "rollout.snapshot_restore_rate" in (tmp_path / "metrics.jsonl").read_text()

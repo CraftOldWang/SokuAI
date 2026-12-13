@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
@@ -73,6 +74,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
     actor = run.writer.run_dir / "actor.json"
     if "selfplay" in r.opponentMix and not r.frozenOpponents:
         export_weights(run.model, actor)
+    starts: Counter[tuple[str, bool]] = Counter()
 
     def resolve(spec: EpisodeSpec) -> EpisodeSpec:
         """将自博弈名称绑定到本次训练导出的模型。"""
@@ -82,9 +84,22 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
             raise ValueError("Expected frozenOpponents for neural opponents")
         return spec
 
+    def schedule_ppo(count: int) -> list[EpisodeSpec]:
+        """记录将交给 worker 的实际模型路径和 Lua 难度。"""
+        specs = [resolve(spec) for spec in curriculum.schedule(count).take(count)]
+        for spec in specs:
+            name = f"lua:{spec.difficulty}" if spec.opponent == "lua" else spec.opponent
+            starts[name, spec.anchor is not None] += 1
+        return specs
+
     def reported(batch: TransitionBatch) -> TransitionBatch:
-        """只有重置、采集均成功后才记入累计快照统计。"""
+        """只有重置、采集均成功后才发布累计对手和快照统计。"""
         metrics = curriculum.snapshots.metrics()
+        for name in sorted({name for name, _ in starts}):
+            fresh, restored = starts[name, False], starts[name, True]
+            metrics[f"opponent_episodes.{name}"] = fresh + restored
+            metrics[f"opponent_fresh_episodes.{name}"] = fresh
+            metrics[f"opponent_snapshot_episodes.{name}"] = restored
         batch.metrics.update(metrics)
         for key, value in metrics.items():
             run.sink.observe("rollout." + key, value)
@@ -102,7 +117,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
         creationflags=creationflags,
     ) as pool:
         if r.algorithm == "ppo":
-            specs = [resolve(spec) for spec in curriculum.schedule(count).take(count)]
+            specs = schedule_ppo(count)
             assignment = OpponentAssignment(
                 [spec.opponent for spec in specs], curriculum.characters, r.workers
             )
@@ -114,7 +129,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
                 r.gamma,
                 micro_batch=r.batchSize,
                 sink=run.sink,
-                refill=lambda: resolve(curriculum.schedule(1).take(1)[0]),
+                refill=lambda: schedule_ppo(1)[0],
                 lane_order=assignment.order,
                 rebalance=assignment.assign,
             )

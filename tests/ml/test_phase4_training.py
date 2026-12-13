@@ -320,7 +320,7 @@ def test_worker_protocol_is_not_model_identity(tmp_path: Path) -> None:
     save_checkpoint(net, path)
     export_weights(net, actor)
     data = torch.load(path, weights_only=True)
-    assert set(data["fingerprints"]) == {"actionsFingerprint", "observationFingerprint"}
+    assert set(data["fingerprints"]) == {"actionsFingerprint"}
     assert data["fingerprints"] == json.loads(actor.read_text())["fingerprints"]
     assert data["modelFingerprint"] == json.loads(actor.read_text())["modelFingerprint"]
     del data["modelFingerprint"]

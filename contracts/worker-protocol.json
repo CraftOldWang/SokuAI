@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 5,
+  "schemaVersion": 6,
   "byteOrder": "little-endian",
   "header": [
     { "name": "schemaVersion", "encoding": "uint16" },
@@ -14,8 +14,11 @@
       "direction": "bidirectional",
       "fields": [
         { "name": "actionsFingerprint", "encoding": "sha256" },
-        { "name": "observationFingerprint", "encoding": "sha256" },
+        { "name": "layoutFingerprint", "encoding": "sha256" },
         { "name": "workerProtocolFingerprint", "encoding": "sha256" },
+        { "name": "denseDim", "encoding": "uint32" },
+        { "name": "tokenDim", "encoding": "uint32" },
+        { "name": "entityCapacity", "encoding": "uint32" },
         { "name": "blockIds", "encoding": "string-list" },
         { "name": "resetOnRound", "encoding": "bool" },
         { "name": "observeForcedSpan", "encoding": "bool" }

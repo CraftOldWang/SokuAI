@@ -1,63 +1,87 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from contracts import compute_contract_fingerprint
+from contracts import compute_contract_fingerprint, load_observation_contract
 from ml.networks import Policy, StateEncoder, load_checkpoint
 from ml.networks.serialization import metadata, normalization, restore_model
 
-LEGACY_BLOCKS = ("self", "environment", "actions", "cards", "projectiles", "myon", "macro-context")
-HISTORICAL_OBSERVATION = "7a938aa2babd9da72de6d7cd2c7bd2452a5b11ee92b6c5f333b47c2072ef8b80"
-HISTORICAL_LAYOUT = "aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e"
-P7_CHECKPOINT = (
-    Path(__file__).resolve().parents[2]
-    / "output/overnight-2026-12-13/runs/r4_bc_gate/checkpoint.pt"
-)
+P7_BLOCKS = ("self", "environment", "actions", "cards", "projectiles", "myon", "macro-context")
+TRACK2_BLOCKS = (*P7_BLOCKS, "combat-state", "move-timing", "projectile-threats")
+OUTPUT = Path(__file__).resolve().parents[2] / "output"
 
 
-def historical_checkpoint(model: Policy) -> dict:
+@pytest.mark.parametrize("block_ids", [P7_BLOCKS, TRACK2_BLOCKS])
+def test_checkpoint_uses_selected_block_specs(
+    block_ids: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = Policy(StateEncoder(block_ids, 8))
     data = {**metadata(model), **normalization(model), "weights": model.state_dict()}
-    data["fingerprints"]["observationFingerprint"] = HISTORICAL_OBSERVATION
-    data["modelFingerprint"] = compute_contract_fingerprint(
-        {
-            "arch": data["arch"],
-            "hiddenDim": data["hiddenDim"],
-            "macroMode": data["recipe"]["macroMode"],
-            "layoutFingerprint": data["recipe"]["layoutFingerprint"],
-            **data["fingerprints"],
-        }
-    )
-    return data
+    assert set(data["fingerprints"]) == {"actionsFingerprint"}
+    contract = load_observation_contract()
+    compatible = replace(contract, blocks={**contract.blocks, "unused": contract.blocks["self"]})
+    original_digest = compute_contract_fingerprint(contract)
+    assert compute_contract_fingerprint(compatible) != original_digest
+    monkeypatch.setattr("ml.networks.encoder.load_observation_contract", lambda: compatible)
+    assert restore_model(data).encoder.layout == model.encoder.layout
 
+    old_fingerprints = {**data["fingerprints"], "observationFingerprint": original_digest}
+    old = {
+        **data,
+        "fingerprints": old_fingerprints,
+        "modelFingerprint": compute_contract_fingerprint(
+            {
+                "arch": data["arch"],
+                "hiddenDim": data["hiddenDim"],
+                "macroMode": data["recipe"]["macroMode"],
+                "layoutFingerprint": data["recipe"]["layoutFingerprint"],
+                **old_fingerprints,
+            }
+        ),
+    }
+    assert restore_model(old).encoder.layout == model.encoder.layout
+    assert restore_model(old, model) is model
 
-def test_legacy_checkpoint_observation_allowlist() -> None:
-    checkpoint = historical_checkpoint(Policy(StateEncoder(LEGACY_BLOCKS, 8)))
-    model = restore_model(checkpoint)
-    assert model.encoder.layout.fingerprint == HISTORICAL_LAYOUT
     with pytest.raises(ValueError, match="metadata"):
-        restore_model({**checkpoint, "modelFingerprint": "0" * 64})
+        restore_model({**data, "modelFingerprint": "0" * 64})
+    with pytest.raises(ValueError, match="schema"):
+        restore_model({**data, "schemaVersion": 1})
     with pytest.raises(ValueError, match="fingerprint"):
-        restore_model({**checkpoint, "schemaVersion": 1})
-
-    for block_ids in (
-        tuple(reversed(LEGACY_BLOCKS)),
-        (*LEGACY_BLOCKS, "combat-state", "move-timing"),
-        (*LEGACY_BLOCKS, "combat-state", "move-timing", "projectile-threats"),
+        restore_model({**data, "fingerprints": {"actionsFingerprint": "0" * 64}})
+    for key in (
+        "encoder.denseMean",
+        "encoder.embeddings.self_act_emb.weight",
+        "encoder.enc.0.weight",
     ):
-        other = historical_checkpoint(Policy(StateEncoder(block_ids, 8)))
-        with pytest.raises(ValueError, match="fingerprint"):
-            restore_model(other)
-        other["recipe"]["layoutFingerprint"] = HISTORICAL_LAYOUT
-        with pytest.raises(ValueError, match="fingerprint"):
-            restore_model(other)
+        weights = data["weights"]
+        with pytest.raises(RuntimeError, match="size mismatch"):
+            restore_model({**data, "weights": {**weights, key: weights[key][1:]}})
 
-    for key in ("actionsFingerprint", "observationFingerprint"):
-        with pytest.raises(ValueError, match="fingerprint"):
-            restore_model(
-                {**checkpoint, "fingerprints": {**checkpoint["fingerprints"], key: "0" * 64}}
-            )
+    actions = compatible.blocks["actions"]
+    assert actions["kind"] == "tokens"
+    selected = actions.copy()
+    selected["tokens"] = list(reversed(actions["tokens"]))
+    incompatible = replace(compatible, blocks={**compatible.blocks, "actions": selected})
+    monkeypatch.setattr("ml.networks.encoder.load_observation_contract", lambda: incompatible)
+    for saved in (data, old):
+        with pytest.raises(ValueError, match="layout fingerprint"):
+            restore_model(saved)
+        with pytest.raises(ValueError, match="layout fingerprint"):
+            restore_model(saved, model)
 
 
-@pytest.mark.skipif(not P7_CHECKPOINT.is_file(), reason="P7 checkpoint is a local run artifact")
-def test_load_p7_checkpoint() -> None:
-    assert load_checkpoint(P7_CHECKPOINT).encoder.layout.fingerprint == HISTORICAL_LAYOUT
+@pytest.mark.parametrize(
+    ("path", "block_ids"),
+    [
+        ("overnight-2026-12-13/runs/r4_bc_gate/checkpoint.pt", P7_BLOCKS),
+        ("overnight-2026-12-13/runs/r4_ppo_p2/u100/checkpoint.pt", P7_BLOCKS),
+        ("track2/runs/youmu_bc/checkpoint.pt", TRACK2_BLOCKS),
+        ("track2/runs/youmu_ppo_t2_p1/u100/checkpoint.pt", TRACK2_BLOCKS),
+    ],
+)
+def test_load_run_checkpoints(path: str, block_ids: tuple[str, ...]) -> None:
+    checkpoint = OUTPUT / path
+    if not checkpoint.is_file():
+        pytest.skip("Checkpoint is a local run artifact")
+    assert load_checkpoint(checkpoint).encoder.layout.block_ids == block_ids

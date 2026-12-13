@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
@@ -14,29 +15,17 @@ import torch
 
 from contracts import (
     RecurrentSemantics,
+    action_fingerprint,
     compute_contract_fingerprint,
-    load_action_contract,
-    load_observation_contract,
 )
 
 from .encoder import StateEncoder, create_layout
 from .policy import Policy
 
 
-# Track 2 extends the global contract while preserving the audited P7 layout exactly.
-_HISTORICAL_OBSERVATION_LAYOUTS = {
-    "7a938aa2babd9da72de6d7cd2c7bd2452a5b11ee92b6c5f333b47c2072ef8b80": (
-        "aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e"
-    ),
-}
-
-
 def fingerprints() -> dict[str, str]:
-    """分别计算动作和观测契约的 SHA-256 指纹。"""
-    return {
-        "actionsFingerprint": compute_contract_fingerprint(load_action_contract()),
-        "observationFingerprint": compute_contract_fingerprint(load_observation_contract()),
-    }
+    """计算模型兼容性所需的动作契约指纹。观测指纹随模型布局保存。"""
+    return {"actionsFingerprint": action_fingerprint()}
 
 
 def metadata(model: Policy) -> dict[str, Any]:
@@ -114,36 +103,28 @@ def restore_model(
     initialize_critic: bool = False,
 ) -> Policy:
     """校验并恢复已经读入内存的模型，续训时复用同一份检查点。"""
-    # Older checkpoints also carried a transport digest. Ignore only that legacy field.
+    if data.get("schemaVersion") != 2:
+        raise ValueError("Unsupported checkpoint schema version")
     saved = data.get("fingerprints")
-    if isinstance(saved, dict) and "workerProtocolFingerprint" in saved:
-        data = {
-            **data,
-            "fingerprints": {k: v for k, v in saved.items() if k != "workerProtocolFingerprint"},
-        }
     expected_fingerprints = fingerprints()
-    saved = data.get("fingerprints")
     if (
         not isinstance(saved, dict)
         or saved.get("actionsFingerprint") != expected_fingerprints["actionsFingerprint"]
     ):
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]
-    observation = saved.get("observationFingerprint")
-    if (
-        isinstance(observation, str)
-        and observation != expected_fingerprints["observationFingerprint"]
-    ):
-        layout = _HISTORICAL_OBSERVATION_LAYOUTS.get(observation)
-        if (
-            data.get("schemaVersion") == 2
-            and layout is not None
-            and recipe["layoutFingerprint"] == layout
-            and create_layout(tuple(recipe["blockIds"])).fingerprint == layout
-        ):
-            expected_fingerprints["observationFingerprint"] = observation
-    if saved != expected_fingerprints:
-        raise ValueError("Contract fingerprint mismatch")
+    layout = create_layout(tuple(recipe["blockIds"]))
+    if recipe["layoutFingerprint"] != layout.fingerprint:
+        raise ValueError("Observation layout fingerprint mismatch")
+    if "observationFingerprint" in saved:
+        # Older exports included their registry digest in the model checksum.
+        observation = saved["observationFingerprint"]
+        if not isinstance(observation, str) or re.fullmatch(r"[a-f0-9]{64}", observation) is None:
+            raise ValueError("Invalid saved observation fingerprint")
+        expected_fingerprints["observationFingerprint"] = observation
+    # Pre-v3 checkpoints also carried a transport digest, which was independent of the model.
+    saved = {key: value for key, value in saved.items() if key != "workerProtocolFingerprint"}
+    data = {**data, "fingerprints": saved}
     if semantics is not None and recipe["recurrentSemantics"] != semantics:
         raise ValueError("Recurrent semantics mismatch")
     critic_mode: Literal["shared", "separate"] = data.get("critic_mode", "shared")

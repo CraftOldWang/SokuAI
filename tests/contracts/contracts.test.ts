@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   assertContractCompatible,
   computeContractFingerprint,
+  computeLayoutFingerprint,
   loadActionContract,
   loadObservationContract,
   loadWorkerProtocolContract,
@@ -39,7 +40,21 @@ test('the observation registry specifies dense values, tokens and masked entity 
 
 test('the worker contract specifies a versioned header and semi-MDP transitions', () => {
   const protocol = loadWorkerProtocolContract();
-  assert.equal(protocol.schemaVersion, 5);
+  assert.equal(protocol.schemaVersion, 6);
+  assert.deepEqual(
+    protocol.packets.hello.fields.map(({ name }) => name),
+    [
+      'actionsFingerprint',
+      'layoutFingerprint',
+      'workerProtocolFingerprint',
+      'denseDim',
+      'tokenDim',
+      'entityCapacity',
+      'blockIds',
+      'resetOnRound',
+      'observeForcedSpan',
+    ],
+  );
   assert.deepEqual(
     protocol.packets.stepResult.fields.slice(-4, -1).map((f) => f.name),
     ['fightingFrames', 'damageDealt', 'damageTaken'],
@@ -60,6 +75,27 @@ test('the worker contract specifies a versioned header and semi-MDP transitions'
     protocol.semiMdpTransition.map(({ name }) => name),
     ['reward', 'durationFrames', 'discount', 'terminated', 'truncated', 'finalObservation'],
   );
+});
+
+test('a layout fingerprint covers ordered selected blocks', () => {
+  const contract = loadObservationContract();
+  const ids = ['self', 'actions'];
+  const layout = computeLayoutFingerprint(contract, ids);
+  const extended = {
+    ...contract,
+    blocks: { ...contract.blocks, unused: { kind: 'dense', dtype: 'float32', width: 1 } as const },
+  };
+  assert.notEqual(computeContractFingerprint(contract), computeContractFingerprint(extended));
+  assert.equal(computeLayoutFingerprint(extended, ids), layout);
+  assert.notEqual(computeLayoutFingerprint(extended, [...ids].reverse()), layout);
+  const changed = {
+    ...extended,
+    blocks: {
+      ...extended.blocks,
+      actions: { kind: 'tokens', dtype: 'int32', tokens: ['oppAct', 'selfAct'] } as const,
+    },
+  };
+  assert.notEqual(computeLayoutFingerprint(changed, ids), layout);
 });
 
 test('canonical fingerprint ignores object key order and detects incompatible contracts', () => {

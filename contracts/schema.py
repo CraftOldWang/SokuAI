@@ -150,7 +150,7 @@ class PacketSpec(TypedDict):
 class WorkerProtocolContract:
     """汇总小端包头、握手规则、循环状态约定和每次决策的转移格式。"""
 
-    schemaVersion: Literal[5]
+    schemaVersion: Literal[6]
     decisionPayload: tuple[WireField, ...]
     byteOrder: Literal["little-endian"]
     header: tuple[WireField, ...]
@@ -200,9 +200,9 @@ def load_observation_contract() -> ObservationContract:
 
 def load_worker_protocol_contract() -> WorkerProtocolContract:
     """读取 worker-protocol.json，将包头和转移字段按协议顺序保存为元组。"""
-    document = _read_contract("worker-protocol.json", 5)
+    document = _read_contract("worker-protocol.json", 6)
     return WorkerProtocolContract(
-        schemaVersion=5,
+        schemaVersion=6,
         decisionPayload=tuple(cast(list[WireField], document["decisionPayload"])),
         byteOrder=cast(Literal["little-endian"], document["byteOrder"]),
         header=tuple(cast(list[WireField], document["header"])),
@@ -259,6 +259,21 @@ def compute_contract_fingerprint(document: Contract | JsonValue) -> str:
     if isinstance(document, (ActionContract, ObservationContract, WorkerProtocolContract)):
         document = cast(Mapping[str, JsonValue], asdict(document))
     return hashlib.sha256(_canonical_json(document).encode("utf-8")).hexdigest()
+
+
+def action_fingerprint() -> str:
+    """计算动作契约摘要，供模型和工作进程共同校验。"""
+    return compute_contract_fingerprint(load_action_contract())
+
+
+def compute_layout_fingerprint(contract: ObservationContract, block_ids: Sequence[str]) -> str:
+    """按模型的块顺序计算布局指纹，只纳入实际选中的块规格。"""
+    document = {
+        "schemaVersion": contract.schemaVersion,
+        "layout": contract.layout,
+        "blocks": [{"id": key, "spec": contract.blocks[key]} for key in block_ids],
+    }
+    return compute_contract_fingerprint(cast(JsonValue, document))
 
 
 def assert_contract_compatible(expected: Contract | str, received: Contract | str) -> None:

@@ -4,6 +4,7 @@
  */
 
 import {
+  assertContractCompatible,
   contractFingerprints,
   verifyFingerprints,
   loadWorkerProtocolContract,
@@ -21,8 +22,13 @@ import type { MacroAction } from '../../agents/neural/macro-controller.ts';
 
 const protocol = loadWorkerProtocolContract();
 const HEADER = 16;
+const HELLO_FIXED_BYTES = 3 * 32 + 3 * 4 + 2 + 2;
 /** 握手同时比较契约指纹、特征块顺序和循环记忆规则。 */
-export type Hello = ContractFingerprints & RecurrentSemantics & { blockIds: readonly string[] };
+export type Hello = ContractFingerprints &
+  RecurrentSemantics &
+  Pick<FeatureLayout, 'blockIds' | 'denseDim' | 'tokenDim' | 'entityCapacity'> & {
+    layoutFingerprint: string;
+  };
 /** 用 envId 将宏编号和延迟桶路由到指定环境。 */
 export type ActionRecord = MacroAction & { envId: number };
 /** 重置时每个环境独立指定种子、对手和快照。 */
@@ -71,11 +77,27 @@ export type Packet = { workerId: number; requestId: number } & (
 );
 /** 将本地指纹、布局顺序和记忆配置组成握手内容。 */
 export function makeHello(layout: FeatureLayout, semantics = protocol.recurrentSemantics): Hello {
-  return { ...contractFingerprints(), blockIds: layout.blockIds, ...semantics };
+  const { blockIds, denseDim, tokenDim, entityCapacity, fingerprint } = layout;
+  return {
+    ...contractFingerprints(),
+    blockIds,
+    denseDim,
+    tokenDim,
+    entityCapacity,
+    layoutFingerprint: fingerprint,
+    ...semantics,
+  };
 }
 /** 任一契约、块顺序或记忆开关不匹配时中止握手。 */
 export function checkHello(expected: Hello, received: Hello) {
-  verifyFingerprints(received);
+  verifyFingerprints(expected, received);
+  assertContractCompatible(expected.layoutFingerprint, received.layoutFingerprint);
+  if (
+    expected.denseDim !== received.denseDim ||
+    expected.tokenDim !== received.tokenDim ||
+    expected.entityCapacity !== received.entityCapacity
+  )
+    throw Error('Observation buffer width mismatch');
   if (JSON.stringify(expected.blockIds) !== JSON.stringify(received.blockIds))
     throw Error('Observation block order mismatch');
   if (
@@ -191,8 +213,11 @@ class Cursor {
   }
   hello(value?: Hello): Hello {
     const actionsFingerprint = this.digest(value?.actionsFingerprint);
-    const observationFingerprint = this.digest(value?.observationFingerprint);
+    const layoutFingerprint = this.digest(value?.layoutFingerprint);
     const workerProtocolFingerprint = this.digest(value?.workerProtocolFingerprint);
+    const denseDim = this.u32(value?.denseDim);
+    const tokenDim = this.u32(value?.tokenDim);
+    const entityCapacity = this.u32(value?.entityCapacity);
     const count = this.u16(value?.blockIds.length);
     const blockIds: string[] = [];
     for (let i = 0; i < count; i++) {
@@ -204,8 +229,11 @@ class Cursor {
     }
     return {
       actionsFingerprint,
-      observationFingerprint,
+      layoutFingerprint,
       workerProtocolFingerprint,
+      denseDim,
+      tokenDim,
+      entityCapacity,
       blockIds,
       resetOnRound: this.bool(value?.resetOnRound),
       observeForcedSpan: this.bool(value?.observeForcedSpan),
@@ -347,7 +375,8 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
   const size = observationBytes(layout);
   const payload =
     packet.type === 'hello'
-      ? 100 + packet.hello.blockIds.reduce((n, id) => n + 2 + Buffer.byteLength(id), 0)
+      ? HELLO_FIXED_BYTES +
+        packet.hello.blockIds.reduce((n, id) => n + 2 + Buffer.byteLength(id), 0)
       : packet.type === 'step'
         ? 4 + 8 * packet.actions.length
         : packet.type === 'reset'
