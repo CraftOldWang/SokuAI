@@ -115,16 +115,22 @@ async function main() {
     pool,
     sourceTypes.find((s) => s === values['source-type']),
   );
+  const freshMatch = createTrainingSampler(deckPolicy);
   const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
     const rival = await opponentFor(spec);
     const { opponent } = rival;
-    const { reset, characters, side } = sample(
-      spec.seed,
-      spec.anchor,
-      'charId' in rival,
-      'charId' in rival ? rival.charId : 5,
-    );
+    const neural = 'charId' in rival;
+    const charId = neural ? rival.charId : 5;
+    const start = sample(spec.seed, spec.anchor, neural, charId);
+    // 在线课程独立抽取快照和对手。固定角色不匹配时保留抽中的对手，改用正常开局。
+    const { reset, characters, side } =
+      values['external-reset'] &&
+      start.reset.kind === 'snapshot' &&
+      (neural || spec.opponent === 'lua') &&
+      start.characters[1 - start.side] !== charId
+        ? freshMatch(spec.seed, null, neural, charId)
+        : start;
     const key = characters.join(',');
     if (!matches.has(key)) matches.set(key, loadMatchData(characters));
     const data = await matches.get(key)!;
