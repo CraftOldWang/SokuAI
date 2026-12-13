@@ -5,6 +5,7 @@
 
 import { readFile, stat } from 'node:fs/promises';
 import type { FrameAgent } from '../agents/frame-agent.ts';
+import { isLegacyMacro } from '../agents/neural/checkpoint.ts';
 import { createAgent, decodeModel, makeRng } from '../agents/neural/policy.ts';
 import { createGodAgent, createYoumuAgent } from '../agents/lua/index.ts';
 import { ScriptedFrameAgent, type SparringProfile } from '../agents/scripted/index.ts';
@@ -29,8 +30,7 @@ export type OpponentSpec =
 /** 新配方按指纹校验，旧版冻结对手沿用原有特征和动作解码器。 */
 async function loadActor(path: string | URL) {
   const source = JSON.parse(await readFile(path, 'utf8'));
-  if (source?.arch !== 'gru_macro' || source.recipe !== undefined || source.fingerprints)
-    return decodeMacroModel(source);
+  if (!isLegacyMacro(source)) return decodeMacroModel(source);
   if (!['generic-macro-v3', 'youmu-allchar-macro-v5'].includes(source.macroSchema))
     throw Error('Unsupported frozen macro schema');
   const policy = await decodeModel(source);

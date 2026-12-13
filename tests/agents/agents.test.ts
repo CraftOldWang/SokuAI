@@ -16,21 +16,24 @@ import {
 import { runMatch, MacroEnv, buildOpponent, type Decision } from '../../env/index.ts';
 import { checkImports } from '../helpers/phase2-imports.ts';
 import { recurrentFixture, matrix } from '../helpers/policy-fixtures.mjs';
+import { createAgent, decodeModel, loadModel } from '../../agents/neural/policy.ts';
+import { JsMacroBackend } from '../../agents/neural/backend.ts';
 
 const data = await loadMatchData();
 const layout = createLayout(['self', 'actions']);
-function model(): ModelSource {
+/** 按指定布局构造小型配方模型。 */
+function model(features = layout): ModelSource {
   const fixture = recurrentFixture({ charId: 5 });
   const weights: ModelSource['weights'] = fixture.weights;
-  weights['enc.0.weight'] = matrix(7, layout.denseDim + 48);
+  weights['enc.0.weight'] = matrix(7, features.denseDim + 48);
   return {
     arch: 'gru_macro',
     weights,
     hiddenDim: fixture.hiddenDim,
     fingerprints: modelFingerprints(),
     recipe: {
-      blockIds: layout.blockIds,
-      layoutFingerprint: layout.fingerprint,
+      blockIds: features.blockIds,
+      layoutFingerprint: features.fingerprint,
       macroMode: 'youmu',
       recurrentSemantics: { resetOnRound: true, observeForcedSpan: false },
       embeddings: [
@@ -40,6 +43,66 @@ function model(): ModelSource {
     },
   };
 }
+test('旧版妖梦与通用对手的腾空列恒零，等待每四帧重新决策', async () => {
+  for (const name of ['youmu_ppo_macro_v5_3_final', 'sakuya_ppo_macro_v3_4_normal_final']) {
+    const policy = await loadModel(`models/${name}.json`);
+    const pair = await loadMatchData(policy.charId, 5);
+    const state = startMatch(pair, policy.charId, 7, 14, 5);
+    const seen: number[][] = [];
+    const agent = createAgent(
+      {
+        ...policy,
+        /** 在归一化前记录两列，固定选择等待以测量决策间隔。 */
+        forward(self: Float32Array, env: Float32Array) {
+          seen.push([self[3], env[4]]);
+          const macroLogits = new Float32Array(MACRO_COUNT);
+          macroLogits[0] = 1;
+          return { macroLogits, hNext: new Float32Array(policy.hiddenDim) };
+        },
+      },
+      { data: pair, side: 0, rng: Math.random, temp: 0 },
+    );
+    for (const player of state.players) player.positionY = 120;
+    for (let i = 0; i <= 4; i++) {
+      agent.word(state);
+      assert.equal(agent.macroDecisions, i < 4 ? 1 : 2);
+      state.frame++;
+    }
+    assert.deepEqual(seen, [
+      [0, 0],
+      [0, 0],
+    ]);
+  }
+});
+
+test('配方模型按实际离地状态观察双方，等待每帧重新决策', async (t) => {
+  const source = model(createLayout(['self', 'environment', 'actions']));
+  const policy = await decodeModel(source);
+  const seen: number[][] = [];
+  t.mock.method(
+    JsMacroBackend.prototype,
+    'infer',
+    ({ dense }: ReturnType<typeof allocateObservation>) => {
+      seen.push([dense[3], dense[29 + 4]]);
+      const macroLogits = new Float32Array(MACRO_COUNT);
+      macroLogits[0] = 1;
+      return { macroLogits, delayLogits: new Float32Array(DELAY_COUNT) };
+    },
+  );
+  const agent = createAgent(policy, { data, side: 0, rng: Math.random, temp: 0 });
+  const state = startMatch(data);
+  for (const side of [0, 1]) {
+    state.players[side].positionY = 120;
+    state.players[1 - side].positionY = 0;
+    agent.word({ ...state });
+    state.frame++;
+  }
+  assert.equal(agent.macroDecisions, 2);
+  assert.deepEqual(seen, [
+    [1, 0],
+    [0, 1],
+  ]);
+});
 test('交错权重与逐行点积逐位一致，覆盖尾行和重复推理', async () => {
   const { interleaveRows, linearInterleaved } = await import('../../agents/neural/kernels.ts');
   for (const rows of [6, 8, 55, 256]) {
@@ -247,8 +310,6 @@ test('opponent factory parses an unchanged actor once and refreshes replaced wei
 
 test('full-match evaluation preserves each GRU and applies resetOnRound at the second round', async (t) => {
   const { simulate, playerMetadata } = await import('../../ml/eval/match.ts');
-  const { decodeModel } = await import('../../agents/neural/policy.ts');
-  const { JsMacroBackend } = await import('../../agents/neural/backend.ts');
   const infer = JsMacroBackend.prototype.infer;
   const fresh = decodeMacroModel(model());
   const seen = new Set<InstanceType<typeof JsMacroBackend>>();

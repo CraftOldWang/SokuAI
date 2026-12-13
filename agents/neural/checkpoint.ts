@@ -331,7 +331,17 @@ export function loadPolicy(modelJson: Record<string, any>) {
   return { forward, delay, maskPrevInput, version: modelJson.version ?? 'model' };
 }
 
-/** 装配带循环记忆的策略，支持已打包的权重。 */
+/** 旧宏模型没有配方和契约指纹，评测与冻结对手共用这一判断。 */
+export function isLegacyMacro(model: Record<string, unknown>) {
+  return (
+    model?.arch === 'gru_macro' &&
+    model.recipe === undefined &&
+    model.fingerprints === undefined &&
+    model.contract === undefined
+  );
+}
+
+/** 装配带循环记忆的策略，只给旧宏模型恢复训练时的腾空输入和基础持续帧数。 */
 export function loadGRUPolicy(modelJson: Record<string, any>) {
   if (modelJson.fingerprints) verifyModelContracts(modelJson.fingerprints);
   const raw = modelJson.packedWeights ?? modelJson.weights;
@@ -496,6 +506,7 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
   return {
     ...result,
     arch: 'gru_macro',
+    ...(isLegacyMacro(modelJson) ? { legacyAirborneZero: true, basicHoldCadence: 4 } : {}),
     selfDim,
     envDim,
     v3,

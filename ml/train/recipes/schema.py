@@ -52,6 +52,7 @@ class Recipe:
     snapshotPoolSha256: str = ""
     deckPolicy: Literal["default", "mainstream", "modern", "god"] = "mainstream"
     initWeights: str = ""
+    allowFailedBcGate: bool = False
     frozenOpponents: tuple[str, ...] = ()
     horizonFrames: int = 3600
     entropyCoef: float = 0.01
@@ -86,6 +87,8 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Unknown optimizer")
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
+    if type(data["allowFailedBcGate"]) is not bool:
+        raise ValueError("Invalid allowFailedBcGate")
     if data["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("Invalid device")
     if data["deckPolicy"] not in ("default", "mainstream", "modern", "god"):

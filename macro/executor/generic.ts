@@ -47,12 +47,19 @@ function capture(state: BattleState, side: Side) {
 }
 
 const fighting = MATCH_PHASE.FIGHTING;
-/** 为一个席位维护执行进度，持续动作按 holdCadence 重新决策，指令动作到期核对结果。 */
+/** 按席位区分基础动作和其他持续动作的决策间隔，指令到期核对结果。 */
 export function createGenericMacroExecutor(
-  options: GenericOptions & { side: Side; holdCadence?: number },
+  options: GenericOptions & { side: Side; holdCadence?: number; basicHoldCadence?: number },
 ): MacroExecutor {
-  const { side, holdCadence = DEFAULT_HOLD_CADENCE } = options;
-  if (![0, 1].includes(side) || !Number.isInteger(holdCadence) || holdCadence < 1)
+  const {
+    side,
+    holdCadence = DEFAULT_HOLD_CADENCE,
+    basicHoldCadence = BASIC_HOLD_CADENCE,
+  } = options;
+  if (
+    ![0, 1].includes(side) ||
+    ![holdCadence, basicHoldCadence].every((n) => Number.isInteger(n) && n >= 1)
+  )
     throw RangeError('Invalid macro executor options');
   let active: { m: number; delay: DelayBucket; plan: MacroPlan } | null = null,
     previous: ReturnType<typeof capture> | null = null,
@@ -70,7 +77,7 @@ export function createGenericMacroExecutor(
     if (previous.currentRound !== state.currentRound) reason = 'round-change';
     else if (plan.hold)
       done =
-        elapsed >= (holdNeedsNextFrame(m) ? BASIC_HOLD_CADENCE : holdCadence) ||
+        elapsed >= (holdNeedsNextFrame(m) ? basicHoldCadence : holdCadence) ||
         entered(old, p) ||
         old.poseCancellable !== p.poseCancellable;
     // 到预计完成帧，再从实战前后状态核对动作或换牌是否生效；据此记录完成或 command-rejected。

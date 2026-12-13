@@ -238,7 +238,7 @@ export function createMacroRanking(count: number, temp: number, rng: () => numbe
   };
 }
 
-/** 按帧号和回合识别原地推进的战局，重复询问同一帧时复用按键。 */
+/** 按模型配置创建独立执行器，重复询问同一帧时复用按键。 */
 function createMacroAgent(
   policy: Record<string, any>,
   {
@@ -283,7 +283,13 @@ function createMacroAgent(
     macroMask: new Uint8Array(MACRO_COUNT),
     delayMask: new Uint8Array(MACRO_COUNT),
   };
-  const executorOptions = { ...options, side, exactHold: v3, holdCadence: policy.holdCadence };
+  const executorOptions = {
+    ...options,
+    side,
+    exactHold: v3,
+    holdCadence: policy.holdCadence,
+    basicHoldCadence: policy.basicHoldCadence,
+  };
   let executor = createMacroExecutor(executorOptions);
   const clock = v3 && createCancelClock();
   let hidden = new Float32Array(policy.hiddenDim);
@@ -343,6 +349,11 @@ function createMacroAgent(
           extractMacroExtraFeatures(state, side, options, selfExtra);
           const cards = policy.hasCardTokens ? extractHandCardTokens(state, side) : null;
           const features = macroEnvFeatures(state, side, policy.envDim ?? ENV_DIM_V2, data);
+          // 旧模型按恒零腾空列训练，归一化前只改本次推理的私有缓冲区。
+          if (policy.legacyAirborneZero) {
+            self[3] = 0;
+            features[4] = 0;
+          }
           let nnStart = profiler && performance.now();
           const result = policy.forward(
             self,

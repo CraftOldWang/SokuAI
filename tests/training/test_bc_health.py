@@ -8,12 +8,13 @@ import pytest
 import torch
 
 from dashboard.data import load_run
-from ml.datasets import BCDataset
+from ml.datasets import BCDataset, mixed_batch
 from ml.networks import Policy, StateEncoder
 from ml.networks.policy import MACROS
 from ml.train import bc
 from ml.train.bc.health import write_health
 from ml.train.bc.trainer import validate, windows
+from ml.train.cli import main
 from ml.train.recipes import starter
 from ml.train.run import TrainingRun
 
@@ -154,6 +155,7 @@ def test_validation_counts_health_and_dashboard(tmp_path):
 
 
 def test_best_checkpoint_uses_attack_f1_and_logs_gate(tmp_path, monkeypatch):
+    """批次覆盖不足时保留最高 F1，但不发布合格检查点。"""
     recipe, model, data = _validation_fixture()
     recipe = replace(recipe, updates=2, saveEvery=1, epochs=1)
     val = validate(TrainingRun("bc", recipe, tmp_path, model=model), data)
@@ -169,9 +171,97 @@ def test_best_checkpoint_uses_attack_f1_and_logs_gate(tmp_path, monkeypatch):
     assert checkpoint["step"] == 1
     assert (tmp_path / "best_actor.json").exists()
     report = load_run(tmp_path)
+    assert report["bc_health"]["gatePassed"] is False
+    assert report["bc_health"]["best_gate"] is None
+    assert not (tmp_path / "best_gate.pt").exists()
+    assert (tmp_path / "best_f1.pt").read_bytes() == (tmp_path / "best.pt").read_bytes()
     assert report["validation"]["best"]["val_attack_f1"] == 0.8
     assert report["bc_health"]["checks"]["val_attack_f1"]["passed"]
     assert not report["bc_health"]["checks"]["min_batch_supervised_rows"]["passed"]
     assert report["updates"][-1]["val_attack_f1"] == 0.1
     assert report["metrics"]["samples"]["train.val_attack_f1"] == [0.8, 0.1]
     assert report["metrics"]["samples"]["train.min_batch_supervised_rows"] == [4, 4]
+
+
+def test_gate_winner_beats_higher_f1_with_failed_projectile_ratio(tmp_path, monkeypatch):
+    """第二次验证只有弹幕比率失败，即使 F1 更高也保留第一次的正式权重。"""
+    recipe, model, data = _validation_fixture()
+    recipe = replace(recipe, updates=2, saveEvery=1, epochs=1)
+    metrics = validate(TrainingRun("bc", recipe, tmp_path, model=model), data)
+    a = {**metrics, "val_attack_f1": 0.37}
+    b = {**metrics, "val_attack_f1": 0.39, "projectile_vs_noproj_attack_ratio": 2.01}
+    candidates = iter([a, b])
+    monkeypatch.setattr("ml.train.bc.trainer.validate", lambda *_: next(candidates))
+    selected = bc.train(recipe, tmp_path, mixed_batch([data] * 16), val=data, model=model)
+
+    gate = torch.load(tmp_path / "best_gate.pt", weights_only=True)
+    f1 = torch.load(tmp_path / "best_f1.pt", weights_only=True)
+    assert (gate["step"], f1["step"]) == (1, 2)
+    assert (tmp_path / "checkpoint.pt").read_bytes() == (tmp_path / "best_gate.pt").read_bytes()
+    actor = json.loads((tmp_path / "actor.json").read_text())
+    bias = gate["weights"]["macro_head.bias"]
+    assert not torch.equal(bias, f1["weights"]["macro_head.bias"])
+    assert actor["weights"]["macro_head.bias"] == bias.tolist()
+    assert torch.equal(selected.macro_head.bias, bias)
+    report = load_run(tmp_path)
+    assert [row["val_gate_passed"] for row in report["updates"]] == [1, 0]
+    for summary in (report["validation"], report["bc_health"]):
+        assert summary["gatePassed"] is True
+        assert summary["best_gate"]["val_attack_f1"] == 0.37
+        assert summary["best_f1"]["val_attack_f1"] == 0.39
+    health = report["bc_health"]
+    assert health["checkpointStep"] == 1 and health["passed"]
+    assert len(health["checks"]) == 5 and all(c["passed"] for c in health["checks"].values())
+
+
+@pytest.mark.parametrize("flag", ["passed", "gatePassed"])
+def test_ppo_rejects_failed_bc_before_loading_weights(tmp_path, capsys, flag):
+    """两种报告字段均可拦截目录和文件形式的 PPO 启动，且不创建输出目录。"""
+    source = tmp_path / "bc"
+    source.mkdir()
+    (source / "bc_health.json").write_text(json.dumps({flag: False}))
+    out = tmp_path / "ppo"
+    for path in (source, source / "checkpoint.pt"):
+        with pytest.raises(SystemExit) as error:
+            main(
+                [
+                    "--recipe",
+                    "ml/train/recipes/youmu_ppo_v1.json",
+                    "--out",
+                    str(out),
+                    "--init-weights",
+                    str(path),
+                ]
+            )
+        assert error.value.code == 2
+        assert "BC Gate #2 failed" in capsys.readouterr().err
+        assert not out.exists()
+
+
+def test_ppo_explicit_failed_gate_override(tmp_path, monkeypatch):
+    """显式放行合成数据时，目录解析为正式权重，且覆盖项保存在配方中。"""
+    recipe, model, data = _validation_fixture()
+    source = tmp_path / "bc"
+    bc.train(recipe, source, data, model=model)
+    out = tmp_path / "ppo"
+    monkeypatch.setattr("ml.train.cli.train_online", lambda run, flags: run.save())
+    main(
+        [
+            "--recipe",
+            "ml/train/recipes/youmu_ppo_v1.json",
+            "--out",
+            str(out),
+            "--init-weights",
+            str(source),
+            "--override",
+            "allowFailedBcGate=true",
+            "--override",
+            'blockIds=["projectiles"]',
+            "--override",
+            "hiddenDim=8",
+            "--override",
+            "device=cpu",
+        ]
+    )
+    assert json.loads((out / "recipe.snapshot.json").read_text())["allowFailedBcGate"] is True
+    assert (source / "actor.json").read_bytes() == (out / "actor.json").read_bytes()

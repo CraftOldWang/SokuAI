@@ -12,11 +12,11 @@ from contracts import load_action_contract
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink
 from ml.datasets import BCDataset
-from ml.networks import Policy
+from ml.networks import Policy, load_checkpoint
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
 
-from .health import write_health, write_report
+from .health import evaluate_health, write_health, write_report
 
 _MACRO_NAMES = load_action_contract().macroNames
 _FIRST_ATTACK = _MACRO_NAMES.index("A")
@@ -243,14 +243,26 @@ def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
     }
 
 
-def selection_score(metrics: dict[str, float]) -> float:
-    """有攻击标签时兼顾宏准确率和攻击 F1，否则使用宏准确率。"""
-    accuracy = metrics["val_macro_acc"]
-    return (accuracy + metrics["val_attack_f1"]) / 2 if metrics["val_attack_support"] else accuracy
+def _select(run: TrainingRun, validation: dict[str, float]) -> bool:
+    """按攻击 F1 分别选出全体和五项全部合格的最佳检查点，平分时保留较早者。"""
+    rows = run.min_batch_supervised_rows or 0
+    score = validation["val_attack_f1"]
+    candidate = {
+        **validation,
+        "checkpoint_step": run.step,
+        "min_batch_supervised_rows": rows,
+        "val_selection_score": score,
+    }
+    passed = evaluate_health(candidate, rows)["passed"] is True
+    if run.best_f1 is None or score > run.best_f1["val_attack_f1"]:
+        run.best_f1 = candidate
+    if passed and (run.best_gate is None or score > run.best_gate["val_attack_f1"]):
+        run.best_gate = candidate
+    return passed
 
 
 def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = None) -> Policy:
-    """从训练集估计数值统计，更新循环窗口并验证候选检查点。"""
+    """每次验证独立选优，返回与正式检查点对应的策略。"""
     _check_dataset(dataset, run.recipe)
     if run.step == 0:
         run.model.encoder.fit_dense(dataset.dense)
@@ -263,6 +275,12 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
     has_validation = val is not None and bool(val.supervised.any())
 
     def report_validation() -> None:
+        """验证报告保留最新指标，就绪报告使用入选时的批次覆盖。"""
+        best = run.best_validation
+        rows = (
+            int(best["min_batch_supervised_rows"]) if best else run.min_batch_supervised_rows or 0
+        )
+        write_health(folder, best, rows, best_gate=run.best_gate, best_f1=run.best_f1)
         write_report(
             folder / "validation.json",
             {
@@ -270,7 +288,10 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
                 "step": run.step,
                 "min_batch_supervised_rows": run.min_batch_supervised_rows,
                 **(last_validation or {}),
-                "best": run.best_validation,
+                "best": best,
+                "best_gate": run.best_gate,
+                "best_f1": run.best_f1,
+                "gatePassed": run.best_gate is not None,
             },
         )
 
@@ -289,6 +310,7 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
                 )
 
             def evaluate() -> dict[str, float]:
+                """按保存周期和末次更新执行完整验证，记录本次检查是否通过。"""
                 nonlocal last_validation
                 assert run.min_batch_supervised_rows is not None
                 metrics = {
@@ -301,28 +323,25 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
                     and (run.step == end or run.step % run.recipe.saveEvery == 0)
                 ):
                     last_validation = validate(run, val)
-                    score = selection_score(last_validation)
-                    metrics.update(last_validation, val_selection_score=score)
-                    if score > run.best_score:
-                        run.best_score = score
-                        run.best_validation = {
-                            **last_validation,
-                            "checkpoint_step": float(run.step),
-                            "val_selection_score": score,
-                        }
-                        run.save_best()
-                    report_validation()
+                    passed = _select(run, last_validation)
+                    metrics.update(
+                        last_validation,
+                        val_selection_score=last_validation["val_attack_f1"],
+                        val_gate_passed=float(passed),
+                    )
                 return metrics
 
             run.update(objective, epochs=run.recipe.epochs, evaluate=evaluate)
             if run.step == end:
                 break
+            if has_validation and run.step % run.recipe.saveEvery == 0:
+                report_validation()
         cycle += 1
         offset = 0
     model = run.finish()
-    if last_validation is None:
-        report_validation()
-    write_health(folder, run.best_validation, run.min_batch_supervised_rows or 0)
+    report_validation()
+    if run.best_validation and run.best_validation["checkpoint_step"] != run.step:
+        return load_checkpoint(folder / "checkpoint.pt", model)
     return model
 
 

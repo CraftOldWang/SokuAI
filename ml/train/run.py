@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from copy import deepcopy
 from math import cos, pi
 from pathlib import Path
+from shutil import copyfile
 from time import perf_counter
 
 import torch
@@ -19,6 +21,28 @@ from ml.reporting import ReportWriter
 
 from .recipes import Recipe, write_snapshot
 from .throttle import idle
+
+
+class FailedBcGate(ValueError):
+    """PPO 初始化时，来源目录中的 BC 就绪报告明确拒绝放行。"""
+
+
+def initial_checkpoint(recipe: Recipe) -> Path:
+    """在分配设备和创建输出目录前检查 PPO 初始权重，目录默认使用正式检查点。"""
+    path = Path(recipe.initWeights)
+    if recipe.algorithm != "ppo":
+        return path
+    if path.is_dir():
+        path = path / "checkpoint.pt"
+    health = path.parent / "bc_health.json"
+    if health.is_file() and not recipe.allowFailedBcGate:
+        report = json.loads(health.read_text(encoding="utf-8-sig"))
+        if report.get("passed") is False or report.get("gatePassed") is False:
+            raise FailedBcGate(
+                f"PPO init refused: BC Gate #2 failed ({health}). "
+                "Use a passing BC checkpoint or --override allowFailedBcGate=true for synthetic tests."
+            )
+    return path
 
 
 def resolve_device(recipe: Recipe) -> torch.device:
@@ -44,8 +68,10 @@ class TrainingRun:
         *,
         resume: Path | None = None,
     ):
+        """先核对初始化来源，再创建训练状态或恢复续训进度。"""
         if algorithm != recipe.algorithm:
             raise ValueError("Wrong algorithm")
+        initial = initial_checkpoint(recipe) if recipe.initWeights and not resume else None
         self.recipe = recipe
         self.device = resolve_device(recipe)
         torch.manual_seed(recipe.seed)
@@ -75,8 +101,8 @@ class TrainingRun:
             ),
         )
         self.step = 0
-        self.best_score = float("-inf")
-        self.best_validation: dict[str, float] | None = None
+        self.best_f1: dict[str, float] | None = None
+        self.best_gate: dict[str, float] | None = None
         self.min_batch_supervised_rows: int | None = None
         self.cosine_steps = recipe.updates
         self.sequence_cursor: tuple[int, int, Tensor] | None = None
@@ -91,16 +117,17 @@ class TrainingRun:
             for group in self.optimizer.param_groups:
                 group["lr"] = recipe.learningRate
             self.step = int(data["step"])
-            self.best_score = data.get("best_score", self.best_score)
-            self.best_validation = data.get("best_validation")
+            if resume.parent.resolve() == run_dir.resolve():
+                self.best_f1 = data.get("best_f1")
+                self.best_gate = data.get("best_gate")
             self.min_batch_supervised_rows = data.get("min_batch_supervised_rows")
             self.cosine_steps = max(data.get("cosine_steps", 0), self.step + recipe.updates)
             self.sequence_cursor = data.get("sequence_cursor")
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
-        elif recipe.initWeights:
-            load_checkpoint(Path(recipe.initWeights), self.model)
+        elif initial:
+            load_checkpoint(initial, self.model)
         self.model.encoder.gru.flatten_parameters()
         if recipe.klCoef and algorithm != "bc":
             self.anchor = deepcopy(self.model).eval().requires_grad_(False)
@@ -190,22 +217,23 @@ class TrainingRun:
         idle(self.recipe.quietCooldownMs / 1000, self.device)
         return metrics["loss"]
 
+    @property
+    def best_validation(self) -> dict[str, float] | None:
+        """优先使用通过全部检查的策略，缺少合格策略时保留最高 F1 供检查。"""
+        return self.best_gate or self.best_f1
+
     def save(self) -> None:
-        """检查点包含优化器、随机状态和冻结锚点，推理端只读取精简权重。"""
-        self._save("checkpoint.pt", "actor.json")
-
-    def save_best(self) -> None:
-        """按验证分数独立保留可续训的最佳策略。"""
-        self._save("best.pt", "best_actor.json")
-
-    def _save(self, checkpoint: str, actor: str) -> None:
+        """有验证结果的 BC 单独保存最新续训状态，避免覆盖正式策略。"""
         folder = self.writer.run_dir
+        best = self.best_validation
         save_checkpoint(
             self.model,
-            folder / checkpoint,
+            folder / ("last.pt" if best else "checkpoint.pt"),
             step=self.step,
-            best_score=self.best_score,
-            best_validation=self.best_validation,
+            best_score=best["val_attack_f1"] if best else float("-inf"),
+            best_validation=best,
+            best_f1=self.best_f1,
+            best_gate=self.best_gate,
             min_batch_supervised_rows=self.min_batch_supervised_rows,
             cosine_steps=self.cosine_steps,
             sequence_cursor=self.sequence_cursor,
@@ -216,9 +244,21 @@ class TrainingRun:
             cuda_rng=torch.cuda.get_rng_state() if self.device.type == "cuda" else None,
             anchor=self.anchor.state_dict() if self.anchor is not None else None,
         )
-        temp = folder / (actor + ".tmp")
+        if best:
+            if self.best_f1 and self.best_f1["checkpoint_step"] == self.step:
+                _publish(folder / "last.pt", folder / "best_f1.pt")
+            if best["checkpoint_step"] != self.step:
+                return
+            if self.best_gate:
+                _publish(folder / "last.pt", folder / "best_gate.pt")
+            selected = folder / ("best_gate.pt" if self.best_gate else "best_f1.pt")
+            _publish(selected, folder / "checkpoint.pt")
+            _publish(selected, folder / "best.pt")
+        temp = folder / "actor.json.tmp"
         export_weights(self.model, temp)
-        temp.replace(folder / actor)
+        temp.replace(folder / "actor.json")
+        if best:
+            _publish(folder / "actor.json", folder / "best_actor.json")
 
     def finish(self) -> Policy:
         """保存最后一次更新。"""
@@ -227,3 +267,10 @@ class TrainingRun:
         if self.step % self.recipe.saveEvery:
             self.save()
         return self.model
+
+
+def _publish(source: Path, target: Path) -> None:
+    """用完整副本原子替换目标，让已发布的权重独立于后续训练。"""
+    temp = target.with_suffix(target.suffix + ".tmp")
+    copyfile(source, temp)
+    temp.replace(target)

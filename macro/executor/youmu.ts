@@ -108,10 +108,11 @@ const EMPTY_OUTCOME: Required<MacroState> = {
   interruptReason: null,
 };
 
-/** 建立本方执行器，延迟按有效帧计，elapsedFrames 包括停顿，出键后仍要确认招式生效。 */
+/** 基础持续动作按席位设置决策间隔，延迟按有效帧计，经过帧数包括停顿。 */
 export function createYoumuMacroExecutor({
   side,
   holdCadence = DEFAULT_HOLD_CADENCE,
+  basicHoldCadence = BASIC_HOLD_CADENCE,
   data = defaultData,
   v5 = false,
   v4 = v5,
@@ -122,10 +123,17 @@ export function createYoumuMacroExecutor({
   advanceOptions,
   defensePlanVersion,
   decisionPlans,
-}: YoumuOptions & { side: Side; holdCadence?: number; exactHold?: boolean }): MacroExecutor {
+}: YoumuOptions & {
+  side: Side;
+  holdCadence?: number;
+  basicHoldCadence?: number;
+  exactHold?: boolean;
+}): MacroExecutor {
   if (side !== 0 && side !== 1) throw new RangeError('side must be 0 or 1');
   if (!Number.isInteger(holdCadence) || holdCadence < 1)
     throw new RangeError('holdCadence must be positive');
+  if (!Number.isInteger(basicHoldCadence) || basicHoldCadence < 1)
+    throw new RangeError('basicHoldCadence must be positive');
   const scratch = createScratch();
   let plan: ActivePlan | null = null;
   let outcome = EMPTY_OUTCOME;
@@ -214,7 +222,7 @@ export function createYoumuMacroExecutor({
     }
     if (hold) {
       plan.committed ||= !wasFrozen;
-      if (holdNeedsNextFrame(plan.macro) && plan.elapsed >= BASIC_HOLD_CADENCE) return finish();
+      if (holdNeedsNextFrame(plan.macro) && plan.elapsed >= basicHoldCadence) return finish();
       if (exactHold) {
         const ground = onGround({ state, data }, p);
         if (plan.awaitAirAttack && !ground) {

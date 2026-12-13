@@ -13,12 +13,11 @@ def write_report(path: Path, report: Mapping[str, object]) -> None:
     pending.replace(path)
 
 
-def write_health(
-    run_dir: Path,
+def evaluate_health(
     validation: Mapping[str, float] | None,
     min_batch_rows: int,
 ) -> dict[str, object]:
-    """检查已选检查点及训练批次的指标，并记录阈值与样本覆盖。"""
+    """用同一套门槛检查每次验证和最终入选的策略。"""
     metrics = validation or {}
     checks: dict[str, dict[str, object]] = {}
 
@@ -30,6 +29,7 @@ def write_health(
         supported: bool = True,
         value: float | None = None,
     ) -> None:
+        """缺少样本覆盖或数值无效时，该项判为失败。"""
         measured = metrics.get(key) if value is None else value
         finite = measured is not None and math.isfinite(measured)
         passed = (
@@ -67,11 +67,26 @@ def write_health(
         ),
     )
     check("min_batch_supervised_rows", 64, value=min_batch_rows)
-    report: dict[str, object] = {
+    passed = all(result["passed"] for result in checks.values())
+    return {
         "schemaVersion": 1,
-        "passed": all(result["passed"] for result in checks.values()),
+        "passed": passed,
+        "gatePassed": passed,
         "checkpointStep": metrics.get("checkpoint_step"),
         "checks": checks,
     }
+
+
+def write_health(
+    run_dir: Path,
+    validation: Mapping[str, float] | None,
+    min_batch_rows: int,
+    *,
+    best_gate: Mapping[str, float] | None = None,
+    best_f1: Mapping[str, float] | None = None,
+) -> dict[str, object]:
+    """记录正式检查点的五项结果及两种选优记录。"""
+    report = evaluate_health(validation, min_batch_rows)
+    report.update(best_gate=best_gate, best_f1=best_f1)
     write_report(run_dir / "bc_health.json", report)
     return report

@@ -238,7 +238,7 @@ def performance(path: Path) -> Record:
 
 
 def load_run(path: Path, *, summary_only: bool = False) -> Record:
-    """装配一次运行，独立跳过尚未写完的可选报告。"""
+    """装配训练记录和选优报告，兼容旧版 BC 就绪标记。"""
     directory = path if path.is_dir() else path.parent
     modern = path.is_dir() or path.name in FILES
     sources = [directory / name for name in FILES] if modern else [path.with_suffix(ext) for ext in (".json", ".jsonl")]
@@ -258,6 +258,9 @@ def load_run(path: Path, *, summary_only: bool = False) -> Record:
                 data[key] = json.loads(source.read_text("utf-8-sig"), parse_constant=lambda _: None)
             except (OSError, ValueError):
                 data[key] = {}
+        health = data["bc_health"]
+        if isinstance(health, dict) and "passed" in health:
+            health.setdefault("gatePassed", health["passed"])
     else:
         evaluations = {}
         for source in directory.glob("eval_vs_lua_*.json"):

@@ -10,7 +10,7 @@ from ml.datasets import BCDataset
 from .bc.trainer import train_updates
 from .online import train_online
 from .recipes import parse_recipe
-from .run import TrainingRun, resolve_device
+from .run import FailedBcGate, TrainingRun, resolve_device
 from .throttle import quiet_limits
 
 
@@ -45,7 +45,10 @@ def main(argv: list[str] | None = None) -> None:
         flags = quiet_limits(resolve_device(recipe))
     if recipe.algorithm == "bc" and not recipe.datasetPath:
         parser.error("BC requires datasetPath")
-    run = TrainingRun(recipe.algorithm, recipe, args.out, resume=args.resume)
+    try:
+        run = TrainingRun(recipe.algorithm, recipe, args.out, resume=args.resume)
+    except FailedBcGate as error:
+        parser.error(str(error))
     if recipe.algorithm == "bc":
         root = Path(recipe.datasetPath)
         data = BCDataset.load(root, block_ids=recipe.blockIds)
