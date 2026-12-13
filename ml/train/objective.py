@@ -1,15 +1,22 @@
 """【ml/train/ 优化层】按采集块展开策略记忆，计算联合分布的裁剪目标。"""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
+from torch.nn.functional import cross_entropy
 
 from ml.networks import Policy
 from ml.networks.encoder import sequence_segments
-from ml.networks.policy import JointLogProbs
+from ml.networks.policy import DELAYS, MACROS, JointLogProbs
 from ml.rollout import TransitionBatch
 from ml.train.run import TrainingRun
+
+if TYPE_CHECKING:
+    from ml.datasets.demo_windows import DemoBatch
 
 
 @dataclass(frozen=True)
@@ -34,6 +41,57 @@ def unroll(
 ) -> tuple[Tensor, Tensor]:
     """块内梯度贯穿连续决策，遇到终局后的首步或指定回合边界时清零。"""
     return model.encoder.sequence(batch.dense, batch.tokens, hidden, batch.reset, batch.forced)
+
+
+def demo_objective(model: Policy, batch: DemoBatch, delay_weight: float = 1.0) -> dict[str, Tensor]:
+    """Unroll actor memory through the demo and score the eligible decisions."""
+    hidden = model.encoder.initial(batch.dense.size(0))
+    reset = torch.zeros_like(batch.supervise_mask.T, dtype=torch.bool)
+    features, state = model.encoder.sequence(
+        batch.dense.transpose(0, 1), batch.tokens.transpose(0, 1), hidden, reset
+    )
+    macro = batch.macro.flatten().long()
+    delay = batch.delay.flatten().long()
+    macro_target = macro.clamp(0, MACROS - 1)
+    delay_target = delay.clamp(0, DELAYS - 1)
+    macro_mask = batch.macro_mask.flatten(0, 1).bool()
+    delay_mask = batch.delay_mask.flatten(0, 1)
+    chosen_delay = delay_mask.gather(1, macro_target[:, None])
+    delay_bits = 1 << torch.arange(DELAYS, device=delay.device)
+    legal_delays = (chosen_delay & delay_bits) != 0
+    supervised = (
+        (batch.supervise_mask.flatten() > 0)
+        & (macro == macro_target)
+        & (delay == delay_target)
+        & macro_mask.gather(1, macro_target[:, None]).squeeze(1)
+        & legal_delays.gather(1, delay_target[:, None]).squeeze(1)
+    )
+    macro_rows = supervised & (macro_mask.sum(1) > 1)
+    delay_rows = supervised & (batch.is_cancel_context.flatten() > 0) & (legal_delays.sum(1) > 1)
+    out = model.heads(
+        features.transpose(0, 1).flatten(0, 1),
+        state,
+        macro_target,
+        macro_mask,
+        delay_mask,
+        critic=False,
+    )
+    macro_logits = out.macro_logits[macro_rows]
+    macro_labels = macro[macro_rows]
+    macro_count, delay_count = macro_rows.sum(), delay_rows.sum()
+    macro_ce = cross_entropy(macro_logits, macro_labels, reduction="sum") / macro_count.clamp_min(1)
+    delay_ce = cross_entropy(
+        out.delay_logits[delay_rows], delay[delay_rows], reduction="sum"
+    ) / delay_count.clamp_min(1)
+    macro_acc = (macro_logits.argmax(-1) == macro_labels).sum() / macro_count.clamp_min(1)
+    return {
+        "demo_loss": macro_ce + delay_weight * delay_ce,
+        "demo_macro_ce": macro_ce,
+        "demo_delay_ce": delay_ce,
+        "demo_macro_acc": macro_acc,
+        "demo_macro_rows": macro_count,
+        "demo_delay_rows": delay_count,
+    }
 
 
 @torch.no_grad()

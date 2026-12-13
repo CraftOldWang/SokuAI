@@ -18,7 +18,13 @@ from ml.networks.policy import JointLogProbs
 from ml.rollout import RolloutCollector, Shard, TransitionBatch
 from ml.sampling import EpisodeSpec
 from ml.train.curricula import BalancedCurriculum, Curriculum
-from ml.train.objective import ObjectiveBatch, clipped_objective, reference_probs, unroll
+from ml.train.objective import (
+    ObjectiveBatch,
+    clipped_objective,
+    demo_objective,
+    reference_probs,
+    unroll,
+)
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
 
@@ -142,6 +148,10 @@ def optimize(
                 kl_coef=r.klCoef,
                 diagnostics=False,
             )
+            if run.demo_sampler is not None and r.demoCoef > 0:
+                demo = demo_objective(run.model, run.demo_sampler.sample(), r.demoDelayWeight)
+                losses["loss"] = losses["loss"] + r.demoCoef * demo["demo_loss"]
+                losses.update(demo)
             yield adv.numel(), losses
 
     run.update_batches(

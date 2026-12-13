@@ -80,6 +80,20 @@ node tools/export-replay.ts --model output/tutorial/bc/actor.json --seed 1 --ver
 
 训练时神经对手默认使用 `opponentTemperature=0.55`。指定快照池时，课程按 `sourceType` 和可选的 `snapshotCategory` 筛选，先选对手角色再按双方角色抽取快照。含自对弈记录的池需提供独立审计的 `snapshotPoolSha256`。默认 `freshStartRatio=0.2`，主动新开局不计入 `snapshot_restore_rate` 分母。无匹配时另计 `snapshot_unmatched` 并从新局开始，`unique_snapshots_used` 记录累计使用的不同快照数。
 
+### PPO 真人连段示范
+
+用与 PPO 相同的 `blockIds` 导出妖梦 BC 数据。回放清单的 `replays` 需包含每份录像的 `id`、`set`、`file` 和 `sha256`。提取器读取 BC 的 `verification.json`、`split.json` 或 `meta.json` 中的分组，也可用 `--split FILE` 提供含 `trainSets` 和 `valSets` 的文件。所有分组记录必须一致。输出目录应为空。
+
+```sh
+node ml/datasets/combo/extract-human-demos.ts --dataset output/route2/bc_dataset --manifest output/route2/manifest.json --out output/route2/human_demos --warmup-decisions 10
+```
+
+只重演训练组。每个窗口保留同回合最多 10 个前置决策用于 GRU 预热。一个窗口可属于多个池，二进制数据只存一份。高伤害门槛为 2,000，跨身恢复要求在 45 帧内转向并命中。各池窗口数、监督行数及过滤计数见 `meta.json`。
+
+启动 PPO 时加 `--override demoPath=output/route2/human_demos --override demoCoef=0.02`。默认 `demoCoef=0`，训练跳过示范数据。启用后每个 minibatch 有放回抽取 `demoBatchSize=32` 条序列，长度和步长均为 `stepsPerUpdate`。`demoSeed=221` 控制独立随机流，检查点保存其状态。`demoPoolWeights` 可设置 `limit100`、`forced_kd`、`high_damage`、`ch_conversion`、`crossup_recovery` 的相对权重。非空池默认权重为 1，设为 0 可停用。
+
+宏动作和取消延迟分别在有多个合法选项的监督行上计算平均交叉熵，延迟项乘以 `demoDelayWeight=1.0`。独立 Critic 只接收 PPO 价值梯度。`updates.jsonl` 记录 `demo_loss`、`demo_macro_ce`、`demo_delay_ce`、`demo_macro_acc`、`demo_macro_rows` 和 `demo_delay_rows`。
+
 ### 快照配额
 
 在已有快照池的配方中加上 `"snapshotSamplingMode": "quota_bag"`，或启动时追加 `--override snapshotSamplingMode=quota_bag`。省略时沿用有放回采样。

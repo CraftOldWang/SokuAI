@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from contracts import RecurrentSemantics, load_action_contract, load_worker_protocol_contract
+from ml.datasets.demo_windows import POOLS
 from ml.networks import create_layout
 from ml.sampling import OpponentPool, lua_difficulties
 
@@ -79,6 +80,12 @@ class Recipe:
     snapshotCategoryQuotas: dict[str, float] | None = None
     snapshotCharacterQuotas: dict[str, float] | None = None
     snapshotMaxFrames: int | None = None
+    demoPath: str = ""
+    demoCoef: float = 0.0
+    demoBatchSize: int = 32
+    demoDelayWeight: float = 1.0
+    demoSeed: int = 221
+    demoPoolWeights: dict[str, float] | None = None
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -113,6 +120,7 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Invalid deckPolicy")
     for key in (
         "datasetPath",
+        "demoPath",
         "snapshotPoolPath",
         "snapshotPoolSha256",
         "initWeights",
@@ -191,6 +199,8 @@ def parse_recipe(data: object) -> Recipe:
         "klCoef",
         "weightDecay",
         "delayLossWeight",
+        "demoCoef",
+        "demoDelayWeight",
         "waitWeight",
         "opponentTemperature",
     ):
@@ -199,6 +209,8 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + k)
     for k in (
         "seed",
+        "demoSeed",
+        "demoBatchSize",
         "batchSize",
         "minibatchSize",
         "bcLanes",
@@ -217,12 +229,27 @@ def parse_recipe(data: object) -> Recipe:
     ):
         if type(data[k]) is not int or data[k] < (
             0
-            if k in ("seed", "quietCooldownMs", "lookaheadBlockSize")
+            if k in ("seed", "demoSeed", "quietCooldownMs", "lookaheadBlockSize")
             else 2
             if k == "groupSize"
             else 1
         ):
             raise ValueError("Invalid " + k)
+    if data["demoCoef"] > 0 and (data["algorithm"] != "ppo" or not data["demoPath"].strip()):
+        raise ValueError("Positive demoCoef requires PPO and demoPath")
+    pools = data["demoPoolWeights"]
+    if pools is not None and (
+        not isinstance(pools, dict)
+        or any(
+            name not in POOLS
+            or type(weight) not in (int, float)
+            or not math.isfinite(weight)
+            or weight < 0
+            for name, weight in pools.items()
+        )
+        or not any(pools.get(name, 1) > 0 for name in POOLS)
+    ):
+        raise ValueError("Invalid demoPoolWeights")
     if data["adamwBackend"] != "scalar" and (
         data["optimizer"] != "adamw"
         or data["algorithm"] != "ppo"

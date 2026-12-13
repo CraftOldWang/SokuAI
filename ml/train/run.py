@@ -17,6 +17,7 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
+from ml.datasets.demo_windows import DemoSampler
 from ml.networks import Policy, StateEncoder, create_layout, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
@@ -211,6 +212,19 @@ class TrainingRun:
         self.quota_state: QuotaCurriculumState | None = None
         self.anchor: Policy | None = None
         self.anchor_hidden: Tensor | None = None
+        self.demo_sampler: DemoSampler | None = None
+        if algorithm == "ppo" and recipe.demoCoef > 0:
+            self.demo_sampler = DemoSampler(
+                Path(recipe.demoPath),
+                block_ids=enc.layout.block_ids,
+                batch_size=recipe.demoBatchSize,
+                chunk_length=recipe.stepsPerUpdate,
+                device=self.device,
+                seed=recipe.demoSeed,
+                pool_weights=recipe.demoPoolWeights,
+            )
+            if resume and "demo_sampler" in data:
+                self.demo_sampler.load_state_dict(data["demo_sampler"])
         if resume:
             optimizer_state = data["optimizer"]
             if recipe.optimizer == "adamw":
@@ -430,6 +444,7 @@ class TrainingRun:
             sequence_cursor=self.sequence_cursor,
             **({"lookahead": self.lookahead_state} if self.lookahead_state is not None else {}),
             **({"snapshot_quota": self.quota_state} if self.quota_state is not None else {}),
+            **({"demo_sampler": self.demo_sampler.state_dict()} if self.demo_sampler else {}),
             algorithm=self.recipe.algorithm,
             optimizer_name=self.recipe.optimizer,
             optimizer=self.optimizer.state_dict(),

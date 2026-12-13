@@ -1,4 +1,9 @@
-import { COMBO_BUCKETS, type ComboBucket, type ComboOpportunity } from './combo-opportunities.ts';
+import {
+  COMBO_BUCKETS,
+  isForcedKnockdown,
+  type ComboBucket,
+  type ComboOpportunity,
+} from './combo-opportunities.ts';
 
 const RATE_KEYS = [
   'limit100Rate',
@@ -47,7 +52,7 @@ export function addComboOpportunities(
       continue;
     }
     const limit100 = row.maxLimit >= 100;
-    const forcedKnockdown = row.observedKnockdown && row.legalAirTechFrames === 0;
+    const forcedKnockdown = isForcedKnockdown(row);
     total.n++;
     total.limit100Rate += Number(limit100);
     total.forcedKnockdownRate += Number(forcedKnockdown);

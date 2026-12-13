@@ -102,6 +102,7 @@ export async function extract() {
     const inputs = [
       'ml/eval/coach/combat-metrics.ts',
       'ml/eval/coach/combo-opportunities.ts',
+      'battle/queries/combo-opportunities.ts',
       'ml/eval/coach/combo-statistics.ts',
       'ml/eval/coach/statistics.ts',
       'battle/events.ts',

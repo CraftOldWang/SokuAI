@@ -66,11 +66,16 @@ function hasKnownReaction(data: BattleData | undefined, player: PlayerState) {
   return Boolean(sequence?.poses[player.framePoseId ?? player.poseId]?.duration);
 }
 
+export function isOpponentBehind(state: BattleState, side: Side): boolean {
+  const self = state.players[side];
+  return (state.players[1 - side].positionX - self.positionX) * self.direction < 0;
+}
+
 /** Read the opponent's current reaction and Youmu's turn windows without advancing the simulator. */
 export function hitAndFacing(state: BattleState, side: Side, data?: BattleData) {
   const self = state.players[side],
     opp = state.players[1 - side];
-  const isOpponentBehind = (opp.positionX - self.positionX) * self.direction < 0;
+  const opponentBehind = isOpponentBehind(state, side);
   const youmu = self.characterId === CHARACTER_ID.YOUMU;
   const flight =
     youmu && self.actionId === ACTION_ID.FLY && self.sequenceId >= 0 && self.sequenceId <= 4;
@@ -104,8 +109,8 @@ export function hitAndFacing(state: BattleState, side: Side, data?: BattleData) 
     groundBounceActive: action === ACTION_ID.HIT_GROUND_SLAM,
     knockdownActive: action === ACTION_ID.KNOCKDOWN_FALL || action === ACTION_ID.KNOCKDOWN_GROUND,
     airTechAvailable: data !== undefined && isAirTechAvailable({ state, data }, opp),
-    isOpponentBehind,
-    flightTurnOnRelease: activeFlight && isOpponentBehind,
+    isOpponentBehind: opponentBehind,
+    flightTurnOnRelease: activeFlight && opponentBehind,
     flightReleaseReady: activeFlight && (timer >= FLIGHT_RELEASE_TIMER || self.spirit <= 0),
     airDashTurnPending,
     airTurnAvailableNextTick: ticks === 1 && getNextMatchPhase(state).runsCharacters,

@@ -20,15 +20,15 @@ declare global {
 }
 
 const taps: readonly [string, string][] = [
-  ['function Y(n, i, t) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],
-  ['function ur(n, i, t, a) {', 'if (!h1(i)) globalThis.pressureTap?.action(n,i,t);'],
-  ['function Oxi(n, i) {\n  let t = ft(n, i);', 'globalThis.pressureTap?.dispatch(n,i,t);'],
-  ['function D(n, i, t) {', 'if (i.actionId === 899) globalThis.pressureTap?.sequence(n,i,t);'],
+  ['function Y(n, i, t) {', 'if (!h1(i)) globalThis.pressureTap?.action?.(n,i,t);'],
+  ['function ur(n, i, t, a) {', 'if (!h1(i)) globalThis.pressureTap?.action?.(n,i,t);'],
+  ['function Oxi(n, i) {\n  let t = ft(n, i);', 'globalThis.pressureTap?.dispatch?.(n,i,t);'],
+  ['function D(n, i, t) {', 'if (i.actionId === 899) globalThis.pressureTap?.sequence?.(n,i,t);'],
   [
     'function hBi(n, i, t, a, c) {',
-    'const result = pressureBlock(n,i,t,a,c); if(result) globalThis.pressureTap?.block(n,t,a); return result; }\nfunction pressureBlock(n,i,t,a,c){',
+    'const result = pressureBlock(n,i,t,a,c); if(result) globalThis.pressureTap?.block?.(n,t,a); return result; }\nfunction pressureBlock(n,i,t,a,c){',
   ],
-  ['    Y(n, P, c.actionId),', 'globalThis.pressureTap?.spawn(n,P,p),'],
+  ['    Y(n, P, c.actionId),', 'globalThis.pressureTap?.spawn?.(n,P,p),'],
   ['function Xqi(n, i) {', 'globalThis.pressureTap?.airTech?.(n,i);'],
 ];
 
