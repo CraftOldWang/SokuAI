@@ -23,6 +23,17 @@ TERMS = {"winLoss", "damage", "spiritGuard", "combat"}
 
 
 @dataclass(frozen=True)
+class DemoMacroClassWeights:
+    """An empty recipe object enables these weights. Omission keeps uniform CE."""
+
+    wait_cycle_only: float = 0.05
+    wait_other: float = 0.25
+    movement: float = 1.0
+    attack_cancel: float = 2.0
+    finisher: float = 3.0
+
+
+@dataclass(frozen=True)
 class Recipe:
     """一次训练的配置，包含算法、观测块顺序、循环规则、奖励项、抽样权重与优化参数。"""
 
@@ -91,6 +102,8 @@ class Recipe:
     demoPoolWeights: dict[str, float] | None = None
     criticLr: float | None = None
     criticMaxGradNorm: float = 1.0
+    demoMacroClassWeights: DemoMacroClassWeights | None = None
+    demoBurnInSteps: int = 10
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -229,6 +242,7 @@ def parse_recipe(data: object) -> Recipe:
         "seed",
         "demoSeed",
         "demoBatchSize",
+        "demoBurnInSteps",
         "batchSize",
         "minibatchSize",
         "bcLanes",
@@ -247,7 +261,7 @@ def parse_recipe(data: object) -> Recipe:
     ):
         if type(data[k]) is not int or data[k] < (
             0
-            if k in ("seed", "demoSeed", "quietCooldownMs", "lookaheadBlockSize")
+            if k in ("seed", "demoSeed", "demoBurnInSteps", "quietCooldownMs", "lookaheadBlockSize")
             else 2
             if k == "groupSize"
             else 1
@@ -255,6 +269,18 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + k)
     if data["demoCoef"] > 0 and (data["algorithm"] != "ppo" or not data["demoPath"].strip()):
         raise ValueError("Positive demoCoef requires PPO and demoPath")
+    classes = data["demoMacroClassWeights"]
+    if classes is not None:
+        if (
+            not isinstance(classes, dict)
+            or classes.keys() - {f.name for f in fields(DemoMacroClassWeights)}
+            or any(
+                type(w) not in (int, float) or not math.isfinite(w) or w < 0
+                for w in classes.values()
+            )
+        ):
+            raise ValueError("Invalid demoMacroClassWeights")
+        data["demoMacroClassWeights"] = DemoMacroClassWeights(**classes)
     pools = data["demoPoolWeights"]
     if pools is not None and (
         not isinstance(pools, dict)

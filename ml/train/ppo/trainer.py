@@ -149,7 +149,12 @@ def optimize(
                 diagnostics=False,
             )
             if run.demo_sampler is not None and r.demoCoef > 0:
-                demo = demo_objective(run.model, run.demo_sampler.sample(), r.demoDelayWeight)
+                demo = demo_objective(
+                    run.model,
+                    run.demo_sampler.sample(),
+                    r.demoDelayWeight,
+                    macro_class_weights=r.demoMacroClassWeights,
+                )
                 losses["loss"] = losses["loss"] + r.demoCoef * demo["demo_loss"]
                 losses.update(demo)
             yield adv.numel(), losses

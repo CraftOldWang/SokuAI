@@ -7,11 +7,13 @@ import pytest
 import torch
 from torch import nn
 
+from contracts import load_action_contract
 from ml.datasets.demo_windows import DemoBatch
 from ml.networks import Policy, StateEncoder
 from ml.networks.policy import DELAYS, MACROS
 from ml.train.objective import demo_objective
 from ml.train.recipes import starter
+from ml.train.recipes.schema import DemoMacroClassWeights
 
 
 def policy_and_observations(length: int) -> tuple[Policy, torch.Tensor, torch.Tensor]:
@@ -62,6 +64,64 @@ def test_demo_objective_masks_and_separate_means():
     assert result["demo_macro_acc"].item() == pytest.approx(2 / 3)
     assert result["demo_macro_rows"].item() == 3
     assert result["demo_delay_rows"].item() == 2
+
+
+def test_weighted_macro_shares_and_logit_gradients() -> None:
+    model, dense, tokens = policy_and_observations(100)
+    names = load_action_contract().macroNames
+    attack, cycle = names.index("A"), names.index("CYCLE_HAND")
+    macro = torch.tensor([[0] * 89 + [1] * 5 + [attack] * 6])
+    mask = torch.zeros(1, 100, MACROS, dtype=torch.uint8)
+    mask[..., 0] = 1
+    mask[:, :47, cycle] = 1
+    mask[:, 47:94, 1] = 1
+    mask[:, 94:, attack] = 1
+    batch = DemoBatch(
+        dense=dense,
+        tokens=tokens,
+        macro=macro,
+        delay=torch.zeros_like(macro),
+        macro_mask=mask,
+        delay_mask=mask,
+        is_cancel_context=torch.zeros_like(macro),
+        supervise_mask=torch.ones_like(macro),
+        finisher_mask=torch.arange(100)[None] == 99,
+    )
+    # At equal logits with two choices, each row's absolute gradient sums to its CE weight.
+    with torch.no_grad():
+        for param in model.macro_head.parameters():
+            param.zero_()
+    uniform = demo_objective(model, batch)
+    assert uniform["demo_wait_share"].item() == pytest.approx(0.89)
+    assert uniform["demo_weighted_attack_share"].item() == pytest.approx(0.06)
+
+    logits: list[torch.Tensor] = []
+
+    def capture(_module, _inputs, output):
+        output.retain_grad()
+        logits.append(output)
+
+    hook = model.macro_head.register_forward_hook(capture)
+    weighted = demo_objective(model, batch, macro_class_weights=DemoMacroClassWeights())
+    hook.remove()
+    expected = torch.tensor([0.05] * 47 + [0.25] * 42 + [1.0] * 5 + [2.0] * 5 + [3.0])
+    expected /= expected.sum()
+    assert weighted["demo_wait_share"].item() == pytest.approx(expected[:89].sum().item())
+    assert weighted["demo_weighted_attack_share"].item() == pytest.approx(
+        expected[94:].sum().item()
+    )
+    weighted["demo_loss"].backward()
+    assert logits[0].grad is not None
+    torch.testing.assert_close(logits[0].grad.abs().sum(-1), expected)
+    assert all(param.grad is None for param in model.critic_parameters())
+
+    disabled = DemoMacroClassWeights(0.0, 0.0, 0.0, 0.0, 0.0)
+    zero = demo_objective(model, batch, macro_class_weights=disabled)
+    assert zero["demo_macro_ce"].item() == zero["demo_wait_share"].item() == 0.0
+    assert zero["demo_weighted_attack_share"].item() == 0.0
+    model.zero_grad(set_to_none=True)
+    zero["demo_loss"].backward()
+    assert all(p.grad is None or not p.grad.any() for p in model.parameters())
 
 
 def test_demo_gradient_flows_through_warmup_and_updates_actor_only(monkeypatch):

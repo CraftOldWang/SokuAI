@@ -9,6 +9,8 @@ import torch
 from torch import Tensor
 from torch.nn.functional import cross_entropy
 
+from contracts import load_action_contract
+from ml.datasets.demo_windows import DemoBatch, attack_targets
 from ml.networks import Policy
 from ml.networks.encoder import sequence_segments
 from ml.networks.policy import DELAYS, MACROS, JointLogProbs
@@ -16,7 +18,11 @@ from ml.rollout import TransitionBatch
 from ml.train.run import TrainingRun
 
 if TYPE_CHECKING:
-    from ml.datasets.demo_windows import DemoBatch
+    from ml.train.recipes.schema import DemoMacroClassWeights
+
+_MACRO_NAMES = load_action_contract().macroNames
+_WAIT = _MACRO_NAMES.index("WAIT")
+_CYCLE_HAND = _MACRO_NAMES.index("CYCLE_HAND")
 
 
 @dataclass(frozen=True)
@@ -43,7 +49,12 @@ def unroll(
     return model.encoder.sequence(batch.dense, batch.tokens, hidden, batch.reset, batch.forced)
 
 
-def demo_objective(model: Policy, batch: DemoBatch, delay_weight: float = 1.0) -> dict[str, Tensor]:
+def demo_objective(
+    model: Policy,
+    batch: DemoBatch,
+    delay_weight: float = 1.0,
+    macro_class_weights: DemoMacroClassWeights | None = None,
+) -> dict[str, Tensor]:
     """Unroll actor memory through the demo and score the eligible decisions."""
     hidden = model.encoder.initial(batch.dense.size(0))
     reset = torch.zeros_like(batch.supervise_mask.T, dtype=torch.bool)
@@ -66,7 +77,8 @@ def demo_objective(model: Policy, batch: DemoBatch, delay_weight: float = 1.0) -
         & macro_mask.gather(1, macro_target[:, None]).squeeze(1)
         & legal_delays.gather(1, delay_target[:, None]).squeeze(1)
     )
-    macro_rows = supervised & (macro_mask.sum(1) > 1)
+    legal_count = macro_mask.sum(1)
+    macro_rows = supervised & (legal_count > 1)
     delay_rows = supervised & (batch.is_cancel_context.flatten() > 0) & (legal_delays.sum(1) > 1)
     out = model.heads(
         features.transpose(0, 1).flatten(0, 1),
@@ -79,7 +91,30 @@ def demo_objective(model: Policy, batch: DemoBatch, delay_weight: float = 1.0) -
     macro_logits = out.macro_logits[macro_rows]
     macro_labels = macro[macro_rows]
     macro_count, delay_count = macro_rows.sum(), delay_rows.sum()
-    macro_ce = cross_entropy(macro_logits, macro_labels, reduction="sum") / macro_count.clamp_min(1)
+    wait = macro_labels == _WAIT
+    attack = attack_targets(macro_labels)
+    classes = macro_class_weights
+    if classes is None:
+        denom = macro_count.clamp_min(1)
+        macro_ce = cross_entropy(macro_logits, macro_labels, reduction="sum") / denom
+        wait_share = wait.sum() / denom
+        attack_share = attack.sum() / denom
+    else:
+        # Legal WAIT plus exactly one other macro, regardless of available delays.
+        cycle_only = (macro_mask[:, _CYCLE_HAND] & (legal_count == 2))[macro_rows]
+        weights = torch.full_like(macro_labels, classes.movement, dtype=torch.float32)
+        weights = torch.where(attack, classes.attack_cancel, weights)
+        weights = torch.where(wait, classes.wait_other, weights)
+        weights = torch.where(wait & cycle_only, classes.wait_cycle_only, weights)
+        if batch.finisher_mask is not None:
+            finisher = batch.finisher_mask.flatten()[macro_rows].bool()
+            weights = torch.where(attack & finisher, classes.finisher, weights)
+        total = weights.sum()
+        denom = torch.where(total > 0, total, 1.0)
+        losses = cross_entropy(macro_logits, macro_labels, reduction="none")
+        macro_ce = (weights * losses).sum() / denom
+        wait_share = (weights * wait).sum() / denom
+        attack_share = (weights * attack).sum() / denom
     delay_ce = cross_entropy(
         out.delay_logits[delay_rows], delay[delay_rows], reduction="sum"
     ) / delay_count.clamp_min(1)
@@ -90,6 +125,8 @@ def demo_objective(model: Policy, batch: DemoBatch, delay_weight: float = 1.0) -
         "demo_delay_ce": delay_ce,
         "demo_macro_acc": macro_acc,
         "demo_macro_rows": macro_count,
+        "demo_wait_share": wait_share,
+        "demo_weighted_attack_share": attack_share,
         "demo_delay_rows": delay_count,
     }
 

@@ -2,14 +2,17 @@
 
 import json
 import subprocess
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 
 from ml.networks import Policy, export_weights
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
-from ml.rollout.transitions import TransitionBatch
+from ml.rollout.transitions import Observation, Transition, TransitionBatch
+from ml.rollout.transport import Action
+from ml.rollout.workers import WorkerClient
 from ml.sampling import EpisodeSpec
 from ml.sampling.opponents import OpponentAssignment
 
@@ -21,6 +24,72 @@ from .recipes import Recipe
 from .run import TrainingRun
 
 WORKER_SCRIPT = Path(__file__).with_name("worker_cli.ts")
+
+
+type _Opponent = tuple[str, bool]
+
+
+class _OpponentWorker(WorkerClient):
+    """整批收发一次。按对手和起点精确统计局数、决策数，按本批决策占比估算战斗帧。"""
+
+    def __init__(self, client: WorkerClient):
+        self.client = client
+        self.layout = client.layout
+        self.semantics = client.semantics
+        self.telemetry = None
+        self.active: dict[int, _Opponent] = {}
+        self.episodes: Counter[_Opponent] = Counter()
+        self.decisions: Counter[_Opponent] = Counter()
+        self.fighting_frames: defaultdict[_Opponent, float] = defaultdict(float)
+
+    def reset(self, episodes: Mapping[int, EpisodeSpec]) -> dict[int, Observation]:
+        observations = self.client.reset(episodes)
+        for lane, spec in episodes.items():
+            name = f"lua:{spec.difficulty}" if spec.opponent == "lua" else spec.opponent
+            key = name, spec.anchor is not None
+            self.active[lane] = key
+            self.episodes[key] += 1
+        return observations
+
+    def submit(self, actions: Sequence[Action]) -> None:
+        self.client.submit(actions)
+
+    def receive(self) -> list[Transition]:
+        reply = self.client.receive()
+        self.telemetry = self.client.telemetry
+        assert self.telemetry is not None
+        counts: Counter[_Opponent] = Counter()
+        for row in reply:
+            key = self.active[row.env_id]
+            self.decisions[key] += 1
+            counts[key] += 1
+
+        # 累计占比取到 2^-20 帧，再作差，避免多次累加后总帧数出现浮点误差。
+        units = 1 << 20
+        seen = allocated = 0
+        for key, count in counts.items():
+            seen += count
+            target = round(self.telemetry.fighting_frames * seen * units / len(reply))
+            self.fighting_frames[key] += (target - allocated) / units
+            allocated = target
+        return reply
+
+
+def _opponent_metrics(workers: list[_OpponentWorker]) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    names = sorted({name for worker in workers for name, _ in worker.episodes})
+    for metric, counters in (
+        ("episodes", [w.episodes for w in workers]),
+        ("decisions", [w.decisions for w in workers]),
+        ("fighting_frames", [w.fighting_frames for w in workers]),
+    ):
+        for name in names:
+            fresh = sum(c[name, False] for c in counters)
+            restored = sum(c[name, True] for c in counters)
+            metrics[f"opponent_{metric}.{name}"] = fresh + restored
+            metrics[f"opponent_fresh_{metric}.{name}"] = fresh
+            metrics[f"opponent_snapshot_{metric}.{name}"] = restored
+    return metrics
 
 
 def online_curriculum(
@@ -87,7 +156,6 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
     actor = run.writer.run_dir / "actor.json"
     if "selfplay" in r.opponentMix and not r.frozenOpponents:
         export_weights(run.model, actor)
-    starts: Counter[tuple[str, bool]] = Counter()
 
     def resolve(spec: EpisodeSpec) -> EpisodeSpec:
         """将自博弈名称绑定到本次训练导出的模型。"""
@@ -97,24 +165,13 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
             raise ValueError("Expected frozenOpponents for neural opponents")
         return spec
 
-    def start(spec: EpisodeSpec) -> EpisodeSpec:
-        """记录将交给 worker 的实际模型路径和 Lua 难度。"""
-        spec = resolve(spec)
-        name = f"lua:{spec.difficulty}" if spec.opponent == "lua" else spec.opponent
-        starts[name, spec.anchor is not None] += 1
-        return spec
-
     def schedule_ppo(count: int) -> list[EpisodeSpec]:
-        return [start(spec) for spec in curriculum.schedule(count).take(count)]
+        return [resolve(spec) for spec in curriculum.schedule(count).take(count)]
 
     def reported(batch: TransitionBatch) -> TransitionBatch:
         """只有重置、采集均成功后才发布累计对手和快照统计。"""
         metrics = curriculum.snapshots.metrics()
-        for name in sorted({name for name, _ in starts}):
-            fresh, restored = starts[name, False], starts[name, True]
-            metrics[f"opponent_episodes.{name}"] = fresh + restored
-            metrics[f"opponent_fresh_episodes.{name}"] = fresh
-            metrics[f"opponent_snapshot_episodes.{name}"] = restored
+        metrics.update(_opponent_metrics(workers))
         batch.metrics.update(metrics)
         for key, value in metrics.items():
             run.sink.observe("rollout." + key, value)
@@ -132,6 +189,8 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
         worker_args=[*worker_args, "--external-reset"],
         creationflags=creationflags,
     ) as pool:
+        workers = [_OpponentWorker(client) for client in pool.clients]
+        pool.clients[:] = workers
         if r.algorithm == "ppo":
             lookahead = None
             assignment = None
@@ -143,7 +202,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
 
                 def dispatch(slots: list[int]) -> dict[int, EpisodeSpec]:
                     assert lookahead is not None
-                    return {i: start(s) for i, s in lookahead.dispatch(slots).items()}
+                    return {i: resolve(s) for i, s in lookahead.dispatch(slots).items()}
 
                 initial = dispatch(list(range(count)))
                 shards = pool.reset([initial[i] for i in range(count)])

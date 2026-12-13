@@ -26,6 +26,8 @@ from .curricula.balanced import LookaheadState, QuotaCurriculumState
 from .recipes import Recipe, write_snapshot
 from .throttle import idle
 
+DEMO_GRAD_INTERVAL = 20
+
 
 class FailedBcGate(ValueError):
     """PPO 初始化时缺少与 BC 检查点一致的合格报告。"""
@@ -95,6 +97,34 @@ def _grad_norm(module: torch.nn.Module, zero: Tensor) -> Tensor:
     """合并模块内有梯度的参数，计算裁剪前的二范数。"""
     norms = [p.grad.norm() for p in module.parameters() if p.grad is not None]
     return torch.stack(norms).norm() if norms else zero
+
+
+def _actor_grad_metrics(model: Policy, parts: dict[str, Tensor]) -> dict[str, Tensor]:
+    """Measure unscaled loss gradients before clipping without writing parameter .grad."""
+    params = tuple(p for p in model.actor_parameters() if p.requires_grad)
+
+    def vector(loss: Tensor) -> Tensor:
+        grads = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+        # Keep parameter offsets identical even for heads unused by one objective.
+        return torch.cat(
+            [
+                (g if g is not None else torch.zeros_like(p)).flatten()
+                for p, g in zip(params, grads, strict=True)
+            ]
+        )
+
+    ppo = vector(parts["policy_loss"])
+    demo = vector(parts["demo_loss"])
+    kl = parts["kl"]
+    ppo_norm, demo_norm = ppo.norm(), demo.norm()
+    scale = ppo_norm * demo_norm
+    cosine = ppo.dot(demo) / torch.where(scale > 0, scale, 1.0)
+    return {
+        "actor_ppo_grad_norm": ppo_norm,
+        "actor_demo_grad_norm": demo_norm,
+        "actor_kl_grad_norm": vector(kl).norm() if kl.requires_grad else kl.new_zeros(()),
+        "actor_ppo_demo_grad_cos": cosine.clamp(-1, 1),
+    }
 
 
 class ParameterUpdate:
@@ -223,6 +253,7 @@ class TrainingRun:
                 device=self.device,
                 seed=recipe.demoSeed,
                 pool_weights=recipe.demoPoolWeights,
+                burn_in_steps=recipe.demoBurnInSteps,
             )
             if resume and "demo_sampler" in data:
                 self.demo_sampler.load_state_dict(data["demo_sampler"])
@@ -335,6 +366,12 @@ class TrainingRun:
             for _ in range(0 if skip_step else epochs):
                 for count, parts in batches():
                     self.optimizer.zero_grad(set_to_none=True)
+                    if (
+                        "demo_loss" in parts
+                        and (self.optimizer_steps + 1) % DEMO_GRAD_INTERVAL == 0
+                    ):
+                        for key, metric in _actor_grad_metrics(self.model, parts).items():
+                            gradients[key].append(metric)
                     torch.autograd.backward(parts["loss"])
                     if self.recipe.algorithm == "ppo":
                         zero = parts["loss"].new_zeros(())

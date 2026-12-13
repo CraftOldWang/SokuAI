@@ -132,14 +132,15 @@ def test_category_and_character_quotas_control_early_draws():
     assert len({s.anchor for s in [*first, *rest]}) == 360
 
 
-def test_fresh_starts_compensate_for_snapshot_opponent_mix():
+def test_fresh_starts_follow_recipe_independently_of_snapshot_mix():
     recipe = _recipe(freshStartRatio=0.78)
     curriculum = _curriculum(recipe)
     games = curriculum.schedule(2_000).take(2_000)
-    counts = Counter(s.opponent for s in games)
-    assert counts["lua"] == pytest.approx(1300, abs=3)
+    counts = Counter(s.opponent for s in games if s.anchor is None)
+    assert counts["lua"] == pytest.approx(counts.total() * 0.65, abs=1)
     assert all(
-        count == pytest.approx(140, abs=3) for name, count in counts.items() if name != "lua"
+        count == pytest.approx(counts.total() * 0.07, abs=1)
+        for name, count in counts.items() if name != "lua"
     )
     snapshots = [s.anchor for s in games if s.anchor is not None]
     assert len(snapshots) >= 360 and len(set(snapshots[:360])) == 360

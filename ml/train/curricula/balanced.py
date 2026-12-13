@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from random import Random
-from typing import Any, Protocol, TypedDict
+from typing import Any, NotRequired, Protocol, TypedDict
 
 from ml.sampling import EpisodeQueue, EpisodeSpec, OpponentPool, lua_difficulties
 from ml.sampling.opponents import OpponentAssignment
@@ -36,6 +36,8 @@ class QuotaCurriculumState(TypedDict):
     snapshots: SnapshotSamplingState
     opponents: list[tuple[str, int | None, float]]
     opponent_draws: dict[str, int]
+    fresh_counts: NotRequired[dict[str, int]]
+    snapshot_counts: NotRequired[dict[str, int]]
     difficulties: list[tuple[str, float]]
 
 
@@ -59,7 +61,8 @@ class BalancedCurriculum:
         self.characters = frozen_characters or {}
         self.block_counts = block_counts or {}
         self.snapshots: SnapshotSampler | QuotaSnapshotSampler
-        self.opponent_draws: Counter[str] = Counter()
+        self.fresh_counts: Counter[str] = Counter()
+        self.snapshot_counts: Counter[str] = Counter()
         self.lua_fallback = recipe.snapshotLuaFallback and "lua" in recipe.opponentMix
         self.opponent_choices: tuple[_OpponentChoice, ...] = ()
         if recipe.snapshotSamplingMode == "quota_bag":
@@ -75,7 +78,6 @@ class BalancedCurriculum:
             )
             self.opponent_choices = self._opponent_choices(bool(self.snapshots.bags))
             self.opponent_weight = sum(choice.weight for choice in self.opponent_choices)
-            self.opponent_total = 0
             for character in self.snapshots.character_sizes:
                 if not self.lua_fallback and not any(
                     choice.character in (None, character) for choice in self.opponent_choices
@@ -147,7 +149,9 @@ class BalancedCurriculum:
         anchor, character = (
             snapshots.reserve() if snapshots.wants_snapshot(self.rng) else (None, None)
         )
-        # Fresh starts repay the largest deficit in the entire opponent mix.
+        # A bag reservation can only affect future snapshot tie-breaking.
+        counts = self.fresh_counts if anchor is None else self.snapshot_counts
+        total = counts.total() + 1
         options = [
             choice
             for choice in self.opponent_choices
@@ -155,15 +159,11 @@ class BalancedCurriculum:
         ]
         if not options and self.lua_fallback:
             options = [choice for choice in self.opponent_choices if choice.name == "lua"]
-        self.opponent_total += 1
         name = max(
             options,
-            key=lambda choice: (
-                self.opponent_total * (choice.weight / self.opponent_weight)
-                - self.opponent_draws[choice.name]
-            ),
+            key=lambda choice: total * (choice.weight / self.opponent_weight) - counts[choice.name],
         ).name
-        self.opponent_draws[name] += 1
+        counts[name] += 1
         difficulty = self.difficulties.sample(self.rng) if name == "lua" else None
         return EpisodeSpec(self.rng.getrandbits(32), name, difficulty, anchor), anchor is not None
 
@@ -175,7 +175,12 @@ class BalancedCurriculum:
             list(zip(self.difficulties.names, self.difficulties.weights, strict=True)),
         )
 
-    def quota_state_dict(self) -> QuotaCurriculumState | None:
+    @property
+    def opponent_draws(self) -> Counter[str]:
+        """Combined totals for legacy checkpoint readers."""
+        return self.fresh_counts + self.snapshot_counts
+
+    def state_dict(self) -> QuotaCurriculumState | None:
         if not isinstance(self.snapshots, QuotaSnapshotSampler):
             return None
         opponents, difficulties = self._quota_configuration()
@@ -184,10 +189,12 @@ class BalancedCurriculum:
             "snapshots": self.snapshots.state_dict(),
             "opponents": opponents,
             "opponent_draws": dict(self.opponent_draws),
+            "fresh_counts": dict(self.fresh_counts),
+            "snapshot_counts": dict(self.snapshot_counts),
             "difficulties": difficulties,
         }
 
-    def restore_quota(self, state: QuotaCurriculumState, *, new_mix: bool = False) -> None:
+    def load_state_dict(self, state: QuotaCurriculumState, *, new_mix: bool = False) -> None:
         if not isinstance(self.snapshots, QuotaSnapshotSampler):
             raise TypeError("Snapshot sampling mode mismatch on resume")
         opponents, difficulties = self._quota_configuration()
@@ -204,14 +211,20 @@ class BalancedCurriculum:
                 **state,
                 "opponents": opponents,
                 "opponent_draws": {},
+                "fresh_counts": {},
+                "snapshot_counts": {},
                 "snapshots": {**state["snapshots"], "fresh_ratio": self.snapshots.fresh_ratio},
             }
         if (state["opponents"], state["difficulties"]) != (opponents, difficulties):
             raise ValueError("Snapshot opponent configuration mismatch on resume")
         self.snapshots.restore(state["snapshots"])
         self.rng.setstate(state["rng"])
-        self.opponent_draws = Counter(state["opponent_draws"])
-        self.opponent_total = self.opponent_draws.total()
+        # Legacy totals mix both start types. Reusing them would carry starvation forward.
+        self.fresh_counts = Counter(state.get("fresh_counts", {}))
+        self.snapshot_counts = Counter(state.get("snapshot_counts", {}))
+
+    quota_state_dict = state_dict
+    restore_quota = load_state_dict
 
 
 class LookaheadState(TypedDict):
