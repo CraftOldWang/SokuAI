@@ -1,3 +1,5 @@
+import { advanceWithEvents } from '../../../battle/events.ts';
+import { hitHistory } from '../../../battle/queries/index.ts';
 import type { BattleState, BattleData } from '../../../battle/types.ts';
 // 链路六 · 从指定快照或固定开局试跑低空 j.6A，返回起跳帧、攻击高度和被防后的帧差。
 import { advance, startMatch } from '../../../battle/engine.ts';
@@ -19,7 +21,11 @@ export function tkTrial(
     distance?: number;
     low?: boolean;
     normal?: number;
-    policyWord?: (state: BattleState, frame: number) => number;
+    policyWord?: (
+      state: BattleState,
+      frame: number,
+      history?: ReturnType<typeof hitHistory>,
+    ) => number;
     snapshot?: BattleState;
     side?: 0 | 1;
     horizon?: number;
@@ -32,6 +38,7 @@ export function tkTrial(
   }
   const options = { side, data, actionable: true, v3: true };
   const executor = createMacroExecutor(options);
+  let hits = hitHistory(state);
   let jump = null,
     attack = null,
     height = null,
@@ -40,7 +47,7 @@ export function tkTrial(
     defenderFree = null;
   for (let f = 1; f <= horizon; f++) {
     let word;
-    if (policyWord) word = policyWord(state, f - 1);
+    if (policyWord) word = policyWord(state, f - 1, hits);
     else {
       if (executor.needsDecision(state)) {
         const { macroMask } = extractMacroMasks(state, side, options);
@@ -59,7 +66,15 @@ export function tkTrial(
     const away =
       !snapshot || state.players[1 - side].positionX >= state.players[side].positionX ? 8 : 4;
     const guardWord = away | (low ? 2 : 0);
-    state = advance(state, side ? guardWord : word, side ? word : guardWord, data, {});
+    const tick = advanceWithEvents(
+      advance,
+      state,
+      side ? guardWord : word,
+      side ? word : guardWord,
+      data,
+    );
+    state = tick.state;
+    hits = hitHistory(state, hits, tick.events);
     const p = state.players[side],
       q = state.players[1 - side];
     if (!jump && p.actionId === 209) jump = f;

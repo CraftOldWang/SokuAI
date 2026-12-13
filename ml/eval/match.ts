@@ -9,7 +9,7 @@ import type {
 import { simulateMatch } from '../../env/match.ts';
 import { LocalSimulatorRuntime } from '../../battle/runtime.ts';
 import { initializeReplay, fingerprint } from '../../battle/engine.ts';
-import { isFighting } from '../../battle/queries/index.ts';
+import { isFighting, type HitHistorySnapshot } from '../../battle/queries/index.ts';
 import { spiritObserver } from '../analyzers/spirit-economy.ts';
 import { matchAudits } from './audits/combat-audit.ts';
 import { loadGodDriver } from '../../agents/lua/god-ai.ts';
@@ -21,7 +21,7 @@ export function playerMetadata(deck: readonly number[], side: Side, id = 5) {
 }
 
 interface InputDriver {
-  word(state: BattleState, frame: number): number;
+  word(state: BattleState, frame: number, history?: HitHistorySnapshot): number;
   errors?: string[];
   event?(event: EngineEvent): void;
 }
@@ -59,8 +59,8 @@ function adapt(
     reset() {
       frame = 0;
     },
-    step({ state }) {
-      return driver.word(evalMusic ? { ...state, musicId: 0 } : state, frame++);
+    step({ state, hitHistory }) {
+      return driver.word(evalMusic ? { ...state, musicId: 0 } : state, frame++, hitHistory);
     },
   };
 }

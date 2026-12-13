@@ -18,7 +18,7 @@ from ml.networks.encoder import create_layout, embedding_groups
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_track2_layouts_match_native_node() -> None:
+def test_route2_and_existing_layouts_match_native_node() -> None:
     native = json.loads(
         subprocess.check_output(
             [
@@ -26,9 +26,10 @@ def test_track2_layouts_match_native_node() -> None:
                 "--input-type=module",
                 "-e",
                 """
-        import {createLayout, defaultBlockIds, track2CoreBlockIds, track2BlockIds}
+        import {createLayout, defaultBlockIds, track2CoreBlockIds, track2BlockIds, route2BlockIds}
           from './features/index.ts';
-        console.log(JSON.stringify([defaultBlockIds, track2CoreBlockIds, track2BlockIds].map(ids => {
+        const layouts = [defaultBlockIds, track2CoreBlockIds, track2BlockIds, route2BlockIds];
+        console.log(JSON.stringify(layouts.map(ids => {
           const {denseDim, tokenDim, entityCapacity, fingerprint} = createLayout(ids);
           return [ids, denseDim, tokenDim, entityCapacity, fingerprint];
         })));
@@ -38,16 +39,26 @@ def test_track2_layouts_match_native_node() -> None:
             text=True,
         )
     )
-    assert native[0][-1] == "aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e"
-    assert len({row[-1] for row in native}) == 3
-    for row, dimensions in zip(native, [(7, 211, 28), (9, 353, 32), (10, 453, 32)], strict=True):
+    assert [row[-1] for row in native[:3]] == [
+        "aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e",
+        "08122a1066f7e5d579d44d8b9064bc8323b8fc86c0b2e19537c7e68731c63918",
+        "f42dc321376c591456cfbfadabdbe597f80caaeab2ea1b4cf1a73b866f60aa9b",
+    ]
+    assert len({row[-1] for row in native}) == 4
+    expected_dimensions = [(7, 211, 28), (9, 353, 32), (10, 453, 32), (11, 471, 32)]
+    for row, dimensions in zip(native, expected_dimensions, strict=True):
         ids, dense, tokens, capacity, fingerprint = row
         layout = create_layout(tuple(ids))
         assert (len(ids), dense, tokens) == dimensions
         assert (layout.dense_dim, layout.token_dim, layout.capacity) == (dense, tokens, capacity)
         assert layout.fingerprint == fingerprint
     blocks = load_observation_contract().blocks
-    for name, width in [("combat-state", 76), ("move-timing", 66), ("projectile-threats", 100)]:
+    for name, width in [
+        ("combat-state", 76),
+        ("move-timing", 66),
+        ("projectile-threats", 100),
+        ("hit-and-facing", 18),
+    ]:
         spec = blocks[name]
         assert spec["kind"] == "dense"
         assert len(set(spec["denseFields"])) == len(spec["denseFields"]) == spec["width"] == width

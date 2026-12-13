@@ -5,10 +5,13 @@
 
 import type {
   BattleEvent as EngineEvent,
+  BattleData,
+  BattleStats,
   BattleState,
   PlayerState,
   Side,
 } from '../types/soku.d.ts';
+import type { advanceFrame } from './core/advance-frame.mjs';
 import { MATCH_PHASE } from './constants/common.ts';
 import { getTechDirection } from './queries/index.ts';
 
@@ -33,6 +36,7 @@ export type BattleEvent =
       nextSequenceId: number;
     }
   | { kind: 'hit_landed'; attacker: Side; damage: number; isCounter: boolean }
+  | { kind: 'combo_reset'; attacker: Side }
   | { kind: 'guard_occurred'; defender: Side; isWrongBlock: boolean; spiritCost: number }
   | { kind: 'guard_crushed'; defender: Side }
   | { kind: 'tech_started'; side: Side; direction: TechDirection }
@@ -56,6 +60,27 @@ interface CurrentEventState extends BattleEventState {
 
 const NO_EVENTS: readonly BattleEvent[] = Object.freeze([]);
 const SIDES = [0, 1] as const;
+
+/** 记录一次保留前帧的推进。普通引擎和带分析观察点的引擎共用事件配对逻辑。 */
+export function advanceWithEvents(
+  advance: typeof advanceFrame,
+  previous: BattleState,
+  p1: number,
+  p2: number,
+  data: BattleData,
+  stats?: BattleStats,
+) {
+  const raw: RawBattleEvent[] = [];
+  const state = advance(previous, p1, p2, data, {
+    stats: {
+      event(e) {
+        raw.push(e);
+        stats?.event(e);
+      },
+    },
+  });
+  return { state, events: extractBattleEvents(previous, state, raw) };
+}
 
 /** Pair native counter markers with the next hit for that side in the same frame. */
 export class HitLandedEvents {
@@ -169,6 +194,9 @@ export function extractBattleEvents(
     const { kind, side, amount } = raw;
     const bit = 1 << side;
     switch (kind) {
+      case 'comboReset':
+        (events ??= []).push({ kind: 'combo_reset', attacker: side });
+        break;
       case 'counterHit':
       case 'comboHit': {
         const hit = (hitEvents ??= new HitLandedEvents()).observe(raw);

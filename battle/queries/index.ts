@@ -38,6 +38,8 @@ export { fromEgoWord, toEgoWord } from './input.ts';
 export { recoveryLeft } from './recovery.ts';
 export * from './action-category.ts';
 export * from './combat-state.ts';
+export * from './hit-history.ts';
+export * from './hit-and-facing.ts';
 export * from './move-timing.ts';
 export * from './move-geometry.ts';
 

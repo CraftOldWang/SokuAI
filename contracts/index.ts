@@ -234,6 +234,20 @@ export function modelFingerprints() {
   };
 }
 export type ModelFingerprints = ReturnType<typeof modelFingerprints>;
+
+/** 旧版文件保存的是当时整张注册表的摘要，按历史版本重算，仍严格检查原有字段。 */
+export function assertLegacyObservationFingerprint(received: string) {
+  const contract = loadObservationContract();
+  const blocks = { ...contract.blocks };
+  for (const additions of [
+    ['hit-and-facing'],
+    ['combat-state', 'move-timing', 'projectile-threats'],
+  ]) {
+    for (const id of additions) delete blocks[id];
+    if (received === computeContractFingerprint({ ...contract, blocks })) return;
+  }
+  assertContractCompatible(contract, received);
+}
 export function contractFingerprints() {
   return {
     actionsFingerprint: actionFingerprint(),

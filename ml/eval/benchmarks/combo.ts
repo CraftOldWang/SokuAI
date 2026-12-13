@@ -1,3 +1,5 @@
+import { advanceWithEvents } from '../../../battle/events.ts';
+import { hitHistory } from '../../../battle/queries/index.ts';
 import { exclusionPath as partition } from '../../../scenarios/snapshots/provenance.ts';
 import type { BattleState, Side, BattleData } from '../../../battle/types.ts';
 // 链路六 · 从连段快照运行策略和固定陪练，在 200 帧窗口内统计出圈、伤害和出招分布。
@@ -82,6 +84,7 @@ export function trial(
   };
   if (audit) r.audit = newAudit();
   let reset = false;
+  let hits = hitHistory(state);
   const stats = {
     event(e: import('../../../battle/types.ts').EngineEvent) {
       obs.stats.event(e);
@@ -97,14 +100,23 @@ export function trial(
   try {
     for (let t = 0; t < horizon; t++) {
       globalThis.pressureTap = null;
-      const word = agent.word(state, t),
+      const word = agent.word(state, t, hits),
         defend = dummyWord(state, side ? 0 : 1, t);
       obs.setState(state);
       globalThis.pressureTap = obs.tap;
       const before = history.actions.length;
       // Macro execution caches by frame identity, so each live step needs a new state.
       const player = state.players[side];
-      state = advance(state, side ? defend : word, side ? word : defend, data, { stats });
+      const tick = advanceWithEvents(
+        advance,
+        state,
+        side ? defend : word,
+        side ? word : defend,
+        data,
+        stats,
+      );
+      state = tick.state;
+      hits = hitHistory(state, hits, tick.events);
       if (r.audit) auditStep(r.audit, player, state.players[side]);
       r.frames++;
       if (r.limit < 100) {

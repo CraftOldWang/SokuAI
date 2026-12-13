@@ -18,6 +18,7 @@ import { projectiles } from './blocks/projectiles.ts';
 import { combatState } from './blocks/combat-state.ts';
 import { moveTiming } from './blocks/move-timing.ts';
 import { projectileThreats } from './blocks/projectile-threats.ts';
+import { hitAndFacingBlock } from './blocks/hit-and-facing.ts';
 
 const contract = loadObservationContract();
 const blocks = [
@@ -31,6 +32,7 @@ const blocks = [
   combatState,
   moveTiming,
   projectileThreats,
+  hitAndFacingBlock,
 ];
 export const featureRegistry: ReadonlyMap<string, FeatureBlock> = new Map(
   blocks.map((block) => [block.id, Object.freeze(block)]),
@@ -51,6 +53,7 @@ export const track2CoreBlockIds = Object.freeze([
   'move-timing',
 ]);
 export const track2BlockIds = Object.freeze([...track2CoreBlockIds, 'projectile-threats']);
+export const route2BlockIds = Object.freeze([...track2BlockIds, 'hit-and-facing']);
 /** 按 ids 顺序累计三类偏移，拒绝重复块或未知块，可同时校验预期指纹。 */
 export function createLayout(
   ids: readonly string[] = defaultBlockIds,

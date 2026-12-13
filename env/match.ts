@@ -4,7 +4,7 @@
  */
 
 import { matchFinished } from '../battle/engine.ts';
-import { isFighting } from '../battle/queries/index.ts';
+import { hitHistory, isFighting } from '../battle/queries/index.ts';
 import { deserializeBattleState } from '../battle/state.ts';
 import type { BattleView } from '../battle/view.ts';
 import type { GameRuntime, LocalSimulatorRuntime } from '../battle/runtime.ts';
@@ -49,7 +49,7 @@ export function borrowedFrame(runtime: LocalSimulatorRuntime, view = runtime.get
 }
 
 /** 推进后先向玩家回传原始事件，再按事件和整帧的顺序通知观察器。 */
-export function advanceFrame<B extends BattleView>(
+export function advanceFrame<B extends BattleView & Pick<FrameView, 'hitHistory'>>(
   runtime: GameRuntime,
   before: B,
   inputs: FrameStep['inputs'],
@@ -58,8 +58,11 @@ export function advanceFrame<B extends BattleView>(
   metrics?: MetricSink,
   readView: (view: BattleView) => FrameView = (view) => frameView(runtime, view),
 ) {
+  // 首帧先取标量，借用的 state 会在 step 期间被原地改写。
+  const history = before.hitHistory ?? hitHistory(readView(before).state);
   const result = runtime.step(...inputs);
-  const after = readView(result.view);
+  const next = readView(result.view);
+  const after = { ...next, hitHistory: hitHistory(next.state, history, result.events) };
   const frame = { before, after, inputs, events: result.events };
   for (const e of result.engineEvents ?? []) for (const agent of agents) agent.event?.(e);
   for (const e of result.events) for (const observer of observers) observer.onEvent?.(e, frame);

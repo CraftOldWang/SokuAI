@@ -17,6 +17,7 @@ import {
   defaultBlockIds,
   track2CoreBlockIds,
   track2BlockIds,
+  route2BlockIds,
 } from '../../features/index.ts';
 import { buildFrozenOpponent, buildOpponent } from '../../env/opponents.ts';
 import { checkHello, decodePacket, encodePacket, makeHello } from '../../env/workers/protocol.ts';
@@ -59,10 +60,10 @@ function modelIdentity(source: ModelSource): string {
   });
 }
 
-test('7, 9 and 10 block actors have PyTorch and Node parity', async (t) => {
+test('7, 9, 10 and 11 block actors have PyTorch and Node parity', async (t) => {
   const folder = await mkdtemp(join(tmpdir(), 'actor-layout-parity-'));
   t.after(() => rm(folder, { recursive: true, force: true }));
-  const layouts = [defaultBlockIds, track2CoreBlockIds, track2BlockIds];
+  const layouts = [defaultBlockIds, track2CoreBlockIds, track2BlockIds, route2BlockIds];
   execFileSync('python', [
     '-c',
     [
@@ -180,7 +181,7 @@ test('7, 9 and 10 block actors have PyTorch and Node parity', async (t) => {
           return doc;
         };
         const {loadMacroModel} = await import('./agents/neural/loader.ts');
-        for (const blocks of ['7', '10']) {
+        for (const blocks of ['7', '10', '11']) {
           for (const name of ['actor.json', 'with-registry-digest.json']) {
             const load = () => loadMacroModel(join(folder, blocks, name));
             if (mutation === 'unused') await assert.doesNotReject(load);
@@ -220,18 +221,27 @@ test('frozen opponents accept the Youmu v4 schema and reject unknown schemas', a
   await assert.rejects(buildFrozenOpponent(path), /Unsupported frozen macro schema/);
 });
 
-const v43 = 'models/youmu_ppo_macro_v4_3_final.json';
-test('v4.3 frozen opponent steps a live match', { skip: !existsSync(v43) }, async () => {
-  const { opponent, charId } = await buildFrozenOpponent(v43);
-  assert.equal(charId, 5);
-  const data = await loadMatchData();
-  const runtime = new LocalSimulatorRuntime(startMatch(data), data);
-  opponent.reset({ side: 0, seed: 7, charId, data });
-  for (let i = 0; i < 12; i++) {
-    const word = opponent.step({ ...runtime.getView(), state: runtime.getFrameState() });
-    runtime.step(word, 0);
-  }
-});
+for (const file of [
+  'models/youmu_ppo_macro_v4_3_final.json',
+  'models/youmu_ppo_macro_v5_1_final.json',
+  'models/youmu_ppo_macro_v5_3_final.json',
+]) {
+  test(
+    `legacy frozen opponent steps a live match from ${file}`,
+    { skip: !existsSync(file) },
+    async () => {
+      const { opponent, charId } = await buildFrozenOpponent(file);
+      assert.equal(charId, 5);
+      const data = await loadMatchData();
+      const runtime = new LocalSimulatorRuntime(startMatch(data), data);
+      opponent.reset({ side: 0, seed: 7, charId, data });
+      for (let i = 0; i < 12; i++) {
+        const word = opponent.step({ ...runtime.getView(), state: runtime.getFrameState() });
+        runtime.step(word, 0);
+      }
+    },
+  );
+}
 
 test('loads v5.3 and all five v3.4 frozen opponents', async () => {
   const models = [

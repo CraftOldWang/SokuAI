@@ -1,3 +1,5 @@
+import { advanceWithEvents } from '../../../battle/events.ts';
+import { hitHistory } from '../../../battle/queries/index.ts';
 import type { BattleData, Side } from '../../../battle/types.ts';
 // 链路六 · 在留出快照中用不同防守脚本检验妖梦策略，输出压制指标和人类参照报告。
 import { inferenceModelPath } from '../model-paths.ts';
@@ -40,6 +42,7 @@ export function trial(
     a = obs.sides[side],
     d = obs.sides[1 - side];
   const agent = makeAgent(policy, data, side);
+  let hits = hitHistory(state);
   const audit = newAudit();
   const j6A: { frame: number; height: number; speedY: number; from: number }[] = [];
   let uncoveredStart = false,
@@ -102,13 +105,22 @@ export function trial(
       if (script === 'BE' && !escape) defend = (beBack ? back : 2) | (t % 2 === 0 ? 128 : 0);
       // Rollout masks may clone a one-tick branch. Observe the scored step only.
       globalThis.pressureTap = null;
-      const word = agent.word(state, t);
+      const word = agent.word(state, t, hits);
       globalThis.pressureTap = obs.tap;
       obs.setState(state);
       const before = persistentMyon(state, side)?.sequenceId,
         covered = coverShots(state, side).length > 0;
       const actionCount = a.actions.length;
-      state = advance(state, side ? defend : word, side ? word : defend, data, { stats });
+      const tick = advanceWithEvents(
+        advance,
+        state,
+        side ? defend : word,
+        side ? word : defend,
+        data,
+        stats,
+      );
+      state = tick.state;
+      hits = hitHistory(state, hits, tick.events);
       const now = state.players[side];
       const charged = audit.charged[304];
       auditStep(audit, p, state.players[side]);

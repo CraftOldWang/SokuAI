@@ -46,10 +46,16 @@ def cli(algorithm: str, out: Path, *options: str, variant: str = "v1") -> list[s
     ]
 
 
-def test_two_persistent_workers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("route2", [False, True], ids=["compact", "route2"])
+def test_two_persistent_workers(tmp_path: Path, route2: bool) -> None:
     """验证常驻进程按新版协议返回两路战斗帧。"""
     assert PROTOCOL.schemaVersion == 6
-    layout = create_layout(("self", "actions", "projectiles"))
+    ids = (
+        load_recipe(Path("ml/train/recipes/youmu_bc_route2.json")).blockIds
+        if route2
+        else ("self", "actions", "projectiles")
+    )
+    layout = create_layout(ids)
     path = tmp_path / "对手.json"
     export_weights(Policy(StateEncoder(layout.block_ids, 8)), path)
     with SubprocessWorkerPool(
@@ -66,6 +72,9 @@ def test_two_persistent_workers(tmp_path: Path) -> None:
             obs = client.reset({7: EpisodeSpec(i, "lua", "easy"), 8: EpisodeSpec(10, "scripted")})
             first = obs[7]
             assert first.round_start and not first.forced and len(first.validity) == 16
+            assert len(first.dense) == layout.dense_dim and len(first.tokens) == layout.token_dim
+            if route2:
+                assert first.dense[-18:] == (0.0,) * 16 + (-1.0, 0.0)
             assert len(first.macro_mask) == len(first.delay_mask) == 55
             assert set(first.macro_mask) == {0, 1}
             assert first.macro_mask[1] and first.delay_mask[1] & 1
@@ -84,6 +93,10 @@ def test_two_persistent_workers(tmp_path: Path) -> None:
                 assert r.truncated and r.final_obs and r.observation.round_start
                 assert not r.final_obs.round_start
                 assert len(r.observation.macro_mask) == 55
+                if route2:
+                    features = r.final_obs.dense[-18:]
+                    assert all(value in (0.0, 1.0) for value in (*features[:16], features[17]))
+                    assert -1 <= features[16] <= 1
             stats = pool.clients[i].telemetry
             assert stats and stats.episodes_completed == 2 and stats.sim_ms > 0
             assert stats.fighting_frames == 2
@@ -343,6 +356,16 @@ def test_track2_separate_critic_cli(tmp_path: Path) -> None:
 
 def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
     torch.manual_seed(17)
+    route2 = load_recipe(Path("ml/train/recipes/youmu_bc_route2.json"))
+    blocks = (
+        "self",
+        "actions",
+        "projectiles",
+        "environment",
+        "myon",
+        "cards",
+        *route2.blockIds[6:],
+    )
     actor = tmp_path / "input.json"
     export_weights(Policy(StateEncoder(starter("bc").blockIds, 8)), actor)
     root, dataset, out = tmp_path / "replays", tmp_path / "dataset", tmp_path / "bc"
@@ -383,7 +406,7 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
             "--schema",
             "v2",
             "--blocks",
-            "self,actions,projectiles,environment,myon,cards,macro-context",
+            ",".join(blocks),
         ],
         capture_output=True,
         timeout=45,
@@ -394,11 +417,15 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
     health = json.loads((dataset / "health.json").read_text())
     assert not health["passed"] and health["checks"]["unexpected_constant_columns"]["value"]
     assert health["invalid_token_count"] == health["raw_nonfinite_before_sanitization"] == 0
-    all_rows = BCDataset.load(dataset)
+    all_rows = BCDataset.load(dataset, block_ids=route2.blockIds)
     train = BCDataset.load(dataset, split="train", block_ids=starter("bc").blockIds)
     val = BCDataset.load(dataset, split="val")
     assert len(all_rows) == len(train) + len(val)
     assert train.weights.sum() and val.weights.sum()
+    route2_layout = create_layout(route2.blockIds)
+    assert all_rows.dense.shape[1] == route2_layout.dense_dim + route2_layout.capacity
+    new_features = all_rows.dense[:, route2_layout.dense_dim - 18 : route2_layout.dense_dim]
+    assert torch.isfinite(new_features).all() and new_features.abs().max() <= 1
     layout = create_layout(starter("bc").blockIds)
     assert train.dense.shape[1] == layout.dense_dim + layout.capacity
     assert train.tokens.shape[1] == layout.token_dim

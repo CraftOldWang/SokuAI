@@ -18,6 +18,7 @@ import { checkImports } from '../helpers/phase2-imports.ts';
 import { recurrentFixture, matrix } from '../helpers/policy-fixtures.mjs';
 import { createAgent, decodeModel, loadModel } from '../../agents/neural/policy.ts';
 import { JsMacroBackend } from '../../agents/neural/backend.ts';
+import { verifyModelContracts } from '../../agents/neural/checkpoint.ts';
 
 const data = await loadMatchData();
 const layout = createLayout(['self', 'actions']);
@@ -117,6 +118,17 @@ test('交错权重与逐行点积逐位一致，覆盖尾行和重复推理', as
     const packed = interleaveRows(weights, rows);
     assert.deepEqual(linearInterleaved(x, packed, bias), expected);
     assert.deepEqual(linearInterleaved(x, packed, bias, new Float32Array(rows)), expected);
+  }
+});
+
+test('pre-schema-2 registry digests survive appended blocks', () => {
+  for (const observationFingerprint of [
+    '7a938aa2babd9da72de6d7cd2c7bd2452a5b11ee92b6c5f333b47c2072ef8b80',
+    'ecce9dcb6bcd7a279d702c5314a35bc3fb995e9169cf9386843fbcad5d98d56f',
+  ]) {
+    const fingerprints = { ...modelFingerprints(), observationFingerprint };
+    verifyModelContracts(fingerprints);
+    decodeMacroModel({ ...model(), fingerprints });
   }
 });
 

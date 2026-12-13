@@ -5,6 +5,7 @@
 
 import type { BattleData, BattleState, InputWord, Side, EngineEvent } from '../battle/types.ts';
 import type { BattleView } from '../battle/view.ts';
+import type { HitHistorySnapshot } from '../battle/queries/index.ts';
 
 /** 同一帧可同时按下的方向和按钮，按位组合。 */
 export type InputMask = InputWord;
@@ -19,6 +20,7 @@ export interface AgentContext {
 /** 在稳定视图上附带规划和 Lua 所需的完整状态，按只读方式使用。 */
 export interface FrameView extends BattleView {
   readonly state: BattleState;
+  readonly hitHistory?: HitHistorySnapshot;
 }
 /** 每个实例控制一方，由环境负责开局、逐帧询问和事件回传。 */
 export interface FrameAgent {

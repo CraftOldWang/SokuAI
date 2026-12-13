@@ -9,10 +9,11 @@ from ml.networks.serialization import metadata, normalization, restore_model
 
 P7_BLOCKS = ("self", "environment", "actions", "cards", "projectiles", "myon", "macro-context")
 TRACK2_BLOCKS = (*P7_BLOCKS, "combat-state", "move-timing", "projectile-threats")
+ROUTE2_BLOCKS = (*TRACK2_BLOCKS, "hit-and-facing")
 OUTPUT = Path(__file__).resolve().parents[2] / "output"
 
 
-@pytest.mark.parametrize("block_ids", [P7_BLOCKS, TRACK2_BLOCKS])
+@pytest.mark.parametrize("block_ids", [P7_BLOCKS, TRACK2_BLOCKS, ROUTE2_BLOCKS])
 def test_checkpoint_uses_selected_block_specs(
     block_ids: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:

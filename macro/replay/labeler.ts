@@ -7,6 +7,8 @@ import type { BattleState, BattleData, PlayerState, Side, PlayerHand } from '../
 import type { MacroExecutor, MacroMasks } from '../../contracts/index.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import { advance } from '../../battle/forecast/index.ts';
+import { advanceWithEvents, type BattleEvent } from '../../battle/events.ts';
+import { hitHistory } from '../../battle/queries/index.ts';
 import { toEgoWord } from '../../battle/queries/input.ts';
 import { DELAY_BUCKETS, isAttackMacro, isBasicHold } from '../vocabulary.ts';
 
@@ -171,7 +173,12 @@ export function tapeFor(
   actionable: boolean,
   options: LabelOptions,
 ) {
-  const records: { state: BattleState; event: ReplayEvent | null }[] = [{ state, event: null }];
+  const records: {
+    state: BattleState;
+    event: ReplayEvent | null;
+    events: readonly BattleEvent[];
+  }[] = [{ state, event: null, events: [] }];
+  let history = hitHistory(state);
   const round = state.currentRound;
   const end = (s: BattleState) =>
     s.matchState !== fighting || s.inputIndex >= replay.frameCount || s.currentRound !== round;
@@ -181,13 +188,38 @@ export function tapeFor(
       const prev = records.at(-1)!.state;
       if (end(prev)) return null;
       const i = prev.inputIndex;
-      const next = advance(prev, input[0][i], input[1][i], data, {});
+      const { state: next, events } = advanceWithEvents(
+        advance,
+        prev,
+        input[0][i],
+        input[1][i],
+        data,
+      );
       const event = options.labelEvent(prev.players[side], next.players[side]);
-      records.push({ state: next, event });
+      records.push({ state: next, event, events });
     }
     return records[index];
   }
-  return { get, end, input, options, consume: (count: number) => records.splice(0, count) };
+  // get() 可以前瞻。只有游标走过的真实输入才能改变观测，包括宏内部的强制帧。
+  function consume(count: number) {
+    if (!Number.isSafeInteger(count) || count < 0 || !get(count))
+      throw RangeError('Invalid replay span');
+    for (let i = 1; i <= count; i++) {
+      const { state, events } = records[i];
+      history = hitHistory(state, history, events);
+    }
+    records.splice(0, count);
+  }
+  return {
+    get,
+    end,
+    input,
+    options,
+    consume,
+    get hitHistory() {
+      return history;
+    },
+  };
 }
 
 function holdChoices(state: BattleState, side: Side, ownWord: number) {

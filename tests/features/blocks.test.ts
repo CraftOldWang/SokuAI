@@ -11,6 +11,7 @@ import {
   defaultBlockIds,
   track2CoreBlockIds,
   track2BlockIds,
+  route2BlockIds,
   featureRegistry,
   FeatureWriter,
   allocateObservation,
@@ -18,7 +19,11 @@ import {
 import { checkImports } from '../helpers/phase2-imports.ts';
 test('ablations remove dense values, tokens and slots and change the fingerprint', () => {
   const full = createLayout();
-  assert.equal(featureRegistry.size, 10);
+  assert.equal(featureRegistry.size, 11);
+  assert.equal(
+    createLayout(track2BlockIds).fingerprint,
+    'f42dc321376c591456cfbfadabdbe597f80caaeab2ea1b4cf1a73b866f60aa9b',
+  );
   assert.equal(defaultBlockIds.length, 7);
   assert.equal(
     full.fingerprint,
@@ -161,7 +166,7 @@ test('cards ablation removes card IDs but combat-state retains hand counts and o
   assert.equal(new FeatureWriter(createLayout(['cards'])).write(input).dense[6], Math.fround(0.2));
 });
 
-test('the 9- and 10-block writers append bounded values without changing the legacy prefix', async () => {
+test('extended writers append bounded values without changing the legacy prefix', async () => {
   const data = await loadMatchData(5, 2);
   const state = startMatch(data, 5, 7, 14, 2);
   state.players[0].actionId = 300;
@@ -171,6 +176,7 @@ test('the 9- and 10-block writers append bounded values without changing the leg
   for (const [ids, count, width] of [
     [track2CoreBlockIds, 9, 353],
     [track2BlockIds, 10, 453],
+    [route2BlockIds, 11, 471],
   ] as const) {
     const layout = createLayout(ids);
     assert.deepEqual(

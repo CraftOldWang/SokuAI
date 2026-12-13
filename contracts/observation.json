@@ -316,6 +316,31 @@
         "friendlyCluster1.maxDurability",
         "friendlyCluster1.priority"
       ]
+    },
+    "hit-and-facing": {
+      "kind": "dense",
+      "dtype": "float32",
+      "width": 18,
+      "denseFields": [
+        "self.lastHitWasCounter",
+        "self.comboStartedOnCounter",
+        "opp.lastHitWasCounter",
+        "opp.comboStartedOnCounter",
+        "opp.wallBouncePending",
+        "opp.wallBounceActive",
+        "opp.groundBouncePending",
+        "opp.groundBounceActive",
+        "opp.knockdownActive",
+        "opp.airTechAvailable",
+        "self.isOpponentBehind",
+        "self.crossedDuringAirMove",
+        "self.airDashTurnPending",
+        "self.flightTurnOnRelease",
+        "self.flightReleaseReady",
+        "self.airTurnAvailableNextTick",
+        "self.framesUntilTurnWindow",
+        "opp.reactionKnown"
+      ]
     }
   }
 }

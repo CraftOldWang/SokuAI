@@ -27,7 +27,8 @@ import {
   GENERIC_MACRO_ENV_DIM,
 } from '../../features/frame.ts';
 import {
-  modelFingerprints,
+  actionFingerprint,
+  assertLegacyObservationFingerprint,
   assertContractCompatible,
   type ModelFingerprints,
 } from '../../contracts/index.ts';
@@ -35,11 +36,11 @@ import {
 import { layerNorm, siluInPlace, erf, gruStep } from './kernels.ts';
 
 export function verifyModelContracts(peer: ModelFingerprints) {
-  const expected = modelFingerprints();
-  for (const key of Object.keys(expected) as (keyof ModelFingerprints)[]) {
+  for (const key of ['actionsFingerprint', 'observationFingerprint'] as const) {
     if (typeof peer?.[key] !== 'string') throw Error('Missing contract fingerprint ' + key);
-    assertContractCompatible(expected[key], peer[key]);
   }
+  assertContractCompatible(actionFingerprint(), peer.actionsFingerprint);
+  assertLegacyObservationFingerprint(peer.observationFingerprint);
 }
 function linearFlat(
   x: ArrayLike<number>,

@@ -8,7 +8,7 @@ import {
   computeContractFingerprint,
   assertContractCompatible,
   actionFingerprint,
-  modelFingerprints,
+  assertLegacyObservationFingerprint,
   type ModelFingerprints,
 } from '../../contracts/index.ts';
 import { createLayout, type FeatureLayout } from '../../features/index.ts';
@@ -84,7 +84,7 @@ export function decodeMacroModel(source: ModelSource) {
   assertContractCompatible(actionFingerprint(), actionsFingerprint);
   if (source.schemaVersion !== 2) {
     if (typeof observationFingerprint !== 'string') throw Error('Missing contract fingerprint');
-    assertContractCompatible(modelFingerprints().observationFingerprint, observationFingerprint);
+    assertLegacyObservationFingerprint(observationFingerprint);
   } else if (
     observationFingerprint !== undefined &&
     (typeof observationFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(observationFingerprint))

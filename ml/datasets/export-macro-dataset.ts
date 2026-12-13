@@ -499,6 +499,7 @@ async function worker(
             side,
             data,
             cancelContactAge: maskOptions.cancelContactAge,
+            hitHistory: tape.hitHistory,
           });
           dense.set(obs.dense);
           summary.rawNonfiniteBeforeSanitization += rawNonfiniteCount() - before;

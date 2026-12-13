@@ -4,6 +4,7 @@
  */
 
 import { createBattleView } from '../../battle/view.ts';
+import type { HitHistorySnapshot } from '../../battle/queries/index.ts';
 import type { BattleData, BattleState, Side } from '../../battle/types.ts';
 import { MACRO_COUNT, DELAY_COUNT } from '../../macro/vocabulary.ts';
 import { decodeMacroModel, type ModelSource } from './loader.ts';
@@ -43,12 +44,12 @@ export function recipeDriver(source: ModelSource, options: Options) {
     buttons6: 0,
     selfAction: 0,
     /** 把当前状态交给神经玩家，保留本步决策统计并返回按键。 */
-    word(state: BattleState) {
+    word(state: BattleState, _frame?: number, hitHistory?: HitHistorySnapshot) {
       if (state === current) return word;
       current = state;
       const p = state.players[side];
       driver.selfAction = p.actionId;
-      word = agent.step({ ...createBattleView(state), state });
+      word = agent.step({ ...createBattleView(state), state, hitHistory });
       Object.assign(driver, encodeEgoAction(word, p.direction));
       return word;
     },

@@ -106,12 +106,13 @@ export class MacroController {
     };
   }
   /** 复制三组特征数组，保留结果时不会被下一帧写入覆盖。 */
-  observation({ state }: FrameView) {
+  observation({ state, hitHistory }: FrameView) {
     const { side, data } = this.#context;
     const { dense, tokens, validityMask } = this.#writer.write({
       state,
       side,
       data,
+      hitHistory,
       cancelContactAge: this.#clock(state, side),
     });
     return { dense: dense.slice(), tokens: tokens.slice(), validityMask: validityMask.slice() };

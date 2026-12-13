@@ -1,3 +1,5 @@
+import { advanceWithEvents } from '../../../battle/events.ts';
+import { hitHistory } from '../../../battle/queries/index.ts';
 import type { BattleData, PlayerState } from '../../../battle/types.ts';
 // 链路五 · 从受身快照运行模型与脚本对手，按首次受身后的响应和伤害生成专项报告。
 import { inferenceModelPath } from '../model-paths.ts';
@@ -44,6 +46,7 @@ export function trial(
   const defend = techDefense({ rng: makeRng(record.frame + 7), response, forward });
   const obs = techObserver([side]);
   const anchor = state.frame;
+  let hits = hitHistory(state);
   // 受身前已被续段打中的机会也纳入总试验数，计算均伤时保留零值。
   let denied = false;
   const stats = {
@@ -61,11 +64,13 @@ export function trial(
       state.players.every((p: PlayerState) => p.hp > 0)
     ) {
       globalThis.pressureTap = null;
-      const a = agent.word(state, state.frame - anchor),
+      const a = agent.word(state, state.frame - anchor, hits),
         b = defend(state, side ? 0 : 1);
       obs.setState(state);
       globalThis.pressureTap = obs.tap;
-      state = advance(state, side ? b : a, side ? a : b, data, { stats });
+      const tick = advanceWithEvents(advance, state, side ? b : a, side ? a : b, data, stats);
+      state = tick.state;
+      hits = hitHistory(state, hits, tick.events);
       obs.finalizeFrame(state);
       if (obs.rows[0]?.frames === 45) break;
       // A second combo can lead to another tech. Only score the anchored opportunity.

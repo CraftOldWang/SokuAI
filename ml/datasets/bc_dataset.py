@@ -204,6 +204,12 @@ class BCDataset:
         layout = create_layout(tuple(meta["blockIds"]))
         if meta["layoutFingerprint"] != layout.fingerprint or meta["macroCount"] != MACROS:
             raise ValueError("Incompatible BC layout")
+        requested = layout if block_ids is None else create_layout(tuple(block_ids))
+        missing = [key for key in requested.block_ids if key not in layout.block_ids]
+        if missing:
+            raise ValueError(
+                "Missing dataset blocks, re-export with --blocks: " + ", ".join(missing)
+            )
         n = int(meta["totalMacroSteps"])
 
         if n < 1 or split not in ("all", "train", "val"):
@@ -240,10 +246,7 @@ class BCDataset:
         weight[1:][repeat] *= repeat_weight
         dense = column("dense.f32", torch.float32, layout.dense_dim + layout.capacity)
         tokens = column("tokens.i32", torch.int32, layout.token_dim)
-        requested = layout if block_ids is None else create_layout(tuple(block_ids))
         if requested != layout:
-            if not set(requested.block_ids).issubset(layout.block_ids):
-                raise ValueError("Missing dataset blocks, re-export with --blocks")
             offsets: dict[str, tuple[list[int], list[int], list[int]]] = {}
             d, t, m = 0, 0, layout.dense_dim
             for key, (dw, tw, slots) in zip(layout.block_ids, layout.entries):

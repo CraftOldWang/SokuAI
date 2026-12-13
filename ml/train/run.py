@@ -17,7 +17,7 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
-from ml.networks import Policy, StateEncoder, export_weights, save_checkpoint
+from ml.networks import Policy, StateEncoder, create_layout, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
 
@@ -141,7 +141,7 @@ class TrainingRun:
         )
         enc = self.model.encoder
         if (
-            enc.layout.block_ids != recipe.blockIds
+            (model is not None and enc.layout != create_layout(recipe.blockIds))
             or enc.semantics != recipe.recurrentSemantics
             or enc.hidden_dim != recipe.hiddenDim
             or self.model.critic_mode != recipe.criticMode

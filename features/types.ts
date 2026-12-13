@@ -4,6 +4,7 @@
  */
 
 import type { BattleState, BattleData, Side } from '../battle/types.ts';
+import type { HitHistorySnapshot } from '../battle/queries/index.ts';
 
 /** 本方席位决定观察视角，另可传入距离可取消接触的帧数。 */
 export interface ObservationInput {
@@ -11,6 +12,8 @@ export interface ObservationInput {
   side: Side;
   data: BattleData;
   cancelContactAge?: number;
+  /** 截至当前帧的命中和跨身历史。单帧查询可省略。 */
+  hitHistory?: HitHistorySnapshot;
 }
 /** 连续值、类别编号和物件槽有效位分别存储，避免混用数值类型。 */
 export interface FeatureBuffers {

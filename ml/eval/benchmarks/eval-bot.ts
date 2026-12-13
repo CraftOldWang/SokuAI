@@ -1,3 +1,5 @@
+import { advanceWithEvents } from '../../../battle/events.ts';
+import { hitHistory } from '../../../battle/queries/index.ts';
 // 链路 3｜评测模型对 Lua 或另一模型的表现，按对局记录结果并输出 JSON 汇总。
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve } from 'node:path';
@@ -350,6 +352,7 @@ export async function main(argv = process.argv.slice(2)) {
         : await loadYoumuDriver(data, { seed, difficulty: args.difficulty, side: 1 });
 
     const economy = spiritObserver([0]);
+    let hits = hitHistory(state);
     const matchActions = new Set<number>();
     const matchEntries: Record<string, any> = {};
     let frames = 0;
@@ -357,15 +360,17 @@ export async function main(argv = process.argv.slice(2)) {
     let twoCTo623C = 0;
     let twoCToJump = 0;
     while (state.matchState === fighting && frames < args.maxFrames) {
-      const p1Word = p1.word(state, frames);
-      const p2Word = oppPolicy ? p2.word(state, frames) : p2.word(state);
+      const p1Word = p1.word(state, frames, hits);
+      const p2Word = oppPolicy ? p2.word(state, frames, hits) : p2.word(state);
       matchActions.add(p1.selfAction);
       totalActions.add(p1.selfAction);
       for (let b = 0; b < 6; b++) btnHist[b] += (p1.buttons6 >> b) & 1;
       dirHist[p1.dir9] += 1;
 
       economy.before(state);
-      state = advance(state, p1Word, p2Word, data, { stats: economy });
+      const tick = advanceWithEvents(advance, state, p1Word, p2Word, data, economy);
+      state = tick.state;
+      hits = hitHistory(state, hits, tick.events);
       economy.after(state);
       const nextAction = state.players[0].actionId;
       if (combatStats && nextAction !== p1.selfAction) {
