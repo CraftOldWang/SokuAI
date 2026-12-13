@@ -10,7 +10,10 @@ import { registerHooks } from 'node:module';
 declare global {
   var pressureTap:
     | Partial<
-        Record<'action' | 'dispatch' | 'sequence' | 'block' | 'spawn', (...args: never[]) => void>
+        Record<
+          'action' | 'dispatch' | 'sequence' | 'block' | 'spawn' | 'airTech',
+          (...args: never[]) => void
+        >
       >
     | null
     | undefined;
@@ -26,6 +29,7 @@ const taps: readonly [string, string][] = [
     'const result = pressureBlock(n,i,t,a,c); if(result) globalThis.pressureTap?.block(n,t,a); return result; }\nfunction pressureBlock(n,i,t,a,c){',
   ],
   ['    Y(n, P, c.actionId),', 'globalThis.pressureTap?.spawn(n,P,p),'],
+  ['function Xqi(n, i) {', 'globalThis.pressureTap?.airTech?.(n,i);'],
 ];
 
 const core = new URL('./core/', import.meta.url).href;

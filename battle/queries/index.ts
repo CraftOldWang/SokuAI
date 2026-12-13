@@ -379,4 +379,4 @@ export function moveSequences(data: MoveData, character: CharacterId, action: nu
   return group.kind === 'ok' ? group.sequences : undefined;
 }
 
-export { inAirTech, techCandidate } from './tech.ts';
+export { inAirTech, isAirTechAvailable, techCandidate } from './tech.ts';

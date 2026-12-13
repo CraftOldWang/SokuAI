@@ -29,7 +29,8 @@
         ['border_escapes', 'BE'],
         ['unsafe_623c', '危险 623C'],
         ['mid_whiff_pct', '中距离挥空', 'percent'],
-        ['passive_pct', '被动', 'percent'],
+        ['passive_input_pct', '被动输入', 'percent'],
+        ['passive_pct', '被动决策', 'percent'],
       ],
     ],
   ];
@@ -38,12 +39,35 @@
   const head = document.getElementById('compare-columns');
   const body = document.getElementById('compare-rows');
   const embedded = document.getElementById('compare-data');
+  const comboPanel = document.getElementById('compare-combos');
+  const comboRun = document.getElementById('compare-combo-run');
+  const comboSampled = document.getElementById('compare-combo-sampled');
+  const comboCoverage = document.getElementById('compare-combo-coverage');
+  const comboHead = document.getElementById('compare-combo-columns');
+  const comboBody = document.getElementById('compare-combo-rows');
   const deltaNumber = new Intl.NumberFormat('en-US', {
     signDisplay: 'exceptZero',
     maximumFractionDigits: 2,
   });
   const counts = new Intl.NumberFormat('en-US');
+  const comboNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
   const compareLabels = new Intl.Collator(undefined, { numeric: true });
+  const comboMetrics = [
+    ['limit100Rate', '满 Limit', true],
+    ['forcedKnockdownRate', '强制倒地', true],
+    ['observedKnockdownRate', '实际倒地', true],
+    ['oneHitRate', '单击', true],
+    ['dropRate', '掉连', true],
+    ['meanDamage', '平均伤害'],
+    ['meanHits', '平均命中数'],
+  ];
+  const bucketLabels = {
+    light: '轻攻击', air: '空中', dash: '冲刺', dp623c: '623C', projectile_other: '弹幕 / 其他',
+    corner: '版边', near_corner: '近版边', midscreen: '版中',
+    ground: '地面', normal: '普通', ch: '康',
+  };
+  let comboRows = new Map();
+  let comboSnapshot;
 
   function add(parent, name, label, className) {
     const node = document.createElement(name);
@@ -105,6 +129,11 @@
     const value = compareValue(metric, kind);
     const reference = compareValue(anchor?.metrics?.[key], kind);
     if (kind === 'match' && value !== null) lines.push('胜率 ' + String(value) + '%');
+    if (key === 'passive_input_pct' && row.passive_input_gate) {
+      const gate = row.passive_input_gate;
+      lines.push('v' + gate.version + ' · ' + gate.operator + ' ' + gate.threshold + '% · ' + gate.status);
+      if (gate.exact) lines.push('准确百分比 ' + gate.exact + '%');
+    }
     if (row !== anchor && Number.isFinite(value) && Number.isFinite(reference)) {
       const delta = value - reference;
       const unit = kind === 'match' || kind === 'percent' ? ' pp' : '';
@@ -118,7 +147,8 @@
   function addGates(tr, row) {
     const cell = add(tr, 'td');
     const gateStatus = row.gate_status ?? 'PENDING';
-    const badge = add(cell, 'span', gateStatus, 'compare-badge');
+    const version = row.gate_version ? ' · v' + row.gate_version : '';
+    const badge = add(cell, 'span', gateStatus + version, 'compare-badge');
     badge.dataset.status = gateStatus;
     if (row.gates_required) {
       badge.append(' · ' + row.gates_met + '/' + row.gates_required);
@@ -134,7 +164,106 @@
       const threshold = gate.operator + ' ' + String(gate.threshold) + unit;
       lines.push(gate.label + ' ' + actual + ratio + ' · ' + threshold + ' · ' + gate.status);
     }
+    const recorded = row.recorded_gate_summary;
+    if (recorded?.status && recorded.version !== row.gate_version) {
+      const result = recorded.required ? ' · ' + recorded.met + '/' + recorded.required : '';
+      lines.push('历史 v' + recorded.version + ' · ' + recorded.status + result);
+    }
     tooltipFor(cell, row, 'gates', lines);
+  }
+
+  function buildComboHead() {
+    const tr = add(comboHead, 'tr');
+    const headings = ['起手 · 位置 · 高度 · 康', '样本数', '截断数', ...comboMetrics.map(([, label]) => label)];
+    headings.forEach((label, index) => {
+      const th = add(tr, 'th', label, index === 0 ? 'compare-label' : '');
+      th.scope = 'col';
+      if (index) add(th, 'span', index < 3 ? 'AI / 真人' : 'AI / 真人 / Δ', 'compare-delta');
+    });
+  }
+
+  function comboValue(value, rate, delta = false) {
+    if (!Number.isFinite(value)) return '—';
+    const formatter = delta ? deltaNumber : comboNumber;
+    return formatter.format(rate ? value * 100 : value) + (rate ? (delta ? ' pp' : '%') : '');
+  }
+
+  function addComboRow(parent, row, key, label, values, composite = false) {
+    const tr = add(parent, 'tr', undefined, composite ? 'compare-composite' : '');
+    add(tr, 'th', label, 'compare-label').scope = 'row';
+    for (const count of ['n', 'censored']) {
+      add(tr, 'td', [values?.ai?.[count], values?.human?.[count]].map((v) => comboValue(v, false)).join(' / '));
+    }
+    for (const [metric, heading, rate] of comboMetrics) {
+      const ai = comboValue(values?.ai?.[metric], rate);
+      const human = comboValue(values?.human?.[metric], rate);
+      const delta = comboValue(values?.delta?.[metric], rate, true);
+      const cell = add(tr, 'td', [ai, human, delta].join(' / '));
+      if (ai === '—' && human === '—') continue;
+      const lines = [label + ' · ' + heading, 'AI ' + ai, '真人 ' + human, 'Δ ' + delta];
+      for (const [name, stats] of [['AI', values?.ai], ['真人', values?.human]]) {
+        const interval = stats?.rateIntervals95?.[metric];
+        if (Array.isArray(interval) && interval.length === 2) {
+          lines.push(name + ' 95% CI ' + interval.map((v) => comboValue(v, true)).join(' – '));
+        }
+      }
+      tooltipFor(cell, row, 'combo-' + key + '-' + metric, lines);
+    }
+  }
+
+  function renderCombo() {
+    const row = comboRows.get(comboRun.value);
+    const comparison = row?.combo_comparison;
+    const snapshot = JSON.stringify([row?.label, comparison, comboSampled.checked]);
+    if (snapshot === comboSnapshot) return;
+    comboSnapshot = snapshot;
+    const hovered = comboBody.querySelector('[aria-describedby="live-tooltip"]');
+    if (hovered) hideLiveTooltip(hovered);
+    const focused = comboBody.contains(document.activeElement) ? document.activeElement.dataset.compareFocus : null;
+    comboBody.replaceChildren();
+    comboCoverage.textContent = '';
+    if (!comparison) return;
+
+    const buckets = Object.entries(comparison.buckets ?? {});
+    const coverage = comparison.coverage;
+    const aiBuckets = coverage?.aiBuckets ?? buckets.filter(([, b]) => (b?.ai?.n ?? 0) > 0).length;
+    const total = coverage?.totalBuckets ?? buckets.length;
+    const coverageParts = ['AI 覆盖 ' + aiBuckets + '/' + total];
+    if (coverage?.humanBuckets > 0) {
+      coverageParts.push('真人覆盖 ' + coverage.humanBuckets + '/' + total);
+      coverageParts.push('重合 ' + coverage.sharedBuckets + '/' + total);
+      coverageParts.push('真人权重覆盖 ' + comboValue(coverage.humanWeightCovered, true));
+    } else coverageParts.push('暂无真人基线');
+    comboCoverage.textContent = coverageParts.join(' · ');
+
+    const fragment = document.createDocumentFragment();
+    if (comparison.composite && coverage?.sharedBuckets > 0) {
+      addComboRow(fragment, row, 'composite', '按真人分布加权', comparison.composite, true);
+    }
+    for (const [key, values] of buckets) {
+      if (!values && comboSampled.checked) continue;
+      const label = key.split('|').map((dimension) => bucketLabels[dimension] ?? dimension).join(' · ');
+      addComboRow(fragment, row, key, label, values);
+    }
+    if (!fragment.childElementCount) {
+      add(add(fragment, 'tr'), 'td', '暂无分桶样本').colSpan = 3 + comboMetrics.length;
+    }
+    comboBody.append(fragment);
+    if (focused) {
+      [...comboBody.querySelectorAll('[data-compare-focus]')]
+        .find((node) => node.dataset.compareFocus === focused)?.focus({ preventScroll: true });
+    }
+  }
+
+  function refreshCombos(rows) {
+    const selected = comboRun.value;
+    const nextRows = rows.filter((row) => row.combo_comparison);
+    comboRows = new Map(nextRows.map((row) => [row.label, row]));
+    comboRun.replaceChildren();
+    nextRows.forEach((row) => { add(comboRun, 'option', row.label).value = row.label; });
+    if (comboRows.has(selected)) comboRun.value = selected;
+    comboPanel.hidden = !nextRows.length;
+    renderCombo();
   }
 
   function render(rows) {
@@ -144,6 +273,7 @@
       body.replaceChildren();
       tableWrap.hidden = true;
       status.textContent = '暂无已生成的 BO3 或教练评测';
+      refreshCombos([]);
       return;
     }
     const ranked = [...rows].sort(
@@ -187,9 +317,13 @@
       );
       replacement?.focus({ preventScroll: true });
     }
+    refreshCombos(ranked);
   }
 
   buildHead();
+  buildComboHead();
+  comboRun.addEventListener('change', renderCombo);
+  comboSampled.addEventListener('change', renderCombo);
   let previous;
   window.refreshComparison = async (signal) => {
     try {

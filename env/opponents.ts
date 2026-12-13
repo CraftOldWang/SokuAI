@@ -31,7 +31,11 @@ export type OpponentSpec =
 async function loadActor(path: string | URL) {
   const source = JSON.parse(await readFile(path, 'utf8'));
   if (!isLegacyMacro(source)) return decodeMacroModel(source);
-  if (!['generic-macro-v3', 'youmu-allchar-macro-v5'].includes(source.macroSchema))
+  if (
+    !['generic-macro-v3', 'youmu-allchar-macro-v4', 'youmu-allchar-macro-v5'].includes(
+      source.macroSchema,
+    )
+  )
     throw Error('Unsupported frozen macro schema');
   const policy = await decodeModel(source);
   return { policy, charId: Number(policy.charId) };

@@ -4,7 +4,44 @@
  */
 
 import { ACTION_RANGE, ACTION_ID } from '../constants/common.ts';
-import type { PlayerState, BattleState, Side } from '../types.ts';
+import {
+  Ca as grounded,
+  W as timeStopOffset,
+  y as readI16,
+  f0 as signedI16,
+} from '../core/game-rules.mjs';
+import type { PlayerState, BattleState, BattleData, Side } from '../types.ts';
+
+const AIR_TECH_DISABLED_POSE = 0x100000;
+
+/** Whether a direction and fresh button could trigger human air tech at input dispatch. */
+export function isAirTechAvailable(
+  context: { state: BattleState; data: BattleData },
+  player: PlayerState,
+): boolean {
+  // GV and Xqi use the defender's hitstop and the other player's timestop.
+  const actionId = signedI16(player.actionId);
+  const opponent = context.state.players[1 - player.id];
+  if (
+    actionId < ACTION_RANGE.HIT_REACTION[0] ||
+    actionId > ACTION_RANGE.HIT_REACTION[1] ||
+    player.positionY <= 0 ||
+    (player.hitstop & 0xffff) !== 0 ||
+    readI16(opponent, timeStopOffset) !== 0 ||
+    signedI16(player.realLimit) >= 100 ||
+    signedI16(player.hp) <= 0 ||
+    grounded(context, player) ||
+    (player.untech & 0xffff) !== 0
+  )
+    return false;
+  const group = context.data.actionSequences(player.characterId, actionId);
+  if (group.kind !== 'ok' || !group.sequences.length) return false;
+  const pose =
+    group.sequences[player.sequenceId % group.sequences.length].poses[
+      signedI16(player.framePoseId ?? player.poseId)
+    ];
+  return pose !== undefined && (pose.flags.value & AIR_TECH_DISABLED_POSE) === 0;
+}
 /** 判断当前动作是否属于这里跟踪的两种空中受身。 */
 export const inAirTech = (p: PlayerState) => p.actionId === 180 || p.actionId === 181;
 /** 筛出空中受击且距可受身最多八帧的存活角色，排除已满限制值的情况。 */

@@ -24,11 +24,15 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=1 p
 | `runtime/policy.test.mjs` | 模型能加载推理，采样遵守掩码，评测能选择牌组并记录结果。 |
 | `eval/benchmarks.test.mjs` | 压制、连段、立回和受身评测正确隔离样本、计分并生成报表。 |
 | `eval/coach.test.mjs` | 教练报告能从回放中识别出招、惩罚和逃脱，并按双方汇总。 |
+| `eval/scorecard.test.ts` | v2 被动输入门槛按原始帧数判定，验证决策频率、混合旧数据和零分母。 |
+| `eval/stratified-combo.test.ts` | 60 桶起手归因、受身机会、倒地与掉连、真人加权差值和覆盖率。 |
 | `training/test_bc.py` | 行为克隆能筛选训练样本、训练模型并导出可用策略。 |
 | `training/test_ppo.py` | 截断估值、分组回报、价值头隔离和奖励核算。 |
 | `training/test_rollout_parity.py` | 权重同步保留进行中对局的隐藏状态，终局后只重置对应环境。 |
 | `training/test_curriculum.py` | 对手与场景采样可复现，两种优化器均能完成训练并生成看板。 |
+| `training/test_snapshot_bag.py`、`training/test_snapshot_sampling.py` | 验证 360 条无放回覆盖、配额和前瞻队列续训、真实工作进程的截断帧与指标。 |
 | `reports/test_dashboard.py` | 看板能从训练记录生成模型、指标和运行状态视图。 |
+| `reports/test_dashboard_live.py` | 看板兼容旧评分卡，正确显示逐帧门槛、连段差值和即时悬停提示。 |
 
 `helpers/` 存放共用的测试数据生成器和独立对照实现；`conftest.py` 配置 Python 测试的导入路径。
 

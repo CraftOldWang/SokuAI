@@ -36,12 +36,15 @@ def online_curriculum(
     rows: list[dict[str, str]] = []
     characters: dict[str, int] = {}
     block_counts: dict[str, int] = {}
+    pool_sha = ""
     if recipe.snapshotPoolPath:
         args.extend(["--snapshots", recipe.snapshotPoolPath, "--source-type", recipe.sourceType])
         if recipe.snapshotPoolSha256:
             args.extend(["--snapshot-sha256", recipe.snapshotPoolSha256])
         if recipe.snapshotCategory:
             args.extend(["--snapshot-category", recipe.snapshotCategory])
+        if recipe.snapshotMaxFrames is not None:
+            args.extend(["--snapshot-max-frames", str(recipe.snapshotMaxFrames)])
     paths = [
         *recipe.frozenOpponents,
         *(k.removeprefix("neural:") for k in recipe.opponentMix if k.endswith(".json")),
@@ -62,9 +65,10 @@ def online_curriculum(
         )
         rows, characters = metadata["rows"], metadata["characters"]
         block_counts = metadata["blockCounts"]
+        pool_sha = metadata["poolSha"]
         if recipe.snapshotPoolPath and not rows:
             raise ValueError("Empty training pool")
-    return BalancedCurriculum(recipe, rows, characters, block_counts), args
+    return BalancedCurriculum(recipe, rows, characters, block_counts, pool_sha=pool_sha), args
 
 
 def train_online(run: TrainingRun, creationflags: int) -> Policy:
@@ -74,6 +78,8 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
     if r.algorithm == "grpo" and count % r.groupSize:
         raise ValueError("workers * envsPerWorker must be divisible by groupSize")
     curriculum, worker_args = online_curriculum(replace(r, seed=r.seed + run.step), creationflags)
+    if run.quota_state is not None:
+        curriculum.restore_quota(run.quota_state)
     actor = run.writer.run_dir / "actor.json"
     if "selfplay" in r.opponentMix and not r.frozenOpponents:
         export_weights(run.model, actor)
@@ -108,6 +114,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
         batch.metrics.update(metrics)
         for key, value in metrics.items():
             run.sink.observe("rollout." + key, value)
+        run.quota_state = curriculum.quota_state_dict()
         return batch
 
     with SubprocessWorkerPool(
@@ -125,7 +132,10 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
             lookahead = None
             assignment = None
             if r.lookaheadBlockSize:
-                lookahead = LookaheadSchedule(r, curriculum, run.lookahead_state)
+                state = run.lookahead_state
+                if r.snapshotSamplingMode == "quota_bag" and run.quota_state is None:
+                    state = None  # Legacy checkpoints have no quota reservations to restore.
+                lookahead = LookaheadSchedule(r, curriculum, state)
 
                 def dispatch(slots: list[int]) -> dict[int, EpisodeSpec]:
                     assert lookahead is not None

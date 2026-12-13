@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { compareActor } from '../helpers/actor-parity.ts';
+import { recurrentFixture } from '../helpers/policy-fixtures.mjs';
 import { decodeMacroModel, type ModelSource } from '../../agents/neural/loader.ts';
 import { computeContractFingerprint, loadObservationContract } from '../../contracts/index.ts';
 import {
@@ -207,6 +208,30 @@ for (const [file, blocks] of actorArtifacts) {
     await buildFrozenOpponent(file);
   });
 }
+
+test('frozen opponents accept the Youmu v4 schema and reject unknown schemas', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'frozen-v4-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const model = recurrentFixture({ kind: 'youmu', cards: true, charId: 5 });
+  const path = join(dir, 'actor.json');
+  await writeFile(path, JSON.stringify(model));
+  assert.equal((await buildFrozenOpponent(path)).charId, 5);
+  await writeFile(path, JSON.stringify({ ...model, macroSchema: 'unknown' }));
+  await assert.rejects(buildFrozenOpponent(path), /Unsupported frozen macro schema/);
+});
+
+const v43 = 'models/youmu_ppo_macro_v4_3_final.json';
+test('v4.3 frozen opponent steps a live match', { skip: !existsSync(v43) }, async () => {
+  const { opponent, charId } = await buildFrozenOpponent(v43);
+  assert.equal(charId, 5);
+  const data = await loadMatchData();
+  const runtime = new LocalSimulatorRuntime(startMatch(data), data);
+  opponent.reset({ side: 0, seed: 7, charId, data });
+  for (let i = 0; i < 12; i++) {
+    const word = opponent.step({ ...runtime.getView(), state: runtime.getFrameState() });
+    runtime.step(word, 0);
+  }
+});
 
 test('loads v5.3 and all five v3.4 frozen opponents', async () => {
   const models = [

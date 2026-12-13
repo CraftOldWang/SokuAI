@@ -31,8 +31,9 @@ function addNorm(weights, name, size) {
 function recurrentFixture({ cards = false, charId = 2, kind = 'generic' } = {}) {
   const frame = kind === 'frame';
   const youmu = kind === 'youmu';
-  const selfDim = frame ? 61 : youmu ? 100 : cards ? 115 : 77;
-  const envDim = frame ? 71 : youmu ? 102 : 91;
+  const v4 = youmu && cards;
+  const selfDim = frame ? 61 : v4 ? 138 : youmu ? 100 : cards ? 115 : 77;
+  const envDim = frame ? 71 : v4 ? 190 : youmu ? 102 : 91;
   const json = {
     ...fixture(selfDim, envDim),
     arch: frame ? 'gru' : 'gru_macro',
@@ -40,11 +41,13 @@ function recurrentFixture({ cards = false, charId = 2, kind = 'generic' } = {}) 
     macroSchema: frame
       ? undefined
       : youmu
-        ? 'youmu-allchar-macro-v3'
+        ? v4
+          ? 'youmu-allchar-macro-v4'
+          : 'youmu-allchar-macro-v3'
         : cards
           ? 'generic-macro-v3'
           : 'generic-macro-v2',
-    featureVersion: youmu || cards ? 3 : 2,
+    featureVersion: v4 ? 4 : youmu || cards ? 3 : 2,
     charId,
     hiddenDim: 5,
     oppVocab: Object.fromEntries(Array.from({ length: 1024 }, (_, i) => [i, i + 1])),

@@ -80,7 +80,24 @@ node tools/export-replay.ts --model output/tutorial/bc/actor.json --seed 1 --ver
 
 训练时神经对手默认使用 `opponentTemperature=0.55`。指定快照池时，课程按 `sourceType` 和可选的 `snapshotCategory` 筛选，先选对手角色再按双方角色抽取快照。含自对弈记录的池需提供独立审计的 `snapshotPoolSha256`。默认 `freshStartRatio=0.2`，主动新开局不计入 `snapshot_restore_rate` 分母。无匹配时另计 `snapshot_unmatched` 并从新局开始，`unique_snapshots_used` 记录累计使用的不同快照数。
 
+### 快照配额
+
+在已有快照池的配方中加上 `"snapshotSamplingMode": "quota_bag"`，或启动时追加 `--override snapshotSamplingMode=quota_bag`。省略时沿用有放回采样。
+
+- 按来源、类别和对手角色分别洗牌。先取快照再匹配对手，新开局优先补足 `opponentMix` 中欠缺的对手。筛选后的全部 ID 派发完才开始下一轮。360 条池需要实际抽取 360 次快照才能覆盖一轮。
+- `snapshotCategoryQuotas` 和 `snapshotCharacterQuotas` 使用正数权重。未指定的项取池中对应样本数。比如 `{"combo_confirm": 220}` 将该类的调度权重设为 220，`{"13": 80}` 将角色 13 的权重设为 80。配额影响抽取先后，每轮每个 ID 仍只用一次。
+- `snapshotMaxFrames` 只限制快照开局的帧数，取它和 `horizonFrames` 的较小值。省略时两种开局都用 `horizonFrames`。
+- `updates.jsonl` 记录累计覆盖率 `snapshot_coverage_rate` 和重复数 `snapshot_duplicates`，按类别和角色拆分的字段如 `snapshot_category_coverage_rate.combo_confirm`、`snapshot_character_duplicates.13`。续训会核对池摘要和调度配置，恢复洗牌顺序、待派发局和累计统计。
+
 `ml.train.ppo.train` 接收根据 `EpisodeSpec` 重置环境的函数。`ml.train.grpo.train` 接收按同一初始局面和分支编号创建独立环境的函数。组内折扣回报只更新策略。可运行 `python -m pytest -q tests/training/` 检查采样、截断和价值头隔离。
+
+### 教练评测
+
+`contracts/scorecard.json` 定义七项门槛。教练报告中每个模型的 `scorecard` 和看板共用 v2 标准。被动输入占可自由输入帧的比例不超过 65% 即通过，分母为零时显示待定。`passiveShare` 保留被动决策占比，便于分析策略决策频率。缺少输入帧数据的旧评分卡按 v1 显示。
+
+`comboBuckets` 按起手、首击前防守方位置、高度和是否康分为 60 桶。`n` 是已完成的连段数，截断数单列为 `censored`。连段内没有合法空中受身帧且进入 97 或 98 才计强制倒地。满 Limit、强制倒地或 KO 均免计掉连。桶内比率采用 0–1，看板显示百分比。
+
+通过 `--baseline` 为 `ml/eval/coach/ai-coach-audit.ts` 指定含分桶数据的真人基线。新提取的基线与模型复用同一统计器。`comboComparison` 按双方都有样本的桶计算 AI 减真人的差值，双方综合值均按这些桶的真人样本量加权。`humanWeightCovered` 表示重合桶占全部真人样本的比例。旧基线缺少分桶数据时，看板只展示 AI 统计。
 
 ## V4.2 的实际训练
 

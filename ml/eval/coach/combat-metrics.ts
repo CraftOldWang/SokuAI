@@ -1,5 +1,10 @@
-import { moveSequences } from '../../../battle/queries/index.ts';
-import type { PlayerState, BattleData, Side } from '../../../battle/types.ts';
+import {
+  isAirTechAvailable,
+  isHitOrKnockdownAction,
+  moveSequences,
+} from '../../../battle/queries/index.ts';
+import { HitLandedEvents } from '../../../battle/events.ts';
+import type { PlayerState, BattleData, BattleState, Side } from '../../../battle/types.ts';
 // 链路五 · 逐帧回放录像或 BO3 输入，把伤害、防御和出招事件归入各方的教练指标与片段。
 import assert from 'node:assert/strict';
 import { initialize, stepper, fighting, guard, crush } from '../benchmarks/pressure-engine.ts';
@@ -13,6 +18,7 @@ import {
   passiveInput,
 } from './normal-play.ts';
 import { escapeBranch, punishBranch } from './normal-branches.ts';
+import { attributedStarterAction, ComboObserver } from './combo-opportunities.ts';
 export { normalPlayMetrics } from './normal-play.ts';
 export { recoveryLeft };
 const { signedLimit: signed } = await import('../../../battle/queries/replay.ts');
@@ -21,6 +27,7 @@ const { hasCoverShot } = await import('../../../macro/mechanics/myon.ts');
 const { playerMetadata } = await import('../match.ts');
 const attack = (id: number) => id >= 300 && id < 690;
 const forcedRebound = (char: number, id: number) => char === 6 && id === 564;
+const comboLimit = (value: number) => (value << 16) >> 16;
 const stunned = (id: number) => id >= 50 && id < 90;
 const down = (id: number) => [88, 89, 96, 97, 98, 197, 198, 199].includes(id);
 const hj = (id: number) => id >= 208 && id <= 212;
@@ -107,7 +114,14 @@ function logSide(charId: number): Record<string, any> {
   return {
     charId,
     frames: 0,
-    counts: { normalCombos: 0, normalMulti: 0, comboDamageTotal: 0, multiDamageTotal: 0 },
+    counts: {
+      normalCombos: 0,
+      normalMulti: 0,
+      comboDamageTotal: 0,
+      multiDamageTotal: 0,
+      passiveInput: 0,
+      freeInputFrames: 0,
+    },
     hist: {},
     clips: {},
     clusters: {},
@@ -170,6 +184,9 @@ export function analyzeReplay(
 ) {
   const state = initialize(replay, data, {}),
     sides = state.players.map((p) => logSide(p.characterId));
+  const comboObservers = [new ComboObserver(), new ComboObserver()] as const;
+  const projectileOrigins = [new Map<number, number>(), new Map<number, number>()] as const;
+  const hitEvents = new HitLandedEvents();
   let rs: Record<string, any>[] = [],
     neutral = neutralObserver([]),
     threat = false,
@@ -289,6 +306,10 @@ export function analyzeReplay(
   }
   const tap = {
     dispatch() {},
+    airTech(context: { state: BattleState; data: BattleData }, player: PlayerState) {
+      if (active && isAirTechAvailable(context, player))
+        comboObservers[1 - player.id].airTechAvailable(frame);
+    },
     action(n: any, p: PlayerState, id: number) {
       if (!active) return;
       const side = p.id,
@@ -296,6 +317,8 @@ export function analyzeReplay(
         r = sides[side],
         q = state.players[1 - side],
         old = p.actionId;
+      comboObservers[1 - side].action(old, id);
+      if (attack(old) && isHitOrKnockdownAction(id)) s.tradeStarter = { frame, actionId: old };
       if (id === old && id >= 600 && s.move?.id === id) return;
       if (old === 521 && s.move?.dp && s.move.dp.next == null) {
         s.move.dp.next = id;
@@ -483,6 +506,15 @@ export function analyzeReplay(
   };
   const step = stepper(state, data, {
     event(e) {
+      if (e.kind === 'spawn') {
+        const { manager, handle } = e.object;
+        const id = e.spawner
+          ? (rs[e.spawner.manager]?.objects.get(e.spawner.handle)?.id ??
+            projectileOrigins[e.spawner.manager].get(e.spawner.handle))
+          : e.actionId;
+        if (id === undefined) projectileOrigins[manager].delete(handle);
+        else projectileOrigins[manager].set(handle, id);
+      }
       if (!active) return;
       const i = e.side,
         s = rs[i],
@@ -491,9 +523,42 @@ export function analyzeReplay(
         p = state.players[i],
         q = state.players[1 - i];
       if (e.kind === 'hit') {
-        s.hitReceipt = { frame, victim: e.actionId, cast: other.move };
+        s.hitReceipt = {
+          frame,
+          victim: e.actionId,
+          cast: other.move,
+          defenderX: q.positionX,
+          defenderY: q.positionY,
+        };
       }
-      if (e.kind === 'comboReset') s.combo = null;
+      if (e.kind === 'comboReset') {
+        s.combo = null;
+        comboObservers[i].finish();
+      }
+      if (e.kind === 'counterHit' || e.kind === 'comboHit') {
+        const landed = hitEvents.observe(e);
+        if (landed) {
+          const handle = e.object?.handle;
+          const source = e.object
+            ? (resolveMove(i, e.object)?.id ??
+              projectileOrigins[e.object.manager].get(e.object.handle))
+            : undefined;
+          const receipt = s.hitReceipt?.frame === frame ? s.hitReceipt : undefined;
+          comboObservers[i].hit(landed, {
+            starterActionId: attributedStarterAction(
+              e.actionId,
+              handle,
+              source,
+              s.tradeStarter?.frame === frame ? s.tradeStarter.actionId : undefined,
+            ),
+            defenderX: receipt?.defenderX ?? q.positionX,
+            defenderY: receipt?.defenderY ?? q.positionY,
+            frame,
+            hits: e.hits,
+            limit: comboLimit(q.realLimit),
+          });
+        }
+      }
       if (e.kind === 'chip' && e.amount > 0) {
         const move = resolveMove(i, e.object);
         if (move) move.chip = (move.chip ?? 0) + e.amount;
@@ -585,6 +650,7 @@ export function analyzeReplay(
   function endRound(censored = false) {
     if (!rs.length) return;
     neutral.end();
+    for (const observer of comboObservers) observer.finish(true);
     for (let i = 0; i < 2; i++) {
       finishWindow(i);
       const s = rs[i],
@@ -852,6 +918,7 @@ export function analyzeReplay(
       assert.ok(state.frame < replay.frameCount + 10000, 'Stalled replay');
       active = state.matchState === fighting;
       frame = state.frame + 1;
+      hitEvents.startFrame();
       const index = state.inputIndex;
       if (active) {
         if (!rs.length) {
@@ -1011,6 +1078,7 @@ export function analyzeReplay(
           s.hitTick = null;
         }
         if (s.combo) s.combo.limit = Math.max(s.combo.limit, signed(q.realLimit));
+        comboObservers[i].frame(q.actionId, comboLimit(q.realLimit), q.hp);
         if (s.oki && frame === s.oki.end)
           clip(
             r,
@@ -1065,6 +1133,7 @@ export function analyzeReplay(
       if (state.matchState !== fighting) endRound();
     }
     endRound(true);
+    for (const i of [0, 1] as const) sides[i].comboOpportunities = comboObservers[i].opportunities;
     if (requireActionHooks)
       assert.ok(
         sides.every((side) => Object.keys(side.hist).length),
@@ -1077,6 +1146,7 @@ export function analyzeReplay(
         'Invalid macro choice histogram',
       );
       sides[i].counts.policyDecisions = counts.reduce((n: any, x: any) => n + x, 0);
+      sides[i].counts.totalDecisions = sides[i].counts.policyDecisions;
       sides[i].counts.passiveDecisions = counts[0] + counts[2] + counts[4];
     }
     return {
@@ -1115,10 +1185,18 @@ export function analyzeBO3(
     data,
     label,
     m.finalFrame,
-    options,
+    { macroCountsBySide: m.macroCounts?.length ? [m.macroCounts] : undefined, ...options },
   );
   assert.deepEqual(result.score, m.rounds.at(-1).score);
   assert.equal(result.consumed, replay.frameCount);
   assert.equal(result.sides[0].frames, m.fightingFrames);
+  for (const [i, side] of result.sides.entries()) {
+    const damage = i === 0 ? m.dmgDealt : m.dmgTaken;
+    if (damage != null) {
+      side.counts.damageDealt = damage;
+      side.counts.rounds = m.rounds.length;
+      side.counts.roundWins = result.score[i];
+    }
+  }
   return result;
 }

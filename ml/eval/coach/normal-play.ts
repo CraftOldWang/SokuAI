@@ -8,7 +8,8 @@ const ratio = (n: number, d: number, scale = 100) => ({ n, d, value: d ? (n * sc
 export function normalPlayMetrics(side: Record<string, any>, macroCounts?: readonly number[]) {
   const c = side.counts;
   const rate = (n: string, d: string, scale?: number) => ratio(c[n] ?? 0, c[d] ?? 0, scale);
-  const total = macroCounts?.reduce((a, b) => a + b, 0) ?? c.policyDecisions ?? 0;
+  const total =
+    macroCounts?.reduce((a, b) => a + b, 0) ?? c.totalDecisions ?? c.policyDecisions ?? 0;
   const passive = macroCounts
     ? [0, 2, 4].reduce((n, i) => n + (macroCounts[i] ?? 0), 0)
     : (c.passiveDecisions ?? 0);

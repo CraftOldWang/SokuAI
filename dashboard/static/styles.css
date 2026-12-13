@@ -320,6 +320,22 @@ td.warning {
 .compare-panel {
   margin-bottom: 14px;
 }
+#compare-combos {
+  margin-top: 16px;
+}
+.compare-combo-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+.compare-combo-controls select {
+  max-width: min(40rem, 75vw);
+}
+#compare-combo-rows .compare-composite {
+  background: #152f40;
+}
 .compare-table {
   border-spacing: 0;
   border-collapse: separate;

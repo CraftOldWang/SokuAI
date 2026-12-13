@@ -5,8 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { json, out, sha } from './replay-selection.ts';
 import { save, show } from './extract-pro-baseline.ts';
-import { divergence, specs, values } from './statistics.ts';
+import { comboBucketsForSide, divergence, profileStatistics, specs, values } from './statistics.ts';
 import { topClips } from './combat-metrics.ts';
+import { compareComboBuckets } from './combo-statistics.ts';
 import { championComparison, collectSuite, noStunReceipts, previousForensics } from './suite.ts';
 import { spellProperties } from './domain.ts';
 
@@ -52,7 +53,8 @@ const gates = [
   'backwalk',
   'flight',
 ];
-const normalGates = Object.keys(specs).filter((k) => specs[k].normal);
+// Decision share is diagnostic only. A cadence change must not change the verdict.
+const normalGates = Object.keys(specs).filter((k) => specs[k].normal && k !== 'passiveShare');
 
 // Inputs must come from matched matchup, seed and side strata. Freeze is
 // adverse only above human; escape style frequencies are two-sided.
@@ -185,7 +187,7 @@ export function diagnose(
   previous: any,
 ) {
   const s = group.side,
-    metrics = values(s),
+    { metrics, rawCounts, scorecard } = profileStatistics(s, group.wins),
     findings: Record<string, any>[] = [];
   function add(
     key: string,
@@ -430,6 +432,7 @@ export function diagnose(
   const counts = Object.fromEntries(
     levels.map((l) => [l, findings.filter((g) => g.status === l).length]),
   );
+  const comboBuckets = comboBucketsForSide(s);
   return {
     model: label,
     charId: s.charId,
@@ -439,11 +442,15 @@ export function diagnose(
     status: findings.reduce((a, g) => worse(a, g.status), 'GREEN'),
     counts,
     metrics,
-    rawCounts: s.counts,
+    rawCounts,
+    scorecard,
     actionHistogram: s.hist,
     actions,
     spellTables: s.spellTables,
     punish: s.punish,
+    comboBuckets,
+    comboComparison:
+      comboBuckets && pro.comboBuckets ? compareComboBuckets(comboBuckets, pro.comboBuckets) : null,
     whiffClusters: s.clusters,
     topMissed,
     topClusters,

@@ -3,14 +3,16 @@
 复用采样层的加权池，将生成的对局队列交给在线训练器。
 """
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from random import Random
 from typing import Any, Protocol, TypedDict
 
 from ml.sampling import EpisodeQueue, EpisodeSpec, OpponentPool, lua_difficulties
 from ml.sampling.opponents import OpponentAssignment
-from ml.sampling.snapshots import SnapshotSampler
+from ml.sampling.snapshots import QuotaSnapshotSampler, SnapshotSampler, SnapshotSamplingState
 from ml.train.recipes import Recipe
 
 
@@ -22,6 +24,21 @@ class Curriculum(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class _OpponentChoice:
+    name: str
+    character: int | None
+    weight: float
+
+
+class QuotaCurriculumState(TypedDict):
+    rng: tuple[Any, ...]
+    snapshots: SnapshotSamplingState
+    opponents: list[tuple[str, int | None, float]]
+    opponent_draws: dict[str, int]
+    difficulties: list[tuple[str, float]]
+
+
 class BalancedCurriculum:
     """用配方种子控制一条可复现的抽样序列，对手和 Lua 难度分别加权。"""
 
@@ -31,7 +48,9 @@ class BalancedCurriculum:
         snapshots: Sequence[Mapping[str, str]] = (),
         frozen_characters: Mapping[str, int] | None = None,
         block_counts: Mapping[str, int] | None = None,
-    ):
+        *,
+        pool_sha: str = "",
+    ) -> None:
         """将冻结模型绑定到角色，快照行号始终指向过滤前的原池。"""
         self.rng = Random(recipe.seed)
         self.opponents = OpponentPool(recipe.opponentMix)
@@ -39,8 +58,57 @@ class BalancedCurriculum:
         self.frozen = recipe.frozenOpponents
         self.characters = frozen_characters or {}
         self.block_counts = block_counts or {}
-        self.snapshots = SnapshotSampler(
-            snapshots, recipe.sourceType, recipe.snapshotCategory, recipe.freshStartRatio
+        self.snapshots: SnapshotSampler | QuotaSnapshotSampler
+        self.opponent_draws: Counter[str] = Counter()
+        self.opponent_choices: tuple[_OpponentChoice, ...] = ()
+        if recipe.snapshotSamplingMode == "quota_bag":
+            self.snapshots = QuotaSnapshotSampler(
+                snapshots,
+                recipe.sourceType,
+                recipe.snapshotCategory,
+                recipe.freshStartRatio,
+                seed=recipe.seed,
+                pool_sha=pool_sha,
+                category_quotas=recipe.snapshotCategoryQuotas,
+                character_quotas=recipe.snapshotCharacterQuotas,
+            )
+            self.opponent_choices = self._opponent_choices(bool(self.snapshots.bags))
+            self.opponent_weight = sum(choice.weight for choice in self.opponent_choices)
+            self.opponent_total = 0
+            for character in self.snapshots.character_sizes:
+                if not any(
+                    choice.character in (None, character) for choice in self.opponent_choices
+                ):
+                    raise ValueError(f"No compatible opponent for snapshot character {character}")
+        else:
+            self.snapshots = SnapshotSampler(
+                snapshots, recipe.sourceType, recipe.snapshotCategory, recipe.freshStartRatio
+            )
+
+    def _opponent_choices(self, has_snapshots: bool) -> tuple[_OpponentChoice, ...]:
+        """Expand the frozen aliases while keeping the recipe's mix weights."""
+        weights: dict[tuple[str, int | None], float] = {}
+        for name, weight in zip(self.opponents.names, self.opponents.weights, strict=True):
+            if name in ("selfplay", "neural", "frozen") and self.frozen:
+                candidates = [f"neural:{path}" for path in self.frozen]
+            elif name in ("neural", "frozen"):
+                raise ValueError("Expected frozenOpponents for neural opponents")
+            else:
+                candidates = [name]
+            for candidate in candidates:
+                character: int | None = None
+                if candidate in ("lua", "selfplay"):
+                    character = 5
+                elif candidate.endswith(".json"):
+                    path = candidate.removeprefix("neural:")
+                    character = (
+                        self.characters[path] if has_snapshots else self.characters.get(path, 5)
+                    )
+                    candidate = f"neural:{Path(path).resolve()}"
+                key = candidate, character
+                weights[key] = weights.get(key, 0) + weight / len(candidates)
+        return tuple(
+            _OpponentChoice(name, char, weight) for (name, char), weight in weights.items()
         )
 
     def schedule(self, count: int) -> EpisodeQueue:
@@ -54,6 +122,8 @@ class BalancedCurriculum:
 
     def draw(self) -> tuple[EpisodeSpec, bool]:
         """即时和前瞻调度使用同一个抽样顺序，统计推迟到派发时。"""
+        if isinstance(self.snapshots, QuotaSnapshotSampler):
+            return self._draw_quota(self.snapshots)
         name = self.opponents.sample(self.rng)
         difficulty = self.difficulties.sample(self.rng) if name == "lua" else None
         character: int | None = None
@@ -71,6 +141,58 @@ class BalancedCurriculum:
             character = self.characters[path] if self.snapshots.groups else 5
         anchor, scheduled = self.snapshots.draw(self.rng, character)
         return EpisodeSpec(self.rng.getrandbits(32), name, difficulty, anchor), scheduled
+
+    def _draw_quota(self, snapshots: QuotaSnapshotSampler) -> tuple[EpisodeSpec, bool]:
+        anchor, character = (
+            snapshots.reserve() if snapshots.wants_snapshot(self.rng) else (None, None)
+        )
+        # Fresh starts repay the largest deficit in the entire opponent mix.
+        options = (
+            choice
+            for choice in self.opponent_choices
+            if character is None or choice.character in (None, character)
+        )
+        self.opponent_total += 1
+        name = max(
+            options,
+            key=lambda choice: (
+                self.opponent_total * (choice.weight / self.opponent_weight)
+                - self.opponent_draws[choice.name]
+            ),
+        ).name
+        self.opponent_draws[name] += 1
+        difficulty = self.difficulties.sample(self.rng) if name == "lua" else None
+        return EpisodeSpec(self.rng.getrandbits(32), name, difficulty, anchor), anchor is not None
+
+    def _quota_configuration(
+        self,
+    ) -> tuple[list[tuple[str, int | None, float]], list[tuple[str, float]]]:
+        return (
+            [(choice.name, choice.character, choice.weight) for choice in self.opponent_choices],
+            list(zip(self.difficulties.names, self.difficulties.weights, strict=True)),
+        )
+
+    def quota_state_dict(self) -> QuotaCurriculumState | None:
+        if not isinstance(self.snapshots, QuotaSnapshotSampler):
+            return None
+        opponents, difficulties = self._quota_configuration()
+        return {
+            "rng": self.rng.getstate(),
+            "snapshots": self.snapshots.state_dict(),
+            "opponents": opponents,
+            "opponent_draws": dict(self.opponent_draws),
+            "difficulties": difficulties,
+        }
+
+    def restore_quota(self, state: QuotaCurriculumState) -> None:
+        if not isinstance(self.snapshots, QuotaSnapshotSampler):
+            raise TypeError("Snapshot sampling mode mismatch on resume")
+        if (state["opponents"], state["difficulties"]) != self._quota_configuration():
+            raise ValueError("Snapshot opponent configuration mismatch on resume")
+        self.snapshots.restore(state["snapshots"])
+        self.rng.setstate(state["rng"])
+        self.opponent_draws = Counter(state["opponent_draws"])
+        self.opponent_total = self.opponent_draws.total()
 
 
 class LookaheadState(TypedDict):
@@ -102,6 +224,11 @@ class LookaheadSchedule:
         if state is not None:
             if state["block_size"] != self.block_size:
                 raise ValueError("Resume lookaheadBlockSize mismatch")
+            if (
+                isinstance(curriculum.snapshots, QuotaSnapshotSampler)
+                and curriculum.rng.getstate() != state["rng"]
+            ):
+                raise ValueError("Snapshot quota and lookahead RNG states differ")
             curriculum.rng.setstate(state["rng"])
             self.pending = [
                 (EpisodeSpec(seed, name, difficulty, anchor), scheduled)
@@ -110,6 +237,11 @@ class LookaheadSchedule:
             # 在线续训重新启动全部环境，首次派发会同时清空这些负载。
             if len(state["costs"]) == len(self.assignment.costs):
                 self.assignment.costs[:] = state["costs"]
+        snapshots = self.curriculum.snapshots
+        if isinstance(snapshots, QuotaSnapshotSampler) and snapshots.pending != {
+            spec.anchor for spec, _ in self.pending if spec.anchor is not None
+        }:
+            raise ValueError("Snapshot reservations do not match pending lookahead episodes")
 
     def state_dict(self) -> LookaheadState:
         return {
@@ -126,7 +258,11 @@ class LookaheadSchedule:
         episodes = {}
         for index, slot in enumerate(self.assignment.vacancies(slots)):
             if not self.pending:
-                self.pending = [self.curriculum.draw() for _ in range(self.block_size)]
+                for _ in range(self.block_size):
+                    snapshots = self.curriculum.snapshots
+                    if isinstance(snapshots, QuotaSnapshotSampler) and not snapshots.can_reserve():
+                        break
+                    self.pending.append(self.curriculum.draw())
             costs = [self.assignment.checkpoint_cost(s.opponent) for s, _ in self.pending]
             pick = self.assignment.select(slot, costs, len(slots) - index)
             spec, scheduled = self.pending.pop(pick)

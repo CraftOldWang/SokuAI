@@ -33,6 +33,20 @@
         <tbody id="compare-rows"></tbody>
       </table>
     </div>
+    <details id="compare-combos" class="benchmark" hidden>
+      <summary>连段分桶 · AI 与真人</summary>
+      <div class="compare-combo-controls">
+        <label>评测 <select id="compare-combo-run"></select></label>
+        <label><input type="checkbox" id="compare-combo-sampled" checked> 隐藏空桶</label>
+      </div>
+      <p class="hint" id="compare-combo-coverage"></p>
+      <div class="table-wrap compare-table-wrap" tabindex="0" role="region" aria-label="连段分桶对比">
+        <table class="compare-table" aria-describedby="compare-combo-coverage">
+          <thead id="compare-combo-columns"></thead>
+          <tbody id="compare-combo-rows"></tbody>
+        </table>
+      </div>
+    </details>
   </section>
   <!-- 以首选实验为主，勾选其他实验叠加曲线和诊断列。 -->
   <details open class="panel">

@@ -367,10 +367,27 @@ await import('../../ml/eval/benchmarks/pressure-engine.ts');
       [p.counts.clone602Active, p.counts.midWhiffs, p.counts.singles, p.counts.multi],
       [240, 17, 9, 11],
     );
+    assert.equal(p.comboOpportunities.length, p.counts.combos);
+    const delayed = p.comboOpportunities.find((row) => row.startFrame === 1505);
+    assert.deepEqual(
+      [delayed.starterActionId, delayed.bucket, delayed.hits, delayed.damage],
+      [404, 'projectile_other|corner|ground|normal', 6, 1039],
+    );
+    const missedTech = p.comboOpportunities.find((row) => row.startFrame === 4540);
+    assert.equal(missedTech.observedKnockdown, true);
+    assert.equal(missedTech.legalAirTechFrames, 6);
+    assert.equal(
+      p.comboOpportunities.find((row) => row.startFrame === 470).bucket,
+      'air|corner|ground|ch',
+    );
     assert.equal(globalThis.pressureTap, null);
 
     const pro = baseline([p, p, p, p, p]);
     const result = diagnose('fixture', { side: p, matches: 1, wins: 1 }, pro);
+    assert.equal(Object.keys(pro.comboBuckets).length, 60);
+    assert.ok(result.comboComparison.coverage.sharedBuckets > 0);
+    assert.equal(result.comboComparison.coverage.humanWeightCovered, 1);
+    assert.ok(Object.values(result.comboComparison.composite.delta).every((delta) => delta === 0));
     for (const f of result.findings) {
       assert.ok(['RED', 'YELLOW', 'GREEN'].includes(f.status));
       if (f.status !== 'GREEN')
@@ -421,6 +438,38 @@ await import('../../ml/eval/benchmarks/pressure-engine.ts');
       assert.ok(row.weather === 13 && row.damage > 0 && row.before === 214 && row.after === 214);
     const { sides } = analyzeReplay(replay, data, 'Typhoon', undefined, { collectClips: false });
     assert.deepEqual(sides[0].spellTables[604], { rawDamageOnly: 1 });
+    const combo = sides[0].comboOpportunities.find((row) => row.startFrame === 8789);
+    assert.deepEqual(
+      [combo.starterActionId, combo.hits, combo.damage, combo.observedKnockdown],
+      [604, 6, 4629, false],
+    );
+  });
+
+  test('Youmu 4A into 623C yields a completed, sub-Limit forced knockdown in a real replay', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const { scanReplay } = await import('../../ml/datasets/combo/openings.ts');
+    const { addComboOpportunities, summarizeComboBuckets } =
+      await import('../../ml/eval/coach/combo-statistics.ts');
+    const replay = parseReplayBinary(
+      await readFile(
+        new URL(
+          '../../showcases/38_ppo_macro_v4_3_vs_yuyuko_macro_v2_final_bo3_deck20.rep',
+          import.meta.url,
+        ),
+      ),
+    );
+    const data = await loadMatchData([5, 7]);
+    const original = scanReplay(replay, [0], data).find((row) => row.frame === 4930);
+    assert.deepEqual([original.starter, original.finisher, original.limit], [330, 521, 40]);
+    const { sides } = analyzeReplay(replay, data, '4A to 623C', undefined, { collectClips: false });
+    const combo = sides[0].comboOpportunities.find((row) => row.startFrame === original.frame);
+    const totals = {};
+    addComboOpportunities(totals, [combo]);
+    const bucket = summarizeComboBuckets(totals)['light|corner|ground|normal'];
+    assert.deepEqual(
+      [bucket.n, bucket.limit100Rate, bucket.forcedKnockdownRate, bucket.dropRate],
+      [1, 0, 1, 0],
+    );
   });
 
   test('card table and PAT identify exact casts, both guard heights, and clone duration', async () => {

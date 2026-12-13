@@ -3,10 +3,16 @@
  * 常驻模式只传协议包，清单模式单独输出快照来源与行号。
  */
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { loadMatchData } from '../../battle/engine.ts';
 import { createLayout } from '../../features/index.ts';
-import { inputPath, readJson, snapshotSource } from '../../scenarios/snapshots/provenance.ts';
+import {
+  inputPath,
+  readJson,
+  sha256,
+  snapshotSource,
+} from '../../scenarios/snapshots/provenance.ts';
 import { sourceTypes, type LegacyRow } from '../../scenarios/snapshots/types.ts';
 import { loadTrainingPool } from '../../scenarios/snapshots/pool.ts';
 import {
@@ -65,15 +71,18 @@ async function main() {
       'opponent-temperature': { type: 'string', default: '0.55' },
       'opponent-paths': { type: 'string' },
       'snapshot-category': { type: 'string' },
+      'snapshot-max-frames': { type: 'string' },
       'snapshot-sha256': { type: 'string' },
       'source-type': { type: 'string' },
       'deck-policy': { type: 'string' },
     },
   });
   if (values['snapshot-metadata']) {
-    const { snapshots, targetChar } = values.snapshots
-      ? await readJson<{ snapshots: LegacyRow[]; targetChar?: number }>(values.snapshots)
+    const poolBytes = values.snapshots ? await readFile(inputPath(values.snapshots)) : null;
+    const { snapshots, targetChar } = poolBytes
+      ? (JSON.parse(poolBytes.toString('utf8')) as { snapshots: LegacyRow[]; targetChar?: number })
       : { snapshots: [], targetChar: undefined };
+    const poolSha = poolBytes ? sha256(poolBytes) : '';
     const characters: Record<string, number> = {};
     const blockCounts: Record<string, number> = {};
     for (const path of JSON.parse(values['opponent-paths'] ?? '[]') as string[]) {
@@ -90,7 +99,7 @@ async function main() {
       targetChar: String(row.targetChar ?? targetChar ?? 5),
       opponent: String(row.opponent),
     }));
-    process.stdout.write(JSON.stringify({ rows, characters, blockCounts }));
+    process.stdout.write(JSON.stringify({ rows, characters, blockCounts, poolSha }));
     return;
   }
   const deckPolicy = values['deck-policy'];
@@ -109,14 +118,17 @@ async function main() {
   if (!Number.isFinite(temperature) || temperature < 0) throw Error('Invalid opponent temperature');
   const id = Number(values['worker-id']),
     gamma = Number(values.gamma),
-    horizon = Number(values.horizon);
+    horizon = Number(values.horizon),
+    snapshotMaxFrames = Number(values['snapshot-max-frames'] ?? horizon);
   if (
     !Number.isInteger(id) ||
     id < 0 ||
     id > 0xffffffff ||
     !(gamma >= 0 && gamma <= 1) ||
     !Number.isSafeInteger(horizon) ||
-    horizon < 1
+    horizon < 1 ||
+    !Number.isSafeInteger(snapshotMaxFrames) ||
+    snapshotMaxFrames < 1
   )
     throw Error('Invalid worker options');
   const layout = createLayout((values.blocks ?? '').split(','));
@@ -167,7 +179,7 @@ async function main() {
       layout,
       semantics,
       gamma,
-      horizon,
+      horizon: reset.kind === 'snapshot' ? Math.min(snapshotMaxFrames, horizon) : horizon,
       emitForced: true,
       autoReset: !values['external-reset'],
       opponent,

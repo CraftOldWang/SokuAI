@@ -3,7 +3,12 @@
  * 运行时每步调用，奖励项和观察器据此识别命中、破防与回合结束。
  */
 
-import type { BattleEvent as EngineEvent, BattleState, PlayerState, Side } from '../types/soku.d.ts';
+import type {
+  BattleEvent as EngineEvent,
+  BattleState,
+  PlayerState,
+  Side,
+} from '../types/soku.d.ts';
 import { MATCH_PHASE } from './constants/common.ts';
 import { getTechDirection } from './queries/index.ts';
 
@@ -35,6 +40,7 @@ export type BattleEvent =
 
 /** 提取事件所需的最小引擎记录，只保留种类、席位和数值。 */
 export type RawBattleEvent = Pick<EngineEvent, 'kind' | 'side' | 'amount'>;
+type HitLanded = Extract<BattleEvent, { kind: 'hit_landed' }>;
 type PreviousPlayer = Pick<PlayerState, 'actionId' | 'sequenceId' | 'score'>;
 type CurrentPlayer = PreviousPlayer & Pick<PlayerState, 'roundLost' | 'hp'>;
 
@@ -50,6 +56,24 @@ interface CurrentEventState extends BattleEventState {
 
 const NO_EVENTS: readonly BattleEvent[] = Object.freeze([]);
 const SIDES = [0, 1] as const;
+
+/** Pair native counter markers with the next hit for that side in the same frame. */
+export class HitLandedEvents {
+  #counter = 0;
+
+  startFrame(): void {
+    this.#counter = 0;
+  }
+
+  observe({ kind, side, amount }: RawBattleEvent): HitLanded | undefined {
+    const bit = 1 << side;
+    if (kind === 'counterHit') this.#counter |= bit;
+    if (kind !== 'comboHit') return undefined;
+    const isCounter = (this.#counter & bit) !== 0;
+    this.#counter &= ~bit;
+    return { kind: 'hit_landed', attacker: side, damage: amount, isCounter };
+  }
+}
 
 /** Capture the fields needed before an in-place engine step. Pass a buffer to reuse it. */
 /** 推进前复制比较所需的字段，传入旧缓冲区可避免每帧分配。 */
@@ -79,7 +103,10 @@ export function captureBattleEventState(
 }
 
 function getRoundOutcome(previous: BattleEventState, current: CurrentEventState): RoundOutcome {
-  if (current.matchState !== MATCH_PHASE.ROUND_END && current.matchState !== MATCH_PHASE.MATCH_END) {
+  if (
+    current.matchState !== MATCH_PHASE.ROUND_END &&
+    current.matchState !== MATCH_PHASE.MATCH_END
+  ) {
     return 'aborted';
   }
   const [p1, p2] = current.players;
@@ -132,27 +159,22 @@ export function extractBattleEvents(
     }
   }
 
-  let counter = 0;
+  let hitEvents: HitLandedEvents | undefined;
   let wrongBlock = 0;
   let crushed = 0;
   let p1SpiritCost = 0;
   let p2SpiritCost = 0;
   // The engine emits markers before the matching damage or blocked contact receipt.
-  for (const { kind, side, amount } of rawEvents) {
+  for (const raw of rawEvents) {
+    const { kind, side, amount } = raw;
     const bit = 1 << side;
     switch (kind) {
       case 'counterHit':
-        counter |= bit;
+      case 'comboHit': {
+        const hit = (hitEvents ??= new HitLandedEvents()).observe(raw);
+        if (hit) (events ??= []).push(hit);
         break;
-      case 'comboHit':
-        (events ??= []).push({
-          kind: 'hit_landed',
-          attacker: side,
-          damage: amount,
-          isCounter: (counter & bit) !== 0,
-        });
-        counter &= ~bit;
-        break;
+      }
       case 'wrongblock':
         wrongBlock |= bit;
         break;

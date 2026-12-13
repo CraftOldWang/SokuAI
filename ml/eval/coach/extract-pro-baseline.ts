@@ -101,6 +101,11 @@ export async function extract() {
     }
     const inputs = [
       'ml/eval/coach/combat-metrics.ts',
+      'ml/eval/coach/combo-opportunities.ts',
+      'ml/eval/coach/combo-statistics.ts',
+      'ml/eval/coach/statistics.ts',
+      'battle/events.ts',
+      'battle/queries/tech.ts',
       'ml/eval/coach/replay-selection.ts',
       'ml/datasets/snapshots/replay-filter.ts',
       'battle/instrumentation.ts',
@@ -118,7 +123,7 @@ export async function extract() {
     const result = {
       version: 1,
       protocol:
-        'Per replay quantiles exclude zero denominators. Pooled rates are opportunity weighted. Modern and classic supply half of each character sample. Classic ratings are unknown. One file may supply different characters, once per character.',
+        'Per replay quantiles exclude zero denominators. Pooled rates are opportunity weighted. Combo buckets use completed opportunities with separate censor counts and 95% Wilson intervals for rates. Modern and classic supply half of each character sample. Classic ratings are unknown. One file may supply different characters, once per character.',
       characters,
       audit: {
         heldOutOverlap: Object.values(provenance)

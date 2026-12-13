@@ -219,7 +219,7 @@ def regular_directory(path: Path) -> bool:
 
 def checkpoints(directory: Path) -> list[Path]:
     """只收录有评测产物的更新目录。"""
-    names = ("eval.json", "coach.json", "scorecard.json", "benchmarks.json")
+    names = ("eval.json", "coach.json", "coach-diagnosis.json", "scorecard.json", "benchmarks.json")
     return sorted(
         (
             p for p in directory.glob("u[0-9]*")

@@ -9,16 +9,21 @@ from pathlib import Path
 from dashboard.data import Record, checkpoints, read_json, regular
 
 Number = int | float
+Gate = tuple[str, str, str, str, Number]
 
-# R4 P2 promotion criteria. Scorecards can supply recorded thresholds and outcomes.
-GATES = (
-    ("bo3", "BO3 wins", "bo3", "≥", 2),
-    ("roundPct", "Round win %", "round_win_pct", "≥", 10),
-    ("damagePerRound", "Damage / round", "damage_per_round", "≥", 4500),
-    ("offenseInitiation", "Offense initiation %", "offense_pct", "≥", 30),
-    ("multiConversion", "Multi-hit %", "multi_hit_pct", "≥", 45),
-    ("passiveShare", "Passive %", "passive_pct", "≤", 86),
-    ("midWhiffs", "Mid-range whiff %", "mid_whiff_pct", "≤", 40),
+_SCORECARD = read_json(Path(__file__).resolve().parents[1] / "contracts" / "scorecard.json")
+GATE_VERSION = int(_SCORECARD["gateVersion"])
+
+
+def gate_definition(key: str, spec: Record) -> Gate:
+    return key, spec["label"], spec["metric"], spec["operator"], spec["threshold"]
+
+
+GATES = tuple(gate_definition(key, spec) for key, spec in _SCORECARD["gates"].items())
+_LEGACY_PASSIVE = _SCORECARD["legacyPassiveGate"]
+_LEGACY_PASSIVE_GATE = gate_definition(_LEGACY_PASSIVE["key"], _LEGACY_PASSIVE)
+LEGACY_GATES = tuple(
+    _LEGACY_PASSIVE_GATE if gate[0] == "passiveInputShare" else gate for gate in GATES
 )
 
 
@@ -86,6 +91,27 @@ def coach_ratio(name: str, stats: Record, *, denominator_text: str | None = None
                  reported=number(stats.get("value")), denominator_text=denominator_text)
 
 
+def frame_counts(numerator: object, denominator: object) -> tuple[int, int] | None:
+    if type(numerator) is int and type(denominator) is int and 0 <= numerator <= denominator:
+        return numerator, denominator
+    return None
+
+
+def passive_input_metric(coach: Record, counts: Record, recorded: Record) -> Record:
+    stats = record(coach.get("passiveInputShare"))
+    name = "Passive input frames / all free input frames"
+    for numerator, denominator in (
+        (stats.get("n"), stats.get("d")),
+        (coach.get("passiveInput"), coach.get("freeInputFrames")),
+        (counts.get("passiveInput"), counts.get("freeInputFrames")),
+        (recorded.get("numerator"), recorded.get("denominator")),
+    ):
+        pair = frame_counts(numerator, denominator)
+        if pair is not None:
+            return ratio(name, *pair, scale=100, suffix="%")
+    return ratio(name, None, None, scale=100, suffix="%", reported=number(stats.get("value")))
+
+
 def wins(name: str, results: Record) -> Record:
     return ratio(name, number(results.get("wins")), number(results.get("matches")), count=True)
 
@@ -111,7 +137,9 @@ def damage_total(results: Record, total_key: str, average_key: str, rounds: Numb
     return None
 
 
-def evaluation_metrics(results: Record, coach: Record, counts: Record | None) -> dict[str, Record]:
+def evaluation_metrics(
+    results: Record, coach: Record, counts: Record | None, passive_gate: Record | None = None,
+) -> dict[str, Record]:
     guard = record(coach.get("guard"))
     blocks, contacts = number(guard.get("n")), number(guard.get("d"))
     hits = contacts - blocks if contacts is not None and blocks is not None else None
@@ -147,32 +175,59 @@ def evaluation_metrics(results: Record, coach: Record, counts: Record | None) ->
         "unsafe_623c": unsafe_metric,
         "mid_whiff_pct": coach_ratio("Mid-range whiffs", record(coach.get("midWhiffs"))),
         "passive_pct": coach_ratio("Passive decisions / all policy decisions", record(coach.get("passiveShare"))),
+        "passive_input_pct": passive_input_metric(coach, counts or {}, passive_gate or {}),
     }
 
 
-def gate_results(metrics: dict[str, Record], scorecard: Record) -> list[Record]:
+def recorded_version(scorecard: Record) -> int | None:
+    if not scorecard:
+        return None
+    version = scorecard.get("gateVersion")
+    if type(version) is int:
+        return version
+    # V1 scorecards predate the version field.
+    return 1
+
+
+def gate_results(metrics: dict[str, Record], scorecard: Record, version: int = GATE_VERSION) -> list[Record]:
     recorded_gates = record(scorecard.get("gates"))
+    use_recorded_legacy = version == 1
     gates = []
-    for key, label, metric_key, default_operator, default_threshold in GATES:
+    definitions = LEGACY_GATES if use_recorded_legacy else GATES
+    for key, label, metric_key, default_operator, default_threshold in definitions:
         metric = metrics[metric_key]
         recorded = record(recorded_gates.get(key))
-        actual = number(recorded.get("actual"))
-        if actual is None:
-            actual = number(metric.get("value"))
-        exact = recorded.get("exact", metric.get("exact"))
-        operator = recorded.get("operator", default_operator)
-        threshold = number(recorded.get("threshold"))
-        if threshold is None:
-            threshold = default_threshold
-        passed = recorded.get("passed")
-        if type(passed) is not bool and actual is not None:
-            precise = Fraction(actual)
-            if isinstance(exact, str):
-                try:
-                    precise = Fraction(exact)
-                except (ValueError, ZeroDivisionError):
-                    pass
-            passed = precise <= threshold if operator in ("≤", "<=") else precise >= threshold
+        actual = number(metric.get("value"))
+        exact = metric.get("exact")
+        operator, threshold = default_operator, default_threshold
+        passed = None
+        if key == "passiveInputShare":
+            pair = frame_counts(metric.get("numerator"), metric.get("denominator"))
+            if pair is not None and pair[1] > 0:
+                passed = 100 * pair[0] <= threshold * pair[1]
+            else:
+                actual = exact = None
+        else:
+            recorded_actual = number(recorded.get("actual"))
+            if actual is None or (use_recorded_legacy and recorded_actual is not None):
+                actual = recorded_actual
+                exact = recorded.get("exact")
+            if use_recorded_legacy:
+                operator = recorded.get("operator", default_operator)
+                recorded_threshold = number(recorded.get("threshold"))
+                if recorded_threshold is not None:
+                    threshold = recorded_threshold
+                recorded_passed = recorded.get("passed")
+                if type(recorded_passed) is bool:
+                    passed = recorded_passed
+            if passed is None and actual is not None:
+                precise = Fraction(actual)
+                if isinstance(exact, str):
+                    try:
+                        precise = Fraction(exact)
+                    except (ValueError, ZeroDivisionError):
+                        pass
+                passed = precise <= threshold if operator in ("≤", "<=") else precise >= threshold
         status = "PASS" if passed is True else "FAIL" if passed is False else "PENDING"
         actual_text = f"{actual:,}" if actual is not None else "unavailable"
         if exact and str(exact) != actual_text:
@@ -181,12 +236,45 @@ def gate_results(metrics: dict[str, Record], scorecard: Record) -> list[Record]:
         if metric.get("numerator") is not None:
             tooltip += f"\n{metric['tooltip']}"
         gates.append({
-            "key": key, "label": label, "status": status, "tooltip": tooltip,
+            "key": key, "label": label, "status": status, "tooltip": tooltip, "version": version,
             "actual": actual, "exact": exact, "operator": operator, "threshold": threshold,
             "metric_key": metric_key, "numerator": metric.get("numerator"),
-            "denominator": metric.get("denominator"), "unit": "%" if metric_key.endswith("_pct") else "",
+            "denominator": metric.get("denominator"), "passed": passed,
+            "unit": "%" if metric_key.endswith("_pct") else "",
         })
     return gates
+
+
+def summarize_gates(gates: list[Record]) -> tuple[str, int]:
+    met = sum(gate["status"] == "PASS" for gate in gates)
+    if any(gate["status"] == "PENDING" for gate in gates):
+        return "PENDING", met
+    return ("PASS" if met == len(gates) else "FAIL"), met
+
+
+def build_scorecard(results: Record, coach: Record, counts: Record | None = None) -> Record:
+    """Build a v2 scorecard from pooled BO3 and Coach statistics."""
+    gates = gate_results(evaluation_metrics(results, coach, counts), {})
+    result, met = summarize_gates(gates)
+    fields = ("actual", "exact", "numerator", "denominator", "operator", "threshold", "passed")
+    return {
+        "gateVersion": GATE_VERSION, "met": met, "required": len(gates), "result": result,
+        "gates": {gate["key"]: {field: gate[field] for field in fields} for gate in gates},
+    }
+
+
+def combo_comparison(profile: Record) -> Record | None:
+    # The coach compares both sides with one reducer and records the fixed human weights.
+    comparison = record(profile.get("comboComparison"))
+    if comparison:
+        return comparison
+    buckets = record(profile.get("comboBuckets"))
+    if not buckets:
+        return None
+    return {"buckets": {
+        key: {"ai": bucket, "human": None, "delta": None} if bucket is not None else None
+        for key, bucket in buckets.items()
+    }}
 
 
 def compare_row(folder: Path, label: str, checkpoint: str | None = None) -> Record | None:
@@ -205,7 +293,13 @@ def compare_row(folder: Path, label: str, checkpoint: str | None = None) -> Reco
     stats = {**record(profile.get("metrics")), **record(record(coach.get("byOpponent")).get("all")),
              **(record(benchmarks.get("all")) or benchmarks)}
     counts = profile.get("rawCounts")
-    metrics = evaluation_metrics(aggregate, stats, counts if isinstance(counts, dict) else None)
+    recorded = recorded_version(scorecard)
+    profile_scorecard = record(profile.get("scorecard"))
+    profile_version = recorded_version(profile_scorecard)
+    effective_scorecard = scorecard if recorded == GATE_VERSION else profile_scorecard
+    effective_gates = record(effective_scorecard.get("gates"))
+    metrics = evaluation_metrics(aggregate, stats, counts if isinstance(counts, dict) else None,
+                                 record(effective_gates.get("passiveInputShare")))
     normal, hard = record(results.get("normal")), record(results.get("hard"))
     neural = record(results.get("neural"))
     neural_groups = {key: record(group) for key, group in results.items()
@@ -221,8 +315,17 @@ def compare_row(folder: Path, label: str, checkpoint: str | None = None) -> Reco
     metrics.update({"normal": wins("Normal BO3 wins", normal), "hard": wins("Hard BO3 wins", hard),
                     "neural": neural_metric})
 
-    gates = gate_results(metrics, scorecard)
-    for gate, (_, gate_label, metric_key, _, _) in zip(gates, GATES, strict=True):
+    use_legacy = (recorded == 1 and profile_version != GATE_VERSION
+                  and metrics["passive_input_pct"]["denominator"] is None)
+    gate_version = 1 if use_legacy else GATE_VERSION
+    available_gates = dict(record(scorecard.get("gates")))
+    for key, value in effective_gates.items():
+        if key not in available_gates or record(value).get("actual") is not None:
+            available_gates[key] = value
+    live_gates = gate_results(metrics, {"gates": available_gates})
+    gates = gate_results(metrics, scorecard, 1) if use_legacy else live_gates
+    for gate in gates:
+        gate_label, metric_key = gate["label"], gate["metric_key"]
         actual = number(gate.get("actual"))
         if metrics[metric_key]["value"] is None and actual is not None:
             display = f"{actual:,}" if metric_key == "bo3" else f"{actual:,.2f}"
@@ -230,16 +333,23 @@ def compare_row(folder: Path, label: str, checkpoint: str | None = None) -> Reco
                 display += "%"
             metrics[metric_key].update(value=actual, exact=gate["exact"], display=display,
                                        tooltip=f"{gate_label}: {actual:,} (scorecard)")
-    met = sum(gate["status"] == "PASS" for gate in gates)
-    status = "PENDING" if any(gate["status"] == "PENDING" for gate in gates) else "PASS" if met == len(gates) else "FAIL"
+    status, met = summarize_gates(gates)
     recorded_status = scorecard.get("result")
+    recorded_gate_summary = None
+    if recorded is not None:
+        recorded_gate_summary = {"version": recorded, "status": recorded_status,
+                                 "met": scorecard.get("met"), "required": scorecard.get("required")}
     return {
         "label": f"{label}/{checkpoint}" if checkpoint else label, "run": label, "checkpoint": checkpoint,
         "is_anchor": checkpoint is None and label.rsplit("/", 1)[-1].lower() == "anchor_v5_3_final",
         "update": int(checkpoint[1:]) if checkpoint else scorecard.get("update"),
-        "metrics": metrics, "gates": gates,
-        "gate_status": recorded_status if recorded_status in ("PASS", "FAIL") else status,
-        "gates_met": scorecard.get("met", met), "gates_required": scorecard.get("required", len(gates)),
+        "metrics": metrics, "gates": gates, "gate_version": gate_version,
+        "gate_status": recorded_status if use_legacy and recorded_status in ("PASS", "FAIL") else status,
+        "gates_met": scorecard.get("met", met) if use_legacy else met,
+        "gates_required": scorecard.get("required", len(gates)) if use_legacy else len(gates),
+        "recorded_gate_summary": recorded_gate_summary,
+        "passive_input_gate": next(gate for gate in live_gates if gate["key"] == "passiveInputShare"),
+        "combo_comparison": combo_comparison(profile),
     }
 
 

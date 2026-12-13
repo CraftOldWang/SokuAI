@@ -5,6 +5,7 @@ export * as neutral from './benchmarks/neutral.ts';
 export { main as evaluate, attackConcentration } from './benchmarks/eval-bot.ts';
 export { simulate, playerMetadata } from './match.ts';
 export { audit as coachAudit } from './coach/ai-coach-audit.ts';
+export { evaluateScorecard } from './scorecard.ts';
 export { analyzeReplay, analyzeBO3 } from './coach/combat-metrics.ts';
 export { measureForensics, ForensicObserver } from './audits/forensics-core.ts';
 export { forensicExtension, ForensicExtension } from './audits/forensic-extension.ts';

@@ -75,6 +75,10 @@ class Recipe:
     criticMode: Literal["shared", "separate"] = "shared"
     lookaheadBlockSize: int = 0
     adamwBackend: AdamWBackend = "scalar"
+    snapshotSamplingMode: Literal["with_replacement", "quota_bag"] = "with_replacement"
+    snapshotCategoryQuotas: dict[str, float] | None = None
+    snapshotCharacterQuotas: dict[str, float] | None = None
+    snapshotMaxFrames: int | None = None
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -120,6 +124,27 @@ def parse_recipe(data: object) -> Recipe:
         not data["snapshotPoolPath"] or not re.fullmatch("[a-f0-9]{64}", data["snapshotPoolSha256"])
     ):
         raise ValueError("Invalid snapshotPoolSha256")
+    if data["snapshotSamplingMode"] not in ("with_replacement", "quota_bag"):
+        raise ValueError("Invalid snapshotSamplingMode")
+    for key in ("snapshotCategoryQuotas", "snapshotCharacterQuotas"):
+        quotas = data[key]
+        if quotas is not None and (
+            data["snapshotSamplingMode"] != "quota_bag"
+            or not isinstance(quotas, dict)
+            or any(
+                not isinstance(name, str)
+                or not name
+                or (key == "snapshotCharacterQuotas" and name not in map(str, range(20)))
+                or type(weight) not in (int, float)
+                or not math.isfinite(weight)
+                or weight <= 0
+                for name, weight in quotas.items()
+            )
+        ):
+            raise ValueError("Invalid " + key)
+    cap = data["snapshotMaxFrames"]
+    if cap is not None and (type(cap) is not int or not 1 <= cap < 2**53):
+        raise ValueError("Invalid snapshotMaxFrames")
     for key in ("blockIds", "rewardTerms", "frozenOpponents"):
         seq = data[key]
         if (

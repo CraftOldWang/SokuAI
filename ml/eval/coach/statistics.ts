@@ -1,5 +1,12 @@
 // 链路五 · 定义教练指标的分子、分母和适用角色，将逐场计数转换为合并比率及分位数。
 import { normalPlayMetrics, topClips } from './combat-metrics.ts';
+import {
+  addComboOpportunities,
+  mergeComboBucketTotals,
+  summarizeComboBuckets,
+  type ComboBucketTotals,
+} from './combo-statistics.ts';
+import { evaluateScorecard } from '../scorecard.ts';
 export const specs: Record<
   string,
   { den: string; scale: number; dir: string; evidence: string; num: string; normal?: boolean }
@@ -114,6 +121,21 @@ export function values(side: Record<string, any>) {
       ]),
   );
 }
+/** Older tapes name the decision denominator policyDecisions. Keep both names in reports. */
+export function profileStatistics(side: Record<string, any>, wins: number) {
+  const metrics = values(side);
+  const rawCounts = {
+    ...side.counts,
+    passiveDecisions: metrics.passiveShare.n,
+    totalDecisions: metrics.passiveShare.d,
+    passiveInput: metrics.passiveInputShare.n,
+    freeInputFrames: metrics.passiveInputShare.d,
+  };
+  const { rounds, roundWins, damageDealt } = side.counts;
+  const scorecard = evaluateScorecard({ wins, rounds, roundWins, damageDealt }, metrics);
+  return { metrics, rawCounts, scorecard };
+}
+
 function add(target: Record<string, any>, source: Record<string, any>) {
   for (const [k, v] of Object.entries(source ?? {})) {
     if (typeof v === 'number') target[k] = (target[k] ?? 0) + v;
@@ -121,6 +143,8 @@ function add(target: Record<string, any>, source: Record<string, any>) {
   }
 }
 export function pool(rows: Record<string, any>[], clips = false) {
+  const comboBucketTotals: ComboBucketTotals = {};
+  let includesComboOpportunities = false;
   const result: Record<string, any> = {
     charId: rows[0]?.charId,
     frames: 0,
@@ -133,12 +157,30 @@ export function pool(rows: Record<string, any>[], clips = false) {
   };
   for (const r of rows) {
     result.frames += r.frames;
+    if (r.comboBucketTotals) {
+      mergeComboBucketTotals(comboBucketTotals, r.comboBucketTotals);
+      includesComboOpportunities = true;
+    } else if (r.comboOpportunities) {
+      addComboOpportunities(comboBucketTotals, r.comboOpportunities);
+      includesComboOpportunities = true;
+    }
     for (const k of ['counts', 'hist', 'punish', 'clusters', 'spellTables']) add(result[k], r[k]);
+    // Normalize each legacy row before mixing it with newer, already pooled reports.
+    if (r.counts?.totalDecisions == null && r.counts?.policyDecisions != null)
+      result.counts.totalDecisions = (result.counts.totalDecisions ?? 0) + r.counts.policyDecisions;
     if (clips)
       for (const [key, list] of Object.entries<import('./combat-metrics.ts').Clip[]>(r.clips))
         for (const item of list) topClips((result.clips[key] ??= []), item);
   }
+  if (includesComboOpportunities) result.comboBucketTotals = comboBucketTotals;
   return result;
+}
+export function comboBucketsForSide(side: Record<string, any>) {
+  if (side.comboBucketTotals) return summarizeComboBuckets(side.comboBucketTotals);
+  if (!side.comboOpportunities) return null;
+  const totals: ComboBucketTotals = {};
+  addComboOpportunities(totals, side.comboOpportunities);
+  return summarizeComboBuckets(totals);
 }
 export function band(nums: (number | null)[]) {
   const a = nums.filter((n): n is number => Number.isFinite(n)).sort((a: number, b: any) => a - b);
@@ -222,5 +264,6 @@ export function baseline(rows: Record<string, any>[]) {
     punish: total.punish,
     clusters: total.clusters,
     spellTables: total.spellTables,
+    comboBuckets: comboBucketsForSide(total),
   };
 }

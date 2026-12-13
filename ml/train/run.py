@@ -21,7 +21,7 @@ from ml.networks import Policy, StateEncoder, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
 
-from .curricula.balanced import LookaheadState
+from .curricula.balanced import LookaheadState, QuotaCurriculumState
 from .recipes import Recipe, write_snapshot
 from .throttle import idle
 
@@ -208,6 +208,7 @@ class TrainingRun:
         self.cosine_steps = recipe.updates
         self.sequence_cursor: tuple[int, int, Tensor] | None = None
         self.lookahead_state: LookaheadState | None = None
+        self.quota_state: QuotaCurriculumState | None = None
         self.anchor: Policy | None = None
         self.anchor_hidden: Tensor | None = None
         if resume:
@@ -238,6 +239,11 @@ class TrainingRun:
             self.sequence_cursor = data.get("sequence_cursor")
             if recipe.lookaheadBlockSize:
                 self.lookahead_state = data.get("lookahead")
+            self.quota_state = data.get("snapshot_quota")
+            if self.quota_state is not None and bool(recipe.lookaheadBlockSize) != bool(
+                data.get("lookahead")
+            ):
+                raise ValueError("Snapshot quota lookahead mode mismatch on resume")
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
@@ -423,6 +429,7 @@ class TrainingRun:
             cosine_steps=self.cosine_steps,
             sequence_cursor=self.sequence_cursor,
             **({"lookahead": self.lookahead_state} if self.lookahead_state is not None else {}),
+            **({"snapshot_quota": self.quota_state} if self.quota_state is not None else {}),
             algorithm=self.recipe.algorithm,
             optimizer_name=self.recipe.optimizer,
             optimizer=self.optimizer.state_dict(),

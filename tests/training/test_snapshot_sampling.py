@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import asdict, replace
 
 import pytest
+import torch
 
 from ml.networks import create_layout
 from ml.rollout import SubprocessWorkerPool
@@ -108,3 +109,43 @@ def test_character_first_sampling_and_explicit_fresh_match(tmp_path):
         assert logged[f"opponent_snapshot_episodes.{name}"] == count
         assert logged[f"opponent_fresh_episodes.{name}"] == 0
     assert "rollout.snapshot_restore_rate" in (tmp_path / "metrics.jsonl").read_text()
+
+    quota = replace(
+        recipe,
+        snapshotSamplingMode="quota_bag",
+        snapshotCategoryQuotas={"mid_guard": 1},
+        snapshotMaxFrames=1,
+        freshStartRatio=0,
+    )
+    quota_curriculum, quota_args = online_curriculum(quota)
+    anchor = next(spec for spec in quota_curriculum.schedule(4).take(4) if spec.opponent == "lua")
+    with SubprocessWorkerPool(
+        1,
+        create_layout(recipe.blockIds),
+        worker_script=WORKER_SCRIPT,
+        worker_args=[*quota_args, "--external-reset"],
+        horizon=2,
+    ) as pool:
+        client = pool.clients[0]
+        client.reset({0: anchor, 1: replace(anchor, anchor=None)})
+        drill, fresh = client.step([(0, 1, 0), (1, 1, 0)])
+        assert drill.duration_frames == 1 and drill.truncated
+        assert fresh.duration_frames == 1 and not fresh.truncated
+
+    quota_out = tmp_path / "quota"
+    quota_run = TrainingRun("ppo", quota, quota_out)
+    train_online(quota_run, 0)
+    logged = json.loads((quota_out / "updates.jsonl").read_text())["metrics"]
+    assert logged["snapshot_category_coverage_rate.mid_guard"] == 1
+    assert logged["snapshot_character_coverage_rate.5"] == 1
+    assert logged["snapshot_character_coverage_rate.6"] == 1
+    assert logged["snapshot_duplicates"] > 0
+    state = torch.load(quota_out / "checkpoint.pt", weights_only=True)["snapshot_quota"]
+    assert state["snapshots"]["pool_sha"] == recipe.snapshotPoolSha256
+    assert state == quota_run.quota_state
+    resumed_out = tmp_path / "quota_resumed"
+    resumed = TrainingRun("ppo", quota, resumed_out, resume=quota_out / "checkpoint.pt")
+    train_online(resumed, 0)
+    resumed_metrics = json.loads((resumed_out / "updates.jsonl").read_text())["metrics"]
+    assert resumed_metrics["snapshot_character_coverage_rate.6"] == 1
+    assert resumed_metrics["snapshot_duplicates"] > logged["snapshot_duplicates"]

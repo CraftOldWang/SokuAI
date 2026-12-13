@@ -1,0 +1,19 @@
+{
+  "gateVersion": 2,
+  "gates": {
+    "bo3": { "label": "BO3 wins", "metric": "bo3", "operator": "≥", "threshold": 2 },
+    "roundPct": { "label": "Round win %", "metric": "round_win_pct", "operator": "≥", "threshold": 10 },
+    "damagePerRound": { "label": "Damage / round", "metric": "damage_per_round", "operator": "≥", "threshold": 4500 },
+    "offenseInitiation": { "label": "Offense initiation %", "metric": "offense_pct", "operator": "≥", "threshold": 30 },
+    "multiConversion": { "label": "Multi-hit %", "metric": "multi_hit_pct", "operator": "≥", "threshold": 45 },
+    "passiveInputShare": { "label": "Passive input %", "metric": "passive_input_pct", "operator": "≤", "threshold": 65 },
+    "midWhiffs": { "label": "Mid-range whiff %", "metric": "mid_whiff_pct", "operator": "≤", "threshold": 40 }
+  },
+  "legacyPassiveGate": {
+    "key": "passiveShare",
+    "label": "Passive %",
+    "metric": "passive_pct",
+    "operator": "≤",
+    "threshold": 86
+  }
+}
