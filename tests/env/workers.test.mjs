@@ -281,7 +281,13 @@ test('V4 exporter writes aligned card tokens and observation rows', async (t) =>
     ],
     { encoding: 'utf8', timeout: 240_000 },
   );
-  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  // A single matchup has a constant opponent identity.
+  assert.equal(run.status, 1, run.error?.message ?? run.stderr);
+  assert.match(run.stderr, /health gate #1 failed/);
+  const health = JSON.parse(await readFile(join(out, 'health.json'), 'utf8'));
+  assert.equal(health.passed, false);
+  assert.equal(health.invalid_token_count, 0);
+  assert.ok(health.unexpected_constant_columns.includes('environment.character2'));
   const meta = JSON.parse(await readFile(join(out, 'meta.json'), 'utf8'));
   assert.equal(meta.featureVersion, 4);
   assert.equal(meta.schema, MACRO_V4_SCHEMA);

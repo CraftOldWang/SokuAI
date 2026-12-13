@@ -270,7 +270,7 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
             capture_output=True,
             timeout=30,
         )
-    subprocess.run(
+    exported = subprocess.run(
         [
             "node",
             "ml/datasets/export-macro-dataset.ts",
@@ -287,9 +287,15 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
             "--blocks",
             "self,actions,projectiles,environment,myon,cards,macro-context",
         ],
-        check=True,
+        capture_output=True,
         timeout=45,
     )
+    # Two 100-frame fixtures have constant core columns. The exporter keeps the
+    # audited files for inspection and returns failure for this tiny sample.
+    assert exported.returncode == 1 and b"health gate #1 failed" in exported.stderr
+    health = json.loads((dataset / "health.json").read_text())
+    assert not health["passed"] and health["checks"]["unexpected_constant_columns"]["value"]
+    assert health["invalid_token_count"] == health["raw_nonfinite_before_sanitization"] == 0
     all_rows = BCDataset.load(dataset)
     train = BCDataset.load(dataset, split="train", block_ids=starter("bc").blockIds)
     val = BCDataset.load(dataset, split="val")

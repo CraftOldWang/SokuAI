@@ -7,11 +7,19 @@ import { readFile } from 'node:fs/promises';
 import {
   computeContractFingerprint,
   assertContractCompatible,
+  modelFingerprints,
   type ModelFingerprints,
 } from '../../contracts/index.ts';
-import { verifyModelContracts } from './checkpoint.ts';
 import { createLayout, type FeatureLayout } from '../../features/index.ts';
 import { JsMacroBackend, type MacroModel } from './backend.ts';
+
+// Track 2 extends the global contract while preserving the audited P7 layout exactly.
+const historicalObservationLayouts = new Map([
+  [
+    '7a938aa2babd9da72de6d7cd2c7bd2452a5b11ee92b6c5f333b47c2072ef8b80',
+    'aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e',
+  ],
+]);
 
 /** 磁盘模型还须携带动作和观测的指纹。 */
 export type ModelSource = MacroModel & {
@@ -44,7 +52,12 @@ function checkEmbeddings(source: ModelSource, layout: FeatureLayout) {
     } else if (block.id === 'cards') {
       group('self_card_emb', tokens / 2, 257, 8);
       group('opp_card_emb', tokens / 2, 257, 8);
-    } else if (block.id === 'projectiles') group('owner_emb', tokens, 3, 8);
+    } else if (block.id === 'projectiles') {
+      group('owner_emb', tokens, 3, 8);
+    } else if (block.id === 'move-timing') {
+      group('action_category_emb', 2, 18, 8);
+      group('character_action_emb', 2, 40961, 8);
+    }
   }
   if (index !== layout.tokenDim) throw Error('Unknown token block');
 }
@@ -52,7 +65,6 @@ function checkEmbeddings(source: ModelSource, layout: FeatureLayout) {
 export function decodeMacroModel(source: ModelSource) {
   if (source?.arch !== 'gru_macro' || !source.recipe || !source.weights)
     throw Error('Expected a gru_macro recipe');
-  verifyModelContracts(source.fingerprints);
   const {
     blockIds,
     layoutFingerprint,
@@ -70,8 +82,18 @@ export function decodeMacroModel(source: ModelSource) {
     typeof s.observeForcedSpan !== 'boolean'
   )
     throw Error('Invalid macro recipe');
+  const layout = createLayout(blockIds, layoutFingerprint);
+  const current = modelFingerprints();
+  const { actionsFingerprint, observationFingerprint } = source.fingerprints ?? {};
+  if (typeof actionsFingerprint !== 'string' || typeof observationFingerprint !== 'string')
+    throw Error('Missing contract fingerprint');
+  assertContractCompatible(current.actionsFingerprint, actionsFingerprint);
+  if (
+    source.schemaVersion !== 2 ||
+    historicalObservationLayouts.get(observationFingerprint) !== layout.fingerprint
+  )
+    assertContractCompatible(current.observationFingerprint, observationFingerprint);
   if (source.modelFingerprint !== undefined) {
-    const { actionsFingerprint, observationFingerprint } = source.fingerprints;
     assertContractCompatible(
       computeContractFingerprint({
         arch: source.arch,
@@ -84,7 +106,6 @@ export function decodeMacroModel(source: ModelSource) {
       source.modelFingerprint,
     );
   }
-  const layout = createLayout(blockIds, layoutFingerprint);
   if (source.schemaVersion === 2) checkEmbeddings(source, layout);
   else if (source.schemaVersion !== undefined && source.schemaVersion !== 1)
     throw Error('Unsupported model schema');

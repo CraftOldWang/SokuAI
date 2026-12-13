@@ -32,6 +32,13 @@ class ActionContract:
     delayBuckets: tuple[int, ...]
 
 
+class TokenGroup(TypedDict):
+    name: str
+    count: int
+    rows: int
+    width: int
+
+
 class DenseBlockSpec(TypedDict):
     """用 width 指定连续特征占用的 float32 列数，可附带离散字段名。"""
 
@@ -39,6 +46,8 @@ class DenseBlockSpec(TypedDict):
     dtype: Literal["float32"]
     width: int
     tokens: NotRequired[list[str]]
+    denseFields: NotRequired[list[str]]
+    tokenGroups: NotRequired[list[TokenGroup]]
 
 
 class TokenBlockSpec(TypedDict):

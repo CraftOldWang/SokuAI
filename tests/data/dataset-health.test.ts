@@ -1,40 +1,116 @@
-/** 验证导出后的健康检查能通过正常数据，并发现尺度、死列和时序回归。 */
+/** 用小型二进制列验证导出后的健康报告。 */
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createLayout } from '../../features/index.ts';
+import { loadMatchData, startMatch } from '../../battle/engine.ts';
+import { createLayout, FeatureWriter, track2BlockIds } from '../../features/index.ts';
 import { writeDatasetHealth } from '../../ml/datasets/health.ts';
 
-test('dataset health checks written dense columns and replay attack reachability', async (t) => {
+const sample = { attacks: 100, missed: 2, afterBasic: 10, missedAfterBasic: 0 };
+
+test('gate checks every column, raw and stored values, and the exact reachability threshold', async (t) => {
   const folder = await mkdtemp(join(tmpdir(), 'th123-dataset-health-'));
   t.after(() => rm(folder, { recursive: true, force: true }));
-  const file = join(folder, 'dense.f32');
-  const layout = createLayout(['environment', 'self', 'projectiles']);
+  const layout = createLayout([...track2BlockIds].reverse());
   const width = layout.denseDim + layout.entityCapacity;
   const values = new Float32Array(width * 2);
-  const self = layout.entries[1].denseOffset;
-  for (let row = 0; row < 2; row++) {
-    const environment = [0, 1, 2, 3, 6, 7, 11, 12, 13];
-    const player = [0, 1, 2, 6, 7, 8, 15, 16, 23].map((i) => self + i);
-    for (const i of [...environment, ...player]) values[row * width + i] = 1;
+  const tokens = new Int32Array(layout.tokenDim * 2);
+  const entry = (id: string) => layout.entries.find((e) => e.block.id === id)!;
+  const env = entry('environment').denseOffset;
+  const myon = entry('myon').denseOffset;
+  const move = entry('move-timing');
+  const threats = entry('projectile-threats').denseOffset;
+  const combat = entry('combat-state').denseOffset;
+  async function check(missed = 2, raw = 0) {
+    await writeFile(join(folder, 'dense.f32'), Buffer.from(values.buffer));
+    await writeFile(join(folder, 'tokens.i32'), Buffer.from(tokens.buffer));
+    return writeDatasetHealth(folder, layout, 2, { ...sample, missed }, undefined, raw);
   }
-  values[4] = values[width + self + 3] = 1;
-  await writeFile(file, Buffer.from(values.buffer));
-  const sample = { attacks: 100, missed: 2, afterBasic: 10, missedAfterBasic: 0 };
-  const pass = await writeDatasetHealth(folder, layout, 2, sample);
+  values.fill(1, width);
+  values[width + env + 17] = 0;
+  values[myon] = 1;
+  values[width + myon + 16] = 0;
+  values.fill(0, width + threats + 65, width + threats + 80);
+  values[width + combat] = 10;
+  tokens.set([17, 0, 40960, 1], move.tokenOffset);
+  const pass = await check();
   assert.equal(pass.passed, true);
   assert.equal(pass.checks.missed_attack_ratio.value, 0.02);
+  assert.equal(pass.checks.max_abs_dense.threshold, 10);
   assert.equal(pass.core_columns['environment.airborne'].std, 0.5);
+  assert.equal(pass.columns.length, width);
+  assert.deepEqual(pass.columns[combat], {
+    name: 'combat-state.self.grazeFrames',
+    min: 0,
+    max: 10,
+    mean: 5,
+    std: 5,
+    nonzero_count: 1,
+    is_constant: false,
+  });
+  assert.equal(pass.expected_sparse_constant_columns.length, 18);
+  assert.deepEqual(pass.constant_columns, pass.expected_sparse_constant_columns);
   assert.deepEqual(JSON.parse(await readFile(join(folder, 'health.json'), 'utf8')), pass);
+  const missingIdentity = await writeDatasetHealth(
+    folder,
+    layout,
+    2,
+    sample,
+    undefined,
+    0,
+    new Set([0]),
+  );
+  assert.deepEqual(missingIdentity.unexpected_constant_columns, ['environment.character0']);
+  assert.equal(missingIdentity.passed, false);
 
-  values[4] = 0;
-  values[layout.entries[2].denseOffset] = 16_458_257;
-  await writeFile(file, Buffer.from(values.buffer));
-  const fail = await writeDatasetHealth(folder, layout, 2, { ...sample, missed: 3 });
-  assert.equal(fail.passed, false);
-  assert.equal(fail.checks.max_abs_dense.value, 16_458_257);
-  assert.deepEqual(fail.checks.constant_zero_core_columns.value, ['environment.airborne']);
-  assert.ok(Object.values(fail.checks).every((check) => !check.passed));
+  assert.equal((await check(3)).passed, false);
+  assert.equal((await check(2, 1)).passed, false);
+  values[width + combat] = 10.01;
+  assert.equal((await check()).passed, false);
+  values[width + combat] = Infinity;
+  const inf = await check();
+  assert.equal(inf.passed, false);
+  assert.equal(inf.nonfinite_dense, 1);
+  values[width + combat] = 1;
+
+  for (const [index, constant, name] of [
+    [env + 4, 0, 'environment.airborne'],
+    [myon + 1, 0, 'myon[1]'],
+    [combat, 1, 'combat-state.self.grazeFrames'],
+    [move.denseOffset, -1, 'move-timing.self.startup'],
+    [threats + 51, 0, 'projectile-threats.enemyCluster2.count'],
+  ] as const) {
+    values[index] = values[width + index] = constant;
+    const fail = await check();
+    assert.equal(fail.passed, false);
+    assert.deepEqual(fail.unexpected_constant_columns, [name]);
+    values[index] = 0;
+    values[width + index] = 1;
+  }
+  tokens.set([18, -1, 40961, -1], move.tokenOffset);
+  tokens[entry('cards').tokenOffset] = 257;
+  tokens[entry('actions').tokenOffset] = 1025;
+  tokens[entry('projectiles').tokenOffset] = 3;
+  const invalid = await check();
+  assert.equal(invalid.passed, false);
+  assert.equal(invalid.invalid_token_count, 7);
+});
+
+test('raw NaN and infinity survive sanitization as diagnostics only', async () => {
+  const data = await loadMatchData();
+  const state = startMatch(data);
+  const writer = new FeatureWriter(createLayout(['self', 'cards']));
+  const input = { state, data, side: 0 as const };
+  writer.write(input);
+  assert.equal(writer.rawNonfiniteBeforeSanitization, 0);
+  const self = state.players[0];
+  self.speedX = Infinity;
+  self.untech = NaN;
+  self.comboRate = NaN;
+  self.hand.cards = [{ id: 201, cost: NaN }];
+  assert.ok(writer.write(input).dense.every(Number.isFinite));
+  assert.equal(writer.rawNonfiniteBeforeSanitization, 4);
+  assert.equal(new FeatureWriter().rawNonfiniteBeforeSanitization, 0);
 });

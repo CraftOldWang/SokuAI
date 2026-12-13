@@ -5,6 +5,8 @@
 
 export type {
   ActionSequence,
+  AttackBox,
+  MoveFrame,
   BattleData,
   Box,
   Pose,

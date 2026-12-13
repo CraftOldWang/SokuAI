@@ -6,7 +6,7 @@
 import type { FeatureBlock } from '../types.ts';
 import type { PlayerState } from '../../battle/types.ts';
 import { isOnGround } from '../../battle/queries/index.ts';
-import { boundFeature } from './range.ts';
+import { boundFeature, finiteOr } from './range.ts';
 
 const STAGE_MIN_X = 40;
 const STAGE_MAX_X = 1240;
@@ -24,7 +24,7 @@ export function writeSelfFeatures(self: PlayerState, out: Float32Array, airborne
   out[5] = distBackWall / 1280;
   out[6] = self.hp / 10000;
   out[7] = self.spirit / 1000;
-  out[8] = (self.maxSpirit || 1000) / 1000;
+  out[8] = boundFeature(self.maxSpirit / 1000) || 1;
   out[9] = self.hitstop / 20;
   out[10] = self.airDashCount / 3;
   out[11] = self.groundDashCount / 3;
@@ -56,7 +56,7 @@ export const selfCore: FeatureBlock = {
     out[21] = self.collisionType === 1 || self.collisionType === 7 ? 1 : 0;
     out[22] = self.poseDuration > 0 ? Math.min(2, self.poseFrame / self.poseDuration) : 0;
     out[23] = sequenceProgress(self);
-    out[24] = Number.isFinite(self.comboRate) ? self.comboRate : 1;
+    out[24] = finiteOr(self.comboRate, 1);
     out[25] = (self.comboDamage ?? 0) / 5000;
     out[26] = (self.realLimit ?? 0) / 100;
     out[27] = self.damageLimited ? 1 : 0;

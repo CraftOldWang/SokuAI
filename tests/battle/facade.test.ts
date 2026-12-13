@@ -20,6 +20,12 @@ import { extractBattleEvents } from '../../battle/events.ts';
 import { ForecastSession, setForecastAction } from '../../battle/forecast/index.ts';
 import { getInstrumentedEngine } from '../../battle/instrumentation.ts';
 import * as query from '../../battle/queries/index.ts';
+import {
+  BORDER_ESCAPE_LOCK,
+  GRAZEABLE,
+  PLAYER_WEATHER,
+  SPIRIT_REGEN_DELAY,
+} from '../../battle/queries/combat-fields.ts';
 import { LocalSimulatorRuntime, type GameRuntime } from '../../battle/runtime.ts';
 import {
   cloneBattleState,
@@ -27,6 +33,7 @@ import {
   serializeBattleState,
 } from '../../battle/state.ts';
 import { createBattleView } from '../../battle/view.ts';
+import type { BattleData, BattleObject, Side } from '../../battle/types.ts';
 
 const data = await loadMatchData([CHARACTER_ID.REIMU, CHARACTER_ID.YOUMU]);
 const initial = startMatch(data);
@@ -84,6 +91,211 @@ test('combat queries read players, objects, collision data and move frames witho
   assert.equal(query.recoveryLeft(tail, 0, 1, true), 3);
   assert.equal(query.recoveryLeft(tail, 0, 1, false), 0);
   assert.deepEqual(state, initial);
+});
+
+test('combat state distinguishes guard stances, guard time, spirit delay and border escape', () => {
+  const state = cloneBattleState(initial);
+  const player = state.players[0];
+  const context = { state, data };
+  const memory = new DataView(player.mem.buffer, player.mem.byteOffset, player.mem.byteLength);
+  Object.assign(player, { actionId: 150, sequenceId: 0, poseId: 0, poseFrame: 1, hitstop: 5 });
+  const timing = query.getMoveFrameTiming(data, player.characterId, player.actionId);
+  assert.ok(timing && timing.total > 1);
+  assert.equal(query.getGuardRemainingFrames(data, player), timing.total - 1 + 5);
+  player.poseId = 999;
+  assert.equal(query.getGuardRemainingFrames(data, player), 5);
+  assert.deepEqual([150, 153, 154, 157, 158, 159, 162, 163, 166, 167].map(query.getGuardStance), [
+    'high',
+    'high',
+    'low',
+    'low',
+    'air',
+    'wrong-high',
+    'wrong-high',
+    'wrong-low',
+    'wrong-low',
+    null,
+  ]);
+  assert.deepEqual(
+    [87, 88, 89, 96, 97, 98, 99, 197, 198, 199].filter(query.isCombatKnockdownOrWakeup),
+    [88, 89, 96, 97, 98, 197, 198, 199],
+  );
+
+  memory.setInt16(SPIRIT_REGEN_DELAY, -19, true);
+  assert.equal(query.getSpiritRegenDelayFrames(player), -19);
+  assert.equal(query.isBorderEscapeLocked(player), false);
+  assert.equal(query.canAttemptBorderEscape(context, player), true);
+  memory.setUint8(BORDER_ESCAPE_LOCK, 1);
+  assert.equal(query.isBorderEscapeLocked(player), true);
+  assert.equal(query.canAttemptBorderEscape(context, player), false);
+  assert.equal(query.getSpiritRegenDelayFrames(player), -19);
+  memory.setUint8(BORDER_ESCAPE_LOCK, 0);
+  player.maxSpirit = 199;
+  memory.setInt32(PLAYER_WEATHER, 65536, true);
+  assert.equal(query.canAttemptBorderEscape(context, player), false);
+  memory.setInt32(PLAYER_WEATHER, WEATHER_ID.SUNNY, true);
+  assert.equal(query.canAttemptBorderEscape(context, player), true);
+  player.positionY = 120;
+  assert.equal(query.canAttemptBorderEscape(context, player), false);
+  player.actionId = 158;
+  assert.equal(query.canAttemptBorderEscape(context, player), true);
+  player.actionId = 159;
+  assert.equal(query.canAttemptBorderEscape(context, player), false);
+
+  Object.assign(player, {
+    positionX: 1190,
+    actionId: 500,
+    poseCancellable: false,
+    collisionType: 0,
+  });
+  assert.equal(query.getNearestWallDistance(player), 50);
+  assert.equal(query.isUncontactedLockedSpecial(player), true);
+  player.collisionType = 1;
+  assert.equal(query.isUncontactedLockedSpecial(player), false);
+  assert.equal(query.getGuardRemainingFrames(data, player), 0);
+
+  player.hand.cards = [
+    { id: 200, cost: 3 },
+    { id: 201, cost: 4 },
+  ];
+  assert.equal(query.getTopCardAffordable(state, player), false);
+  memory.setInt32(PLAYER_WEATHER, WEATHER_ID.CLOUDY, true);
+  assert.equal(query.getTopCardAffordable(state, player), true);
+  player.hand.cards.length = 1;
+  assert.equal(query.getTopCardAffordable(state, player), false);
+  memory.setInt32(PLAYER_WEATHER, WEATHER_ID.MOUNTAIN_VAPOR, true);
+  assert.equal(query.getTopCardAffordable(state, player), true);
+  player.hand.cards.length = 0;
+  assert.equal(query.getTopCardAffordable(state, player), false);
+});
+
+test('projectile threat summary ranks eligible enemy objects and V5 clusters without mutating the frame', () => {
+  const state = cloneBattleState(initial);
+  const self = state.players[0];
+  const opp = state.players[1];
+  const [template] = query.listActiveObjects(state.objectManagers[0]);
+  const group = data.actionSequences(CHARACTER_ID.YOUMU, 300);
+  assert.ok(group.kind === 'ok' && group.sequences[0].frames);
+  const sequence = group.sequences[0];
+  const active = sequence.frames![3];
+  const assetData: BattleData = {
+    ...data,
+    actionSequences(character, action) {
+      if (action < 801 || action > 805) return data.actionSequences(character, action);
+      const attacking = action === 801 || action === 804;
+      return {
+        kind: 'ok',
+        origin: 'sourced',
+        resolvedActionId: action,
+        sequences: [
+          {
+            ...sequence,
+            actionLock: action === 801 ? 30 : action === 805 ? 65535 : 1,
+            frames: [
+              {
+                ...active,
+                attackBoxes: attacking ? active.attackBoxes : [],
+                attackFlags: { ...active.attackFlags, value: action === 804 ? 0 : GRAZEABLE },
+                traits: { ...active.traits, damage: attacking ? 600 : 0 },
+              },
+            ],
+          },
+        ],
+      };
+    },
+  };
+  function object(
+    owner: Side,
+    slot: number,
+    actionId: number,
+    dx: number,
+    fields: Partial<BattleObject> = {},
+  ): BattleObject {
+    const target = owner === 0 ? opp : self;
+    return {
+      ...template,
+      owner,
+      ally: owner,
+      opponent: owner === 0 ? 1 : 0,
+      handle: (1 << 16) | slot,
+      positionX: target.positionX + dx,
+      positionY: target.positionY,
+      speedX: 2,
+      speedY: 0,
+      direction: DIRECTION.LEFT,
+      actionId,
+      sequenceId: 0,
+      poseId: 0,
+      ownerFrame: null,
+      collisionType: 0,
+      collisionLimit: 2,
+      lifetime: 10,
+      currentFrame: 5,
+      customRect: null,
+      ...fields,
+    };
+  }
+  const enemies = [
+    object(1, 0, 801, 40),
+    object(1, 1, 801, 100, { collisionLimit: 4, speedX: 4, currentFrame: 10 }),
+    object(1, 2, 802, 180, { ownerFrame: { actionId: 804, sequenceId: 0, poseId: 0 } }),
+    object(1, 3, 803, 5),
+    object(1, 4, 801, 10, { lifetime: 0 }),
+    object(1, 5, 801, 12, { collisionType: 2 }),
+    object(1, 6, 801, 14, { collisionLimit: 255 }),
+    object(1, 7, 801, 16, { ally: 0 }),
+    object(1, 8, 805, 90, {
+      customRect: { left: 0, right: 1, top: 0, bottom: 1, w10: 0, w12: 0, w14: 0 },
+    }),
+  ];
+  const friends = [object(0, 0, 803, -40)];
+  for (const [side, slots] of [
+    [0, friends],
+    [1, enemies],
+  ] as const) {
+    state.objectManagers[side] = {
+      slots,
+      order: slots.map((entry) => entry.handle),
+      nextBase: 2,
+      unusedIndexes: [],
+    };
+  }
+  state.players[0].direction = DIRECTION.RIGHT;
+  const before = cloneBattleState(state);
+  const scratch = query.createProjectileThreatScratch();
+  const summary = query.collectProjectileThreatSummary(state, assetData, 0, scratch);
+
+  assert.deepEqual(
+    [summary[1], summary[6], summary[11], summary[16]],
+    [40, 90, 100, 180].map((x) => x / 1280),
+  );
+  assert.equal(summary[3], -2 / 20);
+  assert.equal(summary[22], 180 / 1280);
+  assert.equal(summary[28], 1);
+  assert.equal(summary[29], 0.6);
+  assert.equal(summary[34], 1 / 16);
+  assert.equal(summary[36], Math.log1p(2) / Math.log1p(24));
+  assert.equal(summary[37], 40 / 1280);
+  assert.equal(summary[39], -3 / 20);
+  assert.equal(summary[41], 30 / 600);
+  assert.equal(summary[46], 5 / 120);
+  assert.equal(summary[47], 4 / 16);
+  assert.equal(summary[48], Math.log1p(6) / Math.log1p(64));
+  assert.equal(summary[64], -1 / 16);
+  assert.equal(summary[65], 0);
+  assert.equal(summary[80], 1);
+  assert.equal(summary[82], -40 / 1280);
+  assert.equal(summary[87], 0);
+  assert.deepEqual(state, before);
+
+  const mirrored = cloneBattleState(state);
+  mirrored.players[0].direction = DIRECTION.LEFT;
+  assert.equal(query.collectProjectileThreatSummary(mirrored, assetData, 0, scratch), summary);
+  assert.equal(summary[1], -40 / 1280);
+  assert.equal(summary[3], 2 / 20);
+  for (const manager of mirrored.objectManagers) manager.order = [];
+  query.collectProjectileThreatSummary(mirrored, assetData, 0, scratch);
+  assert.ok(summary.every((value) => value === 0));
 });
 
 test('a view retains the frame it describes and exposes no player memory', () => {

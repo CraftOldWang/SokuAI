@@ -1164,7 +1164,9 @@ import {
         input,
         windowsHide: true,
       });
-      assert.equal(r.status, 0, r.stderr.toString());
+      // The 250-frame export is too short to exercise the core observation columns.
+      assert.equal(r.status, 1, r.stderr.toString());
+      assert.match(r.stderr.toString(), /health gate #1 failed/);
       return r.stdout;
     };
     const corpus = new URL('../../data/web-collect-rep/soku-top10-high/', import.meta.url);
@@ -1189,6 +1191,10 @@ import {
       join(dir, 'data'),
     ]);
     const meta = JSON.parse(await readFile(join(dir, 'data', 'meta.json')));
+    const health = JSON.parse(await readFile(join(dir, 'data', 'health.json')));
+    assert.equal(health.passed, false);
+    assert.equal(health.invalid_token_count, 0);
+    assert.ok(health.checks.unexpected_constant_columns.value.length > 0);
     assert.deepEqual(
       [meta.macroMode, meta.charId, meta.selfDim, meta.envDim, meta.episodes[0].side],
       ['generic', 2, 77, 91, 1],

@@ -12,7 +12,7 @@ import type {
 } from '../../battle/types.ts';
 import type { FeatureBlock } from '../types.ts';
 import { boundFeature } from './range.ts';
-import { readActorInt16 as short } from '../../battle/queries/index.ts';
+import { hasMyonFlag, hasMyonTimer, hasCloneFlag } from '../../battle/queries/index.ts';
 import {
   persistentMyon,
   coverShots,
@@ -21,7 +21,7 @@ import {
 } from '../../macro/mechanics/myon.ts';
 
 // 23 维按相对槽位写入：0–6 为本体存在、相对敌我位置和速度，7–14 为序列标志、动作帧与剩余忙碌时间。
-// 15–16 读取 mem[2257] 和偏移 2258 的 i16 标志；17 是掩护弹数，18–21 是距对手最近的掩护弹相对位置与速度。
+// 15–16 为半灵状态标志；17 是掩护弹数，18–21 是距对手最近的掩护弹相对位置与速度。
 // 22 为调用方跟踪的可取消接触经过时间除以 30。
 export const MYON_FEATURES = 23;
 /** 从 at 起写半灵和最近掩护弹的相对运动，cancelContactAge 以帧传入。 */
@@ -64,8 +64,8 @@ export function writeMyonFeatures(
       at,
     );
   }
-  out[at + 15] = +!!p.mem[2257];
-  out[at + 16] = +!!short(p, 2258);
+  out[at + 15] = +hasMyonFlag(p);
+  out[at + 16] = +hasMyonTimer(p);
   const shots = coverShots(state, side);
   out[at + 17] = boundFeature(shots.length / 4, 0);
   if (shots.length) {
@@ -83,8 +83,8 @@ export function writeCloneFeatures(out: Float32Array, offset: number, p: PlayerS
     active = timer > 0;
   out[offset] = +active;
   out[offset + 1] = Math.max(0, Math.min(1, timer / 600));
-  out[offset + 2] = +(active && !!p.mem?.[2264]);
-  out[offset + 3] = +(active || !!p.mem?.[2257]);
+  out[offset + 2] = +(active && hasCloneFlag(p));
+  out[offset + 3] = +(active || hasMyonFlag(p));
 }
 export const myon: FeatureBlock = {
   id: 'myon',

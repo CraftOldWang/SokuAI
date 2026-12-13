@@ -160,6 +160,39 @@ const rivals = [
   [13, 'iku_ppo_macro_v3_4_normal_final'],
 ];
 
+test('frozen v5.3 and v3.4 actors receive legacy widths, zero airborne inputs and cadence 4', async () => {
+  for (const [character, name, selfWidth, envWidth] of [
+    [5, 'youmu_ppo_macro_v5_3_final', 142, 215],
+    [2, 'sakuya_ppo_macro_v3_4_normal_final', 115, 91],
+  ]) {
+    const policy = await loadModel(inferenceModelPath(name));
+    const data = await loadMatchData(character, 5);
+    const state = startMatch(data, character, 7, 14, 5);
+    for (const p of state.players) p.positionY = 90;
+    let observed = false;
+    const agent = createAgent(
+      {
+        ...policy,
+        macroRuntime: {
+          ...policy.macroRuntime,
+          createMacroExecutor(options) {
+            assert.equal(options.basicHoldCadence, 4);
+            return policy.macroRuntime.createMacroExecutor(options);
+          },
+        },
+        forward(self, env, ...rest) {
+          assert.deepEqual([self.length, env.length, self[3], env[4]], [selfWidth, envWidth, 0, 0]);
+          observed = true;
+          return policy.forward(self, env, ...rest);
+        },
+      },
+      { data, side: 0, temp: 0, rng: makeRng(7) },
+    );
+    agent.word(state);
+    assert.ok(observed);
+  }
+});
+
 async function rivalReplay(charId, model) {
   const corpus = new URL(
     `../../data/web-collect-rep/${charId === 13 ? 'soku-iku-high' : 'soku-top10-high'}/`,

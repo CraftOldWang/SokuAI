@@ -5,6 +5,7 @@
 
 import type { BattleState, Side, HandCard } from '../../battle/types.ts';
 import type { FeatureBlock } from '../types.ts';
+import { finiteOr } from './range.ts';
 import { cardWeather, canCycleCardNow } from '../../macro/mechanics/cards.ts';
 
 export const HAND_SLOTS = 5;
@@ -44,7 +45,7 @@ export function writeMacroV4CardFeatures(
     const card = cards[slot];
     const token = cardToken(card);
     const id = token - 1;
-    const cost = Number.isFinite(card?.cost) ? card.cost : 0;
+    const cost = finiteOr(card?.cost, 0);
     const required = weather === 11 ? 1 : Math.max(1, cost - (weather === 2 ? 1 : 0));
     const affordable = token > 0 && cards.length >= required;
     const spell = id >= 200;

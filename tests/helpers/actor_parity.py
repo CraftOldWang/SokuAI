@@ -39,16 +39,27 @@ def reference(folder: Path, policy: Policy, dense: torch.Tensor, tokens: torch.T
     (folder / "reference.json").write_text(json.dumps(rows), encoding="utf8")
 
 
-def fixture(folder: Path) -> None:
+def fixture(
+    folder: Path, block_ids: tuple[str, ...] = ("cards", "projectiles", "actions", "self")
+) -> None:
     """固定种子生成含全部词表的跨语言基准，覆盖标准差下限。"""
     torch.manual_seed(91)
-    model = Policy(StateEncoder(("cards", "projectiles", "actions", "self"), 64))
+    model = Policy(StateEncoder(block_ids, 64))
     enc = model.encoder
     dense = torch.randn(128, enc.layout.dense_dim + enc.layout.capacity) * 0.3 + 0.7
     dense[:, enc.layout.dense_dim :] = torch.randint(0, 2, (128, enc.layout.capacity))
     dense[:, 1] = 0.8
     dense[64:, 1] = 0
     tokens = torch.cat([torch.randint(-1, g.rows + 1, (128, g.count)) for g in enc.groups], dim=1)
+    if "move-timing" in block_ids:
+        offset = 0
+        for group in enc.groups:
+            if group.name in ("action_category_emb", "character_action_emb"):
+                # Exercise padding, both ends of each vocabulary, and both invalid boundaries.
+                tokens[:4, offset : offset + 2] = torch.tensor(
+                    [[0, group.rows - 1], [group.rows, -1], [1, 0], [group.rows - 1, 1]]
+                )
+            offset += group.count
     enc.fit_dense(dense[:64])
     export_weights(model, folder / "actor.json")
     reference(folder, model, dense, tokens)

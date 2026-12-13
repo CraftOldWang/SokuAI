@@ -4,10 +4,12 @@
  */
 
 import type { FeatureBlock } from '../types.ts';
-import { listActiveObjects } from '../../battle/queries/index.ts';
+import { collectLegacyProjectileSlots } from '../../battle/queries/index.ts';
+import type { BattleObject } from '../../battle/types.ts';
 import { boundFeature } from './range.ts';
 
 const ENEMY_SLOTS = 12;
+const slots: Readonly<BattleObject>[] = [];
 
 /** 以场地尺度和常见移动速度归一化，敌方编号为一，己方为二。 */
 export const projectiles: FeatureBlock = {
@@ -20,9 +22,11 @@ export const projectiles: FeatureBlock = {
       const owner = friendly ? side : 1 - side;
       let slot = friendly ? ENEMY_SLOTS : 0;
       const end = friendly ? validityMask.length : ENEMY_SLOTS;
-      for (const obj of listActiveObjects(state.objectManagers[owner])) {
-        if (slot === end) break;
-        if (!obj || obj.actionId === 899 || obj.collisionLimit <= 0) continue;
+      for (const obj of collectLegacyProjectileSlots(
+        state.objectManagers[owner],
+        end - slot,
+        slots,
+      )) {
         const at = slot * 4;
         dense[at] = boundFeature(((obj.positionX - self.positionX) * facing) / 1280);
         dense[at + 1] = boundFeature((obj.positionY - self.positionY) / 600);
@@ -31,6 +35,7 @@ export const projectiles: FeatureBlock = {
         tokens[slot] = friendly ? 2 : 1;
         validityMask[slot++] = 1;
       }
+      slots.length = 0;
     }
   },
 };

@@ -5,6 +5,7 @@
 
 // 链路 1｜从角色动作、效果和卡表资源构建模拟器数据。startMatch 返回开战状态，advance 接收双方输入推进一帧。
 import { readFile } from 'node:fs/promises';
+import { registerMoveActions } from './queries/move-timing.ts';
 import { advanceFrame as advance, replayStepper } from './core/advance-frame.mjs';
 import {
   Ha as fighting,
@@ -145,7 +146,29 @@ export async function loadMatchAssets(...args: MatchArgs): Promise<MatchAssets> 
   };
 }
 
-export const attachMatchData = createData;
+function* actionIds(pattern?: Pattern<'move'>) {
+  if (!pattern) return;
+  yield* pattern.byAction.keys();
+  for (const clone of pattern.clones) yield clone.actionId;
+}
+
+function* moveActions(patterns: MatchAssets['movePatterns']) {
+  const common = new Set(actionIds(patterns.get(-1)));
+  for (const [character, pattern] of patterns) {
+    if (character === -1) continue;
+    const ids = new Set(common);
+    for (const id of actionIds(pattern)) ids.add(id);
+    yield [character, ids] as const;
+  }
+}
+
+/** 注册可用动作，首次查询时才解码共享资源并构建时序索引。 */
+export function attachMatchData(assets?: Parameters<typeof createData>[0]) {
+  const data = createData(assets);
+  if (assets && 'movePatterns' in assets && assets.movePatterns)
+    registerMoveActions(data, moveActions(assets.movePatterns));
+  return data;
+}
 
 /** 用给定角色、种子和场地建局并推进到战斗阶段。 */
 export function startMatch(

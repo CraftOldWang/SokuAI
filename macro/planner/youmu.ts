@@ -11,7 +11,7 @@ import {
   cloneYoumuTrainingFrame,
   type AdvanceOptions,
 } from '../../battle/forecast/index.ts';
-import { isOnGround as onGround } from '../../battle/queries/index.ts';
+import { isBorderEscapeLocked, isOnGround as onGround } from '../../battle/queries/index.ts';
 import { youmuReplayPlan } from '../timeline/youmu.ts';
 import { deliveryAllowed } from '../mechanics/myon.ts';
 import { canScheduleCardCycle } from '../mechanics/cards.ts';
@@ -175,8 +175,7 @@ const TIMELINE = 24;
 // Named offsets from the ported Youmu and common player programs.
 // 以下为角色 mem 的字节偏移。2000 记录受身选择，2036 是蓄力标志；short 按小端读取有符号 16 位值。
 const TECH_CHOICE = 2000,
-  USED_SKILL = 2048,
-  BORDER_LOCK = 2062;
+  USED_SKILL = 2048;
 const CARD_LOCK = 2102,
   PENNY_LATCH = 2108,
   ATTACK_LOCK = 2124,
@@ -555,7 +554,7 @@ export function targetAt(ctx: Context, macro: number, tick: number) {
   if (macro >= 21 && macro <= 24) {
     if (
       !(flag & 3) ||
-      byte(p, BORDER_LOCK) ||
+      isBorderEscapeLocked(p) ||
       (ctx.opp.actionId >= 600 && ctx.opp.actionId <= 689) ||
       (p.maxSpirit < 200 && ctx.weather !== 0)
     )

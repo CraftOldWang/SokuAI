@@ -114,6 +114,13 @@ def embedding_groups(layout: Layout) -> tuple[EmbeddingGroup, ...]:
             )
         elif block == "projectiles":
             groups.append(EmbeddingGroup("owner_emb", capacity, 3, 8))
+        elif block == "move-timing":
+            groups.extend(
+                (
+                    EmbeddingGroup("action_category_emb", 2, 18, 8),
+                    EmbeddingGroup("character_action_emb", 2, 40961, 8),
+                )
+            )
     if sum(group.count for group in groups) != layout.token_dim:
         raise ValueError("Missing token embedding layout")
     return tuple(groups)

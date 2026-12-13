@@ -29,6 +29,10 @@ node ml/datasets/export-macro-dataset.ts --feature-version 4 --workers 1 --repla
 
 默认观测块为 `self,environment,actions,cards,projectiles,myon,macro-context`。导出时可用 `--blocks` 选择子集，配方 `blockIds` 可按任意顺序选取已导出的块。BC 按录像组划分训练和验证样本，同一组的回合和视角始终在一起。仅一个组时全用于训练。用 `BCDataset.load(path, split="val", seed=7)` 读取验证组。
 
+Track 2 的九块布局在默认顺序后追加 `combat-state,move-timing`，十块布局再追加 `projectile-threats`。三种布局依次有 211、353、453 个连续值，28、32、32 个离散编号，另有 16 个物件有效位。消融 `cards` 后，`combat-state` 仍保留双方手牌数量、己方牌库余量、对手卡槽费用和首牌支付条件。
+
+招式时长使用对数缩放，缺失时写入 -1。剩余有效帧跳过多段攻击的间隔。判定框间距以攻击者前方和上方为正，横纵分别除以 1280 和 600。`edgeSource` 的 0、1、2、3 依次表示缺少判定框、当前攻击框、下一有效姿势的攻击框、当前受击框。最近四个敌方物件与敌方弹幕簇共用 V5 筛选条件。
+
 ```sh
 python -m ml.train.cli --recipe ml/train/recipes/youmu_bc_v1.json --out output/tutorial/bc --override datasetPath=output/tutorial/data --override device=cpu --override updates=100
 python -m ml.train.cli --recipe ml/train/recipes/youmu_ppo_v1.json --out output/tutorial/ppo --init-weights output/tutorial/bc/checkpoint.pt --override klCoef=0.02 --override updates=100 --quiet
@@ -38,7 +42,9 @@ python -m ml.train.cli --recipe ml/train/recipes/youmu_grpo_v1.json --out output
 
 默认妖梦配方用 `mainstream`，训练与自动评估使用相同的 20 张牌。动作、观测指纹变化后需重新导出数据。新版策略分开编码双方的动作和手牌，旧版共享嵌入表检查点需重新训练。
 
-导出器写出 `health.json`，检查全部连续值有限且绝对值不超过 50、核心列无全零项、抽样攻击边界的执行器忙碌率不超过 2%。基础保持和持续前冲每帧可重新决策。BC 只用训练分区估计均值和总体标准差，标准差下限为 0.001。两端标准化后限幅至 ±10，实体有效位保留原值。
+导出器写出 `health.json` 后执行健康检查。清洗前和写盘后的非有限值、越界编号均须为零，连续值绝对值须不超过 10，抽样攻击边界至少一次且错失率不超过 2%。报告列出每列的分布与所有常数列。仅豁免未出现角色的零独热位、旧版 `myon[0]` 和 `myon[16]`，以及从未出现的第三、第四敌簇和第二己簇的零值列。其他常数列（包括护甲和不可防御标志）均会使导出命令以非零状态退出。小样本也适用此检查，保留产物供排查。
+
+基础保持和持续前冲每帧可重新决策。BC 只用训练分区估计均值和总体标准差，标准差下限为 0.001。两端标准化后限幅至 ±10，实体有效位保留原值。
 
 BC 按监督行数均衡打乱的连续窗口，默认 `bcLanes=64`、`bcWindowSteps=64`，验证时跨窗口保持同一局的记忆。默认采用 AdamW（`weightDecay=0.0001`）和余弦学习率。宏损失和多选延迟损失分别求加权平均，后者乘 `delayLossWeight=0.5`。可用 `waitWeight` 调整等待样本，用 `classWeights` 按宏编号提供 55 个正权重。
 

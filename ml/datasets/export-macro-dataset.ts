@@ -17,9 +17,14 @@ type EpisodeRow = {
 };
 type Stats = ReturnType<typeof stats>;
 type ExportSelection = Selection & { reachabilitySample: boolean };
-import { createLayout, FeatureWriter } from '../../features/index.ts';
+import {
+  createLayout,
+  defaultBlockIds,
+  FeatureWriter,
+  rawNonfiniteCount,
+} from '../../features/index.ts';
 import { modelFingerprints } from '../../contracts/index.ts';
-const defaultBlocks = 'self,environment,actions,cards,projectiles,myon,macro-context';
+const defaultBlocks = defaultBlockIds.join(',');
 type Column = Int32Array | Float32Array | Int16Array | Uint8Array | Uint16Array | Uint32Array;
 type Columns = Record<string, [new (n: number) => Column, number]>;
 type Options = ReplayArgs & { outDir: string; schema: string; concurrency: number };
@@ -44,6 +49,7 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadMacroMatchData } from '../../macro/match-data.ts';
 import { advance, loadMatchData } from '../../battle/engine.ts';
+import { isPennyActive } from '../../battle/queries/index.ts';
 import { initializeReplay as initialize } from '../../battle/engine.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 const fighting = MATCH_PHASE.FIGHTING;
@@ -184,7 +190,7 @@ export function realizedEvent(old: PlayerState, p: PlayerState, actionable = fal
     if (kind) return { macro: kind === 'upgrade' ? 54 : 51, id, kind };
     if (id === 690 || (id >= 600 && id < 700 && id === old.actionId)) return null;
   }
-  if (p.mem[2108] && !old.mem[2108]) return { macro: 51, id, kind: 'penny' };
+  if (isPennyActive(p) && !isPennyActive(old)) return { macro: 51, id, kind: 'penny' };
   const entered =
     id !== old.actionId ||
     (REENTRY.has(id) &&
@@ -211,6 +217,7 @@ export function realizedEvent(old: PlayerState, p: PlayerState, actionable = fal
 
 function stats() {
   return {
+    rawNonfiniteBeforeSanitization: 0,
     steps: 0,
     frames: 0,
     valid: 0,
@@ -479,11 +486,10 @@ async function worker(
             : inverse(tape, side, data, masks, actionable);
           const { valid, cancel, multiple, flags, target } = encodeMacroStep(label, masks);
           reachability?.inspect(tape, label);
+          const before = rawNonfiniteCount();
           self.set(extractSelfFeaturesV2(state, side, data));
           self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
           const env = macroEnvFeatures(state, side, envDim, data);
-          if (!self.every(Number.isFinite) || !env.every(Number.isFinite))
-            throw new Error('Nonfinite features');
           acts[0] = p.actionId;
           acts[1] = state.players[1 - side].actionId;
           episode.valid += Number(valid);
@@ -495,6 +501,7 @@ async function worker(
             cancelContactAge: maskOptions.cancelContactAge,
           });
           dense.set(obs.dense);
+          summary.rawNonfiniteBeforeSanitization += rawNonfiniteCount() - before;
           dense.set(obs.validityMask, obsLayout.denseDim);
           const row: (number | Column)[] = [
             self,
@@ -940,11 +947,20 @@ export async function main(argv: string[]) {
       }
     }
     await writeFile(resolve(outDir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
-    const health = await writeDatasetHealth(outDir, obsLayout, total.steps, total.reachability, {
-      self: meta.selfDim,
-      env: meta.envDim,
-    });
-    console.log(`Dataset health ${health.passed ? 'passed' : 'failed'} (health.json)`);
+    const health = await writeDatasetHealth(
+      outDir,
+      obsLayout,
+      total.steps,
+      total.reachability,
+      {
+        self: meta.selfDim,
+        env: meta.envDim,
+      },
+      total.rawNonfiniteBeforeSanitization,
+      new Set(episodes.map((ep) => ep.oppChar)),
+    );
+    if (!health.passed) throw Error('Dataset health gate #1 failed. Inspect health.json');
+    console.log('Dataset health passed (health.json)');
     console.log(
       `Exported ${total.steps} decisions (${total.valid} valid) over ${total.frames} fighting frames in ${elapsedMs / 1000}s`,
     );

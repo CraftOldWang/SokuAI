@@ -15,13 +15,42 @@ import { cards } from './blocks/cards.ts';
 import { myon } from './blocks/myon.ts';
 import { macroContext } from './blocks/macro-context.ts';
 import { projectiles } from './blocks/projectiles.ts';
+import { combatState } from './blocks/combat-state.ts';
+import { moveTiming } from './blocks/move-timing.ts';
+import { projectileThreats } from './blocks/projectile-threats.ts';
 
 const contract = loadObservationContract();
-const blocks = [selfCore, oppCore, actions, cards, projectiles, myon, macroContext];
+const blocks = [
+  selfCore,
+  oppCore,
+  actions,
+  cards,
+  projectiles,
+  myon,
+  macroContext,
+  combatState,
+  moveTiming,
+  projectileThreats,
+];
 export const featureRegistry: ReadonlyMap<string, FeatureBlock> = new Map(
   blocks.map((block) => [block.id, Object.freeze(block)]),
 );
-export const defaultBlockIds = Object.freeze([...featureRegistry.keys()]);
+export const defaultBlockIds = Object.freeze([
+  'self',
+  'environment',
+  'actions',
+  'cards',
+  'projectiles',
+  'myon',
+  'macro-context',
+]);
+// 只消融 cards 仍会保留 combat-state 中的牌数和对手费用信息。
+export const track2CoreBlockIds = Object.freeze([
+  ...defaultBlockIds,
+  'combat-state',
+  'move-timing',
+]);
+export const track2BlockIds = Object.freeze([...track2CoreBlockIds, 'projectile-threats']);
 /** 按 ids 顺序累计三类偏移，拒绝重复块或未知块，可同时校验预期指纹。 */
 export function createLayout(
   ids: readonly string[] = defaultBlockIds,

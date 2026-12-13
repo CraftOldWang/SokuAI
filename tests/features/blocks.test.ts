@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadMatchData, startMatch } from '../../battle/engine.ts';
-import { isOnGround } from '../../battle/queries/index.ts';
+import {
+  getActionCategory,
+  getCharacterActionToken,
+  isOnGround,
+} from '../../battle/queries/index.ts';
 import {
   createLayout,
   defaultBlockIds,
+  track2CoreBlockIds,
+  track2BlockIds,
   featureRegistry,
   FeatureWriter,
   allocateObservation,
@@ -12,7 +18,12 @@ import {
 import { checkImports } from '../helpers/phase2-imports.ts';
 test('ablations remove dense values, tokens and slots and change the fingerprint', () => {
   const full = createLayout();
-  assert.equal(featureRegistry.size, 7);
+  assert.equal(featureRegistry.size, 10);
+  assert.equal(defaultBlockIds.length, 7);
+  assert.equal(
+    full.fingerprint,
+    'aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e',
+  );
   assert.equal(full.entityCapacity, 16);
   for (const [id, dense, tokens] of [
     ['cards', 38, 10],
@@ -128,7 +139,7 @@ test('idle action gets an embedding token and missing actions get padding', asyn
 test('feature imports only lower layers', () =>
   checkImports('features', ['battle', 'macro', 'contracts', 'metrics']));
 
-test('disabling cards also removes hand information from the core blocks', async () => {
+test('cards ablation removes card IDs but combat-state retains hand counts and opponent costs', async () => {
   const data = await loadMatchData(5, 5),
     state = startMatch(data);
   const input = { data, state, side: 0 as const };
@@ -136,6 +147,11 @@ test('disabling cards also removes hand information from the core blocks', async
   const original = core.write(input).dense.slice();
   for (const p of state.players) p.hand.cards = [{ id: 201, cost: 2 }];
   assert.deepEqual(core.write(input).dense, original);
+  const combat = new FeatureWriter(createLayout(['combat-state'])).write(input);
+  assert.equal(combat.tokens.length, 0);
+  assert.equal(combat.dense[55], Math.fround(0.2));
+  assert.equal(combat.dense[58], Math.fround(0.4));
+  assert.equal(combat.dense[75], Math.fround(0.2));
   const hand = new FeatureWriter(createLayout(['cards'])).write(input);
   assert.equal(hand.tokens[0], 202);
   assert.equal(hand.tokens[5], 202);
@@ -143,4 +159,56 @@ test('disabling cards also removes hand information from the core blocks', async
   assert.equal(hand.dense[6], Math.fround(-0.2));
   state.players[0].hand.cards.push({ id: 202, cost: 2 }, { id: 203, cost: 2 });
   assert.equal(new FeatureWriter(createLayout(['cards'])).write(input).dense[6], Math.fround(0.2));
+});
+
+test('the 9- and 10-block writers append bounded values without changing the legacy prefix', async () => {
+  const data = await loadMatchData(5, 2);
+  const state = startMatch(data, 5, 7, 14, 2);
+  state.players[0].actionId = 300;
+  state.players[1].actionId = 300;
+  const input = { data, state, side: 0 as const };
+  const legacy = new FeatureWriter().write(input);
+  for (const [ids, count, width] of [
+    [track2CoreBlockIds, 9, 353],
+    [track2BlockIds, 10, 453],
+  ] as const) {
+    const layout = createLayout(ids);
+    assert.deepEqual(
+      [ids.length, layout.denseDim, layout.tokenDim, layout.entityCapacity],
+      [count, width, 32, 16],
+    );
+    const writer = new FeatureWriter(layout);
+    const obs = writer.write(input);
+    assert.deepEqual(obs.dense.subarray(0, 211), legacy.dense);
+    assert.deepEqual(obs.tokens.subarray(0, 28), legacy.tokens);
+    assert.deepEqual(obs.validityMask, legacy.validityMask);
+    assert.deepEqual([...obs.tokens.subarray(28)], [12, 12, 10541, 4397]);
+    assert.ok(obs.dense.every((x) => Number.isFinite(x) && Math.abs(x) <= 10));
+    assert.ok(obs.dense.subarray(211, 287).every((x) => x >= -1 && x <= 2));
+    assert.ok(obs.dense.subarray(353).every((x) => Math.abs(x) <= 1));
+    assert.equal(writer.rawNonfiniteBeforeSanitization, 0);
+    assert.deepEqual(
+      [...writer.write({ ...input, side: 1 }).tokens.subarray(28)],
+      [12, 12, 4397, 10541],
+    );
+  }
+});
+
+test('action category exceptions and character token limits', () => {
+  const ids = [-1, 0, 10, 99, 88, 145, 158, 166, 181, 197, 219, 226, 399, 400, 599, 689, 690, 700];
+  assert.deepEqual(
+    ids.map(getActionCategory),
+    ids.map((_, i) => i),
+  );
+  assert.deepEqual([89, 96, 97, 98, 143, 2048, NaN].map(getActionCategory), [4, 4, 4, 4, 5, 0, 0]);
+  assert.equal(getCharacterActionToken(0, 0), 1);
+  assert.equal(getCharacterActionToken(19, 2047), 40960);
+  for (const [char, action] of [
+    [20, 0],
+    [-1, 300],
+    [1, -1],
+    [2, 2048],
+    [1, 1.5],
+  ])
+    assert.equal(getCharacterActionToken(char, action), 0);
 });

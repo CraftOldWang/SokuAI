@@ -5,7 +5,8 @@
 
 import { createLayout, assertLayoutCompatible, type FeatureLayout } from './layout.ts';
 import type { FeatureBuffers, ObservationInput } from './types.ts';
-import { boundDense } from './blocks/range.ts';
+import { boundDense, rawNonfiniteCount } from './blocks/range.ts';
+export { rawNonfiniteCount };
 
 /** 按布局一次分配浮点、整数和有效位数组，供后续多帧复用。 */
 export function allocateObservation(layout: FeatureLayout): FeatureBuffers {
@@ -20,6 +21,7 @@ export function allocateObservation(layout: FeatureLayout): FeatureBuffers {
 export class FeatureWriter {
   readonly layout: FeatureLayout;
   readonly buffers: FeatureBuffers;
+  rawNonfiniteBeforeSanitization = 0;
   readonly #steps: ((input: ObservationInput) => void)[];
   /** 校验缓冲区类型和长度，可同时核对模型指定的布局指纹。 */
   constructor(
@@ -51,11 +53,13 @@ export class FeatureWriter {
   }
   /** 先清零再填入当前帧，返回同一组数组，跨帧保存需在下次写入前复制。 */
   write(input: ObservationInput) {
+    const before = rawNonfiniteCount();
     this.buffers.dense.fill(0);
     this.buffers.tokens.fill(0);
     this.buffers.validityMask.fill(0);
     for (const step of this.#steps) step(input);
     boundDense(this.buffers.dense);
+    this.rawNonfiniteBeforeSanitization += rawNonfiniteCount() - before;
     return this.buffers;
   }
 }

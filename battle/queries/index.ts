@@ -13,6 +13,7 @@ import type {
   MoveFrame,
   ObjectManager,
   PlayerState,
+  Side,
 } from '../../types/soku.d.ts';
 import {
   $ as grazeOffset,
@@ -35,6 +36,10 @@ import { recoveryLeft } from './recovery.ts';
 
 export { fromEgoWord, toEgoWord } from './input.ts';
 export { recoveryLeft } from './recovery.ts';
+export * from './action-category.ts';
+export * from './combat-state.ts';
+export * from './move-timing.ts';
+export * from './move-geometry.ts';
 
 type Actor = PlayerState | BattleObject;
 type MemoryOwner = { readonly mem?: Uint8Array };
@@ -49,6 +54,48 @@ export function isOnGround(context: QueryContext, player: PlayerState): boolean 
 /** 按引擎更新顺序列出活跃物件，返回的物件须只读使用。 */
 export function listActiveObjects(manager: ObjectManager): readonly Readonly<BattleObject>[] {
   return managedObjects(manager);
+}
+
+/** 旧整帧模型观察距离最近的四个物件，包含无攻击判定的特效。 */
+export function getLegacyNearestObjects(state: BattleState, side: Side) {
+  const manager = state.objectManagers?.[1 - side];
+  const nearest: Readonly<BattleObject>[] = [];
+  if (!manager) return nearest;
+  const distances: number[] = [];
+  const self = state.players[side];
+  for (const obj of listActiveObjects(manager)) {
+    const dx = obj.positionX - self.positionX;
+    const dy = obj.positionY - self.positionY;
+    const distance = dx * dx + dy * dy;
+    let i = Math.min(nearest.length, 4);
+    while (i > 0 && distance < distances[i - 1]) {
+      if (i < 4) {
+        distances[i] = distances[i - 1];
+        nearest[i] = nearest[i - 1];
+      }
+      i--;
+    }
+    if (i < 4) {
+      distances[i] = distance;
+      nearest[i] = obj;
+    }
+  }
+  return nearest;
+}
+
+/** 原七块布局按引擎顺序取仍有碰撞次数的物件，排除半灵。 */
+export function collectLegacyProjectileSlots(
+  manager: ObjectManager,
+  capacity: number,
+  out: Readonly<BattleObject>[],
+) {
+  out.length = 0;
+  for (const obj of listActiveObjects(manager)) {
+    if (out.length === capacity) break;
+    if (obj.actionId === 899 || obj.collisionLimit <= 0) continue;
+    out.push(obj);
+  }
+  return out;
 }
 
 /** 按阶段规则预览下一阶段及其计时，供调用方判断转场。 */
@@ -100,6 +147,19 @@ export function getGrazeFrames(actor: MemoryOwner): number {
 export function getPlayerWeather(actor: MemoryOwner): number | undefined {
   return actor.mem ? readActorInt32(actor, playerWeatherOffset) : undefined;
 }
+
+/** 冻结策略的结界判断在训练时只读了天气低 16 位。 */
+export function getLegacyWeatherWord(actor: MemoryOwner) {
+  return readActorInt16(actor, playerWeatherOffset);
+}
+
+export const getSkillLevel = (player: PlayerState, index: number) =>
+  player.mem?.[1700 + index] ?? 0;
+export const getWakeupChoice = (player: PlayerState) => readActorInt16(player, 2000);
+export const isPennyActive = (player: PlayerState) => Boolean(player.mem?.[2108]);
+export const hasMyonFlag = (player: PlayerState) => Boolean(player.mem?.[2257]);
+export const hasMyonTimer = (player: PlayerState) => Boolean(readActorInt16(player, 2258));
+export const hasCloneFlag = (player: PlayerState) => Boolean(player.mem?.[2264]);
 
 /** 按碰撞流程选择当前角色或物件参与判定的动画帧。 */
 export function getCollisionAnimation(
@@ -192,12 +252,16 @@ export function getTechDirection(actionId: number): TechDirection | null {
 export function isBorderEscapeAction(actionId: number): boolean {
   return (
     actionId === ACTION_ID.BORDER_ESCAPE_DOWN ||
-    (actionId >= ACTION_ID.BORDER_ESCAPE_DOWN_BACK && actionId <= ACTION_ID.AIR_BORDER_ESCAPE_FORWARD)
+    (actionId >= ACTION_ID.BORDER_ESCAPE_DOWN_BACK &&
+      actionId <= ACTION_ID.AIR_BORDER_ESCAPE_FORWARD)
   );
 }
 
 type MoveData = Pick<BattleData, 'actionSequences'>;
-type PosePosition = Pick<PlayerState, 'characterId' | 'actionId' | 'sequenceId' | 'poseId' | 'poseFrame'>;
+type PosePosition = Pick<
+  PlayerState,
+  'characterId' | 'actionId' | 'sequenceId' | 'poseId' | 'poseFrame'
+>;
 
 function moveSequence(
   data: MoveData,
@@ -206,10 +270,20 @@ function moveSequence(
   sequenceId: number,
 ): ActionSequence | undefined {
   const group = data.actionSequences(characterId, actionId);
-  if (group.kind !== 'ok' || !group.sequences.length || !Number.isInteger(sequenceId) || sequenceId < 0) {
+  if (
+    group.kind !== 'ok' ||
+    group.origin !== 'sourced' ||
+    !group.sequences.length ||
+    !Number.isInteger(sequenceId) ||
+    sequenceId < 0
+  ) {
     return undefined;
   }
-  return group.sequences[sequenceId % group.sequences.length];
+  const sequence = group.sequences[sequenceId % group.sequences.length];
+  // 资源末尾可能补入全零的循环序列，不能把它当成真实招式。
+  return sequence.frames?.length && sequence.poses.some((pose) => pose.duration > 0)
+    ? sequence
+    : undefined;
 }
 
 /** 单条动画序列的起手、有效、收招和总帧数，可空值表示缺少有效段。 */
@@ -248,7 +322,12 @@ export function getMoveFrameTiming(
     }
     total += pose.duration;
   }
-  return { startup, active, recovery: lastActiveEnd === null ? null : total - lastActiveEnd, total };
+  return {
+    startup,
+    active,
+    recovery: lastActiveEnd === null ? null : total - lastActiveEnd,
+    total,
+  };
 }
 
 /** 同一姿势的攻击框、受击框和可选身体碰撞框。 */
@@ -284,7 +363,11 @@ export function getRemainingPoseFrames(data: MoveData, player: PosePosition): nu
 
 /** Frames remaining in the post-active tail of the current sequence. */
 /** 只算攻击结束后的收招时间，released 为假时返回零。 */
-export function getMoveRecoveryFrames(data: MoveData, player: PosePosition, released: boolean): number {
+export function getMoveRecoveryFrames(
+  data: MoveData,
+  player: PosePosition,
+  released: boolean,
+): number {
   const poses = moveSequence(data, player.characterId, player.actionId, player.sequenceId)?.poses;
   return recoveryLeft(poses, player.poseId, player.poseFrame, released);
 }
@@ -296,4 +379,4 @@ export function moveSequences(data: MoveData, character: CharacterId, action: nu
   return group.kind === 'ok' ? group.sequences : undefined;
 }
 
-export {inAirTech,techCandidate} from './tech.ts';
+export { inAirTech, techCandidate } from './tech.ts';

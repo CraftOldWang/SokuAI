@@ -18,8 +18,16 @@ from contracts import (
     load_observation_contract,
 )
 
-from .encoder import StateEncoder
+from .encoder import StateEncoder, create_layout
 from .policy import Policy
+
+
+# Track 2 extends the global contract while preserving the audited P7 layout exactly.
+_HISTORICAL_OBSERVATION_LAYOUTS = {
+    "7a938aa2babd9da72de6d7cd2c7bd2452a5b11ee92b6c5f333b47c2072ef8b80": (
+        "aff8232eba94fdbdb1e358719cc3d8921651697383aeef3d6c2fd2a279cc454e"
+    ),
+}
 
 
 def fingerprints() -> dict[str, str]:
@@ -32,8 +40,11 @@ def fingerprints() -> dict[str, str]:
 
 def metadata(model: Policy) -> dict[str, Any]:
     """保存按块顺序排列的专用嵌入表、循环规则和契约指纹。"""
+    return _metadata(model, fingerprints())
+
+
+def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
     enc = model.encoder
-    contracts = fingerprints()
     identity = compute_contract_fingerprint(
         {
             "arch": "gru_macro",
@@ -98,9 +109,29 @@ def restore_model(
             **data,
             "fingerprints": {k: v for k, v in saved.items() if k != "workerProtocolFingerprint"},
         }
-    if data.get("fingerprints") != fingerprints():
+    expected_fingerprints = fingerprints()
+    saved = data.get("fingerprints")
+    if (
+        not isinstance(saved, dict)
+        or saved.get("actionsFingerprint") != expected_fingerprints["actionsFingerprint"]
+    ):
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]
+    observation = saved.get("observationFingerprint")
+    if (
+        isinstance(observation, str)
+        and observation != expected_fingerprints["observationFingerprint"]
+    ):
+        layout = _HISTORICAL_OBSERVATION_LAYOUTS.get(observation)
+        if (
+            data.get("schemaVersion") == 2
+            and layout is not None
+            and recipe["layoutFingerprint"] == layout
+            and create_layout(tuple(recipe["blockIds"])).fingerprint == layout
+        ):
+            expected_fingerprints["observationFingerprint"] = observation
+    if saved != expected_fingerprints:
+        raise ValueError("Contract fingerprint mismatch")
     if semantics is not None and recipe["recurrentSemantics"] != semantics:
         raise ValueError("Recurrent semantics mismatch")
     if model is None:
@@ -111,7 +142,7 @@ def restore_model(
                 recipe["recurrentSemantics"],
             )
         )
-    expected = metadata(model)
+    expected = _metadata(model, expected_fingerprints)
     if "modelFingerprint" not in data:
         # Pre-v3 checkpoints are still fully checked field by field.
         del expected["modelFingerprint"]

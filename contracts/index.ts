@@ -27,6 +27,13 @@ export type DenseBlockSpec = {
   readonly dtype: 'float32';
   readonly width: number;
   readonly tokens?: readonly string[];
+  readonly denseFields?: readonly string[];
+  readonly tokenGroups?: readonly {
+    readonly name: string;
+    readonly count: number;
+    readonly rows: number;
+    readonly width: number;
+  }[];
 };
 
 /** 按训练时的排列顺序列出整数类别字段。 */

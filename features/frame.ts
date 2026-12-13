@@ -8,13 +8,21 @@ import type { BattleState, Side, PlayerState, BattleData } from '../battle/types
 // 妖梦宏 v2 的 self 为 77 维，env 在镜像模式为 71 维、全角色模式为 91 维；v3 为 100+102，v4 为 138+190，v5 为 142+215。
 import {
   isOnGround as onGround,
-  listActiveObjects as managedObjects,
+  getLegacyNearestObjects,
   getNextMatchPhase as nextMatchPhase,
-  readActorInt16 as readPlayerI16,
-  readActorInt32 as readPlayerI32,
-  getCollisionAnimation as objectAnimation,
-  getRemainingCollisions as remainingCollisions,
-  getCollisionHurtBoxes as collisionHurtBoxes,
+  getGrazeFrames,
+  getMeleeInvulnerabilityFrames,
+  getProjectileInvulnerabilityFrames,
+  getGrabInvulnerabilityFrames,
+  getTimeStopFrames,
+  getPlayerWeather,
+  getLegacyWeatherWord,
+  getSpiritRegenDelayFrames,
+  isBorderEscapeLocked,
+  getNearestWallDistance,
+  isCombatKnockdownOrWakeup,
+  isUncontactedLockedSpecial,
+  writeLegacyProjectileClusters as writeProjectileClusters,
 } from '../battle/queries/index.ts';
 import { MATCH_PHASE } from '../battle/constants/common.ts';
 import { writeSelfFeatures as writeSelfCore, sequenceProgress } from './blocks/self-core.ts';
@@ -29,12 +37,7 @@ export {
   extractHandCardTokens,
   writeMacroV4CardFeatures,
 } from './blocks/cards.ts';
-const fighting = MATCH_PHASE.FIGHTING,
-  timeStopOffset = 1192,
-  meleeInvulOffset = 1308,
-  projectileInvulOffset = 1312,
-  grazeOffset = 1314,
-  playerWeatherOffset = 1324;
+const fighting = MATCH_PHASE.FIGHTING;
 import { MACRO_EXTRA_DIM } from '../macro/vocabulary.ts';
 import { fromEgoWord, toEgoWord } from '../battle/queries/input.ts';
 
@@ -61,9 +64,6 @@ export const BC = 1 << 9;
 
 export const BUTTON_NAMES = ['A', 'B', 'C', 'D', 'AB', 'BC'];
 export const DIR9_NAMES = ['N', 'F', 'B', 'U', 'D', 'UF', 'UB', 'DF', 'DB'];
-
-const STAGE_MIN_X = 40;
-const STAGE_MAX_X = 1240;
 
 const DIR_TABLE = [
   // v = -1 (D), 0 (N), +1 (U); h = -1 (B), 0 (N), +1 (F)
@@ -145,21 +145,9 @@ export function extractEnvFeatures(state: BattleState, side: Side, data?: Battle
   writeOpponent(state, side, out, data);
   out[13] = (opp.hand?.cards?.length ?? 0) / 5;
 
-  const projectiles = [];
-  const oppMgr = state.objectManagers?.[1 - side];
-  if (oppMgr) {
-    for (const obj of managedObjects(oppMgr)) {
-      if (!obj) continue;
-      const dx = obj.positionX - self.positionX;
-      const dy = obj.positionY - self.positionY;
-      projectiles.push({ d2: dx * dx + dy * dy, obj });
-    }
-  }
-  projectiles.sort((a, b) => a.d2 - b.d2);
-
-  const maxProj = Math.min(4, projectiles.length);
-  for (let i = 0; i < maxProj; i++) {
-    const o = projectiles[i].obj;
+  const projectiles = getLegacyNearestObjects(state, side);
+  for (let i = 0; i < projectiles.length; i++) {
+    const o = projectiles[i];
     const base = 17 + i * 5;
     out[base] = 1;
     out[base + 1] = ((o.positionX - self.positionX) * dir) / 1280;
@@ -221,12 +209,6 @@ export function encodeActionMaskByte(state: BattleState, side: Side) {
 const ALL_BUTTONS = 0b111111;
 const NON_ATTACK_BUTTONS = 0b111000;
 const ATTACK_BUTTON_FIELDS = ['a', 'b', 'c'] as const;
-// 战斗计时读取 i16：1192 时停，1308 近战无敌，1310 投技无敌，1312 弹幕无敌，1314 擦弹。
-const GRAB_INVUL_OFFSET = 1310;
-
-function playerTimer(player: PlayerState, offset: number) {
-  return player.mem ? readPlayerI16(player, offset) : 0;
-}
 
 /** 按输入是否仍会被引擎接收判断按钮可用性，命中停顿中仍可预输入。 */
 export function extractActionMaskV2(state: BattleState, side: Side) {
@@ -253,8 +235,7 @@ export function extractButtonSupervisionMaskV2(state: BattleState, side: Side) {
 
   const self = state.players[side];
   const opponent = state.players[1 - side];
-  if (self.poseCancellable && !self.hitstop && !playerTimer(opponent, timeStopOffset))
-    return btnMask;
+  if (self.poseCancellable && !self.hitstop && !getTimeStopFrames(opponent)) return btnMask;
 
   let mask = NON_ATTACK_BUTTONS;
   const input = self.inputData;
@@ -288,11 +269,11 @@ function writeHandAndCombat(out: Float32Array, offset: number, player: PlayerSta
   out[base + 1] = player.collisionType === 2 ? 1 : 0;
   out[base + 2] = player.collisionType === 6 ? 1 : 0;
   out[base + 3] = player.collisionType === 7 ? 1 : 0;
-  out[base + 4] = Math.max(0, playerTimer(player, grazeOffset)) / 60;
-  out[base + 5] = Math.max(0, playerTimer(player, meleeInvulOffset)) / 60;
-  out[base + 6] = Math.max(0, playerTimer(player, projectileInvulOffset)) / 60;
-  out[base + 7] = Math.max(0, playerTimer(player, GRAB_INVUL_OFFSET)) / 60;
-  out[base + 8] = Math.max(0, playerTimer(player, timeStopOffset)) / 60;
+  out[base + 4] = Math.max(0, getGrazeFrames(player)) / 60;
+  out[base + 5] = Math.max(0, getMeleeInvulnerabilityFrames(player)) / 60;
+  out[base + 6] = Math.max(0, getProjectileInvulnerabilityFrames(player)) / 60;
+  out[base + 7] = Math.max(0, getGrabInvulnerabilityFrames(player)) / 60;
+  out[base + 8] = Math.max(0, getTimeStopFrames(player)) / 60;
   out[base + 9] = player.poseHighJumpCancellable ? 1 : 0;
   out[base + 10] = player.collisionType === 3 ? 1 : 0;
 }
@@ -300,7 +281,7 @@ function writeHandAndCombat(out: Float32Array, offset: number, player: PlayerSta
 function topCardUsableV2(player: PlayerState, state: BattleState) {
   const cards = player.hand?.cards ?? [];
   if (!cards[0]) return false;
-  const weather = player.mem ? readPlayerI32(player, playerWeatherOffset) : state.weather?.active;
+  const weather = getPlayerWeather(player) ?? state.weather?.active;
   return (
     weather === 11 || cards.length >= Math.max(1, (cards[0].cost || 1) - (weather === 2 ? 1 : 0))
   );
@@ -365,7 +346,7 @@ export function extractEnvFeaturesV2(state: BattleState, side: Side, data?: Batt
 
 // 各宏布局的 self[61–76] 为技能变体和等级、空冲余量、飞行、蓄力、取消与输入时序等。
 // 妖梦 v3 起，77–99 为半灵；v4 起，100–134 为五张牌各七项，135–137 为轮牌摘要。
-// v5 的 138–141 为分身开启、剩余时间及相关标志，读取 mem 的 2262（i16）、2264 和 2257（字节）。
+// v5 的 138–141 为分身开启、剩余时间及相关标志。
 // 通用 generic-macro-v3（115+91）将五张牌及轮牌摘要直接放在 77–111、112–114。
 export const MACRO_V3_SCHEMA = 'youmu-allchar-macro-v3';
 export const MACRO_V3_SELF_DIM = 100,
@@ -401,159 +382,6 @@ export const YOUMU_MACRO_LAYOUTS = Object.freeze({
   [MACRO_V5_SCHEMA]: { selfDim: MACRO_V5_SELF_DIM, envDim: MACRO_V5_ENV_DIM, featureVersion: 5 },
 });
 
-// Ground-slam approach/bounce, ground knockdown and the three get-ups.
-// The round-loss branch (99) has no combat wakeup choice.
-const KNOCKDOWN_OR_WAKEUP = new Set([88, 89, 96, 97, 98, 197, 198, 199]);
-
-const MAX_CLUSTER_LOG_COUNT = Math.log1p(24);
-const GRAZABLE = 0x400000,
-  GRAZE_DISABLED = 0x800000;
-
-function projectileClusters(
-  state: BattleState,
-  side: Side,
-  data: BattleData,
-  own: boolean,
-  v5: boolean,
-) {
-  const owner = own ? side : 1 - side;
-  const manager = state.objectManagers?.[owner];
-  if (!manager) return [];
-  const self = state.players[side];
-  const target = state.players[1 - owner];
-  const facing = self.direction === -1 ? -1 : 1;
-  const ctx = { state, data };
-  const groups = new Map();
-  for (const obj of managedObjects(manager)) {
-    const durability = remainingCollisions(obj);
-    if (obj.lifetime === 0 || obj.collisionType !== 0 || durability <= 0 || obj.ally !== owner)
-      continue;
-    // Use the same frame lookup as combat, including attached object poses.
-    const anim = objectAnimation(ctx, obj);
-    if (!anim) continue;
-    const { frame, sequence } = anim;
-    const active = frame.attackBoxes.length > 0 || obj.customRect != null;
-    if (!active && (!own || !collisionHurtBoxes(frame).length)) continue;
-
-    const dx = (obj.positionX - target.positionX) * facing;
-    const dy = obj.positionY - target.positionY;
-    const distance = Math.hypot(dx, dy);
-    const vx = obj.speedX * obj.direction * facing;
-    const vy = obj.speedY;
-    // Clash resolution compares signed sequence locks and consumes collisionLimit.
-    const priority = ((sequence.actionLock || sequence.moveLock) << 16) >> 16;
-    const clash = Math.max(0, priority) + durability;
-    // Combat allows grazing only when the grazable bit is set without the override.
-    const ungrazeable =
-      active && (frame.attackFlags.value & (GRAZABLE | GRAZE_DISABLED)) !== GRAZABLE;
-    const approaching = distance > 0 ? -(dx * vx + dy * vy) / distance : 0;
-    let group = groups.get(obj.actionId);
-    if (!group) {
-      group = {
-        actionId: obj.actionId,
-        points: [],
-        nearest: { distance: Infinity },
-        vx: 0,
-        vy: 0,
-        clash: 0,
-        ungrazeable: false,
-        damage: 0,
-        approaching: 0,
-        age: Infinity,
-        active: false,
-      };
-      groups.set(obj.actionId, group);
-    }
-    if (v5) {
-      group.maxDurability = Math.max(group.maxDurability ?? 0, durability);
-      group.totalDurability = (group.totalDurability ?? 0) + durability;
-      group.maxPriority = Math.max(group.maxPriority ?? -Infinity, priority);
-    }
-    group.points.push({ dx, dy });
-    if (distance < group.nearest.distance) group.nearest = { dx, dy, distance };
-    group.vx += vx;
-    group.vy += vy;
-    group.clash = Math.max(group.clash, clash);
-    group.ungrazeable ||= ungrazeable;
-    group.damage = Math.max(group.damage, frame.traits.damage);
-    group.approaching = Math.max(group.approaching, approaching);
-    group.age = Math.min(group.age, obj.currentFrame);
-    group.active ||= active;
-  }
-  return [...groups.values()].sort(
-    (a, b) =>
-      b.ungrazeable - a.ungrazeable ||
-      b.clash - a.clash ||
-      a.nearest.distance - b.nearest.distance ||
-      a.actionId - b.actionId,
-  );
-}
-
-function clusterRadius(points: { dx: number; dy: number }[]) {
-  let x = 0,
-    y = 0;
-  for (const { dx, dy } of points) {
-    x += dx;
-    y += dy;
-  }
-  x /= points.length;
-  y /= points.length;
-  let radius = 0;
-  for (const { dx, dy } of points) radius = Math.max(radius, Math.hypot(dx - x, dy - y));
-  return radius;
-}
-
-// 双方各自按 actionId 聚簇。每簇前六项依次为存在、对数数量、距目标最近对象的相对 x/y 和平均 x/y 速度。
-// 敌簇再写半径、相杀强度、不可擦弹、最大伤害、最大接近速度、最小帧龄；己簇只追加相杀强度和攻击是否生效。
-// v5 在簇尾追加最大耐久、最大优先级；敌簇在二者之间另存总耐久的对数值。
-function writeProjectileClusters(
-  out: Float32Array,
-  offset: number,
-  state: BattleState,
-  side: Side,
-  data: BattleData,
-  own: boolean,
-  v5 = false,
-) {
-  const maxClusters = own ? OWN_PROJECTILE_CLUSTERS : OPP_PROJECTILE_CLUSTERS;
-  const clusterDim = v5
-    ? own
-      ? V5_OWN_CLUSTER_DIM
-      : V5_OPP_CLUSTER_DIM
-    : own
-      ? OWN_CLUSTER_DIM
-      : OPP_CLUSTER_DIM;
-  const clusters = projectileClusters(state, side, data, own, v5).slice(0, maxClusters);
-  for (const [index, cluster] of clusters.entries()) {
-    const count = cluster.points.length;
-    const base = [
-      1,
-      Math.log1p(count) / MAX_CLUSTER_LOG_COUNT,
-      cluster.nearest.dx / 1280,
-      cluster.nearest.dy / 600,
-      cluster.vx / count / 20,
-      cluster.vy / count / 20,
-    ];
-    const strength = Math.min(1, cluster.clash / 32);
-    const extra = own
-      ? [strength, +cluster.active]
-      : [
-          clusterRadius(cluster.points) / 600,
-          strength,
-          +cluster.ungrazeable,
-          Math.min(1, cluster.damage / 1000),
-          Math.min(1, cluster.approaching / 20),
-          Math.min(1, cluster.age / 120),
-        ];
-    if (v5) {
-      extra.push(Math.min(1, cluster.maxDurability / 16));
-      if (!own) extra.push(Math.min(1, Math.log1p(cluster.totalDurability) / Math.log1p(64)));
-      extra.push(Math.max(-1, Math.min(1, cluster.maxPriority / 16)));
-    }
-    out.set([...base, ...extra], offset + index * clusterDim);
-  }
-}
-
 /** 从当前姿势到序列末尾累加时长，扣除当前姿势已走过的帧。 */
 export function remainingPoseTicks(data: BattleData, p: PlayerState) {
   const group = data.actionSequences(p.characterId, p.actionId);
@@ -563,7 +391,7 @@ export function remainingPoseTicks(data: BattleData, p: PlayerState) {
   return poses.slice(p.poseId).reduce((sum, pose) => sum + pose.duration, -p.poseFrame);
 }
 
-// 妖梦 v3 起 env[91–101] 为对手墙距、防御姿态、剩余防御时间及相关条件，含 mem[2062] 与偏移 1186 的 i16。
+// 妖梦 v3 起 env[91–101] 为对手墙距、防御姿态、剩余防御时间及相关条件。
 // v4 的 102–173、174–189 分别容纳六个敌簇和两个己簇；v5 扩为 102–191、192–211。
 // v5 的 212–214 依次标记受击且达到连段上限、倒地或起身、指定技能或符卡动作尚不可取消且无碰撞。
 /** 按模型要求的宽度补入对手状态、弹幕分组和版本专属字段。 */
@@ -584,7 +412,7 @@ export function macroEnvFeatures(state: BattleState, side: Side, width: number, 
   if (v3 || v4 || v5) {
     const q = state.players[1 - side],
       a = q.actionId;
-    const wall = Math.min(q.positionX - STAGE_MIN_X, STAGE_MAX_X - q.positionX);
+    const wall = getNearestWallDistance(q);
     const ground = onGround({ state, data }, q);
     const guard = a >= 150 && a <= 166;
     features.set(
@@ -600,10 +428,10 @@ export function macroEnvFeatures(state: BattleState, side: Side, width: number, 
         guard ? (remainingPoseTicks(data, q) + q.hitstop) / 40 : 0,
         +(
           (ground ? a >= 150 && a <= 157 : a === 158) &&
-          (q.maxSpirit >= 200 || playerTimer(q, playerWeatherOffset) === 0) &&
-          !q.mem[2062]
+          (q.maxSpirit >= 200 || getLegacyWeatherWord(q) === 0) &&
+          !isBorderEscapeLocked(q)
         ),
-        playerTimer(q, 1186) / 120,
+        getSpiritRegenDelayFrames(q) / 120,
       ],
       91,
     );
@@ -616,8 +444,8 @@ export function macroEnvFeatures(state: BattleState, side: Side, width: number, 
     features.set(
       [
         +(isHitKnock(action) && (opp.realLimit ?? 0) >= 100),
-        +KNOCKDOWN_OR_WAKEUP.has(action),
-        +(action >= 500 && action < 700 && !opp.poseCancellable && opp.collisionType === 0),
+        +isCombatKnockdownOrWakeup(action),
+        +isUncontactedLockedSpecial(opp),
       ],
       V5_COMBAT_START,
     );

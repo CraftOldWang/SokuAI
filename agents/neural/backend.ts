@@ -71,6 +71,25 @@ function matrix(raw: Tensor, rows: number, name: string) {
   const values = vector(raw, raw.length, name);
   return Array.from({ length: rows }, (_, i) => values.subarray(i * width, (i + 1) * width));
 }
+function embeddingTable(raw: Tensor, name: string) {
+  if (!raw?.length) throw Error('Invalid matrix ' + name);
+  const count = raw.length;
+  const width = Array.isArray(raw[0]) ? raw[0].length : 1;
+  if (!width) throw Error('Invalid matrix shape ' + name);
+  const values = new Float32Array(count * width);
+  if (Array.isArray(raw[0])) {
+    for (let row = 0; row < count; row++) {
+      const weights = raw[row];
+      if (!Array.isArray(weights) || weights.length !== width)
+        throw Error('Invalid tensor shape ' + name);
+      values.set(weights, row * width);
+    }
+  } else {
+    values.set(raw as ArrayLike<number>);
+  }
+  if (!values.every(Number.isFinite)) throw Error('Non-finite tensor ' + name);
+  return { values, count, width };
+}
 // PyTorch GRU gate order is reset, update, candidate. The next step receives
 // the unnormalized hidden state; only the two output heads see layer norm.
 /** 为单个玩家保存 GRU 隐状态，并复用各层计算空间。 */
@@ -90,13 +109,17 @@ export class JsMacroBackend implements InferenceBackend {
     if (!Number.isSafeInteger(h) || h < 1) throw Error('Invalid GRU hidden size');
     const { denseDim: d, entityCapacity: capacity, tokenDim } = layout;
     if (recipe.embeddings.length !== tokenDim) throw Error('Token embedding layout mismatch');
-    const tables = new Map<string, Float32Array[]>();
+    // Keep one packed array per table, including the 40,961 character/action rows.
+    const tables = new Map<string, ReturnType<typeof embeddingTable>>();
     const embeddings = recipe.embeddings.map(({ table, vocab }) => {
-      if (!tables.has(table)) tables.set(table, matrix(w[table], w[table]?.length, table));
-      const rows = tables.get(table)!;
-      if (vocab && Object.values(vocab).some((id) => !Number.isInteger(id) || !rows[id]))
+      if (!tables.has(table)) tables.set(table, embeddingTable(w[table], table));
+      const packed = tables.get(table)!;
+      if (
+        vocab &&
+        Object.values(vocab).some((id) => !Number.isInteger(id) || id < 0 || id >= packed.count)
+      )
         throw Error('Invalid embedding vocabulary');
-      return { rows, vocab };
+      return { ...packed, vocab };
     });
     // 新格式必须显式携带训练分区统计量，实体槽有效位保持原始布尔值。
     const normalized = model.schemaVersion === 2;
@@ -108,9 +131,7 @@ export class JsMacroBackend implements InferenceBackend {
       : new Float32Array(d).fill(1);
     if (std.some((v) => (normalized ? v < 0.001 : v <= 0)))
       throw Error('Invalid normalization scale');
-    const input = new Float32Array(
-      d + capacity + embeddings.reduce((n, e) => n + e.rows[0].length, 0),
-    );
+    const input = new Float32Array(d + capacity + embeddings.reduce((n, e) => n + e.width, 0));
     /** 装载时交错权重，临时层共用工作区，返回给调用者的分数单独持有。 */
     function linear(weight: string, bias: string, width: number, n: number) {
       const rows = matrix(w[weight], n, weight);
@@ -159,10 +180,10 @@ export class JsMacroBackend implements InferenceBackend {
       input.set(validityMask, d);
       let offset = d + capacity;
       for (let i = 0; i < tokenDim; i++) {
-        const { rows, vocab } = embeddings[i];
-        const row = rows[vocab ? (vocab[tokens[i]] ?? 0) : tokens[i]] ?? rows[0];
-        input.set(row, offset);
-        offset += row.length;
+        const { values, count, width, vocab } = embeddings[i];
+        const id = vocab ? (vocab[tokens[i]] ?? 0) : tokens[i];
+        const start = id >= 0 && id < count ? id * width : 0;
+        for (let column = 0; column < width; column++) input[offset++] = values[start + column];
       }
       const x = ih(siluInPlace(encNorm(encode(input)))),
         prev = hh(hidden);
