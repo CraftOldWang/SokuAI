@@ -103,7 +103,8 @@ def test_two_persistent_workers(tmp_path: Path, route2: bool) -> None:
     assert all(p.poll() == 0 for p in processes)
 
 
-def test_frozen_generic_worker(tmp_path: Path) -> None:
+@pytest.mark.parametrize("planner_mode", ["forecast", "static"])
+def test_frozen_generic_worker(tmp_path: Path, planner_mode: str) -> None:
     """旧版通用对手按角色开局，复用文件时两局记忆独立，学习方仍用配方布局。"""
     path = tmp_path / "rival.json"
     subprocess.run(
@@ -123,7 +124,7 @@ def test_frozen_generic_worker(tmp_path: Path) -> None:
         1,
         create_layout(("self", "actions")),
         worker_script=WORKER_SCRIPT,
-        worker_args=["--deck-policy", "mainstream"],
+        worker_args=["--deck-policy", "mainstream", "--opponent-planner-mode", planner_mode],
         horizon=500,
         gamma=0.997,
     ) as pool:

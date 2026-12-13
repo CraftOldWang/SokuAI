@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { loadMatchData, replayStepper, startMatch } from '../../battle/engine.ts';
+import { setForecastAction } from '../../battle/forecast/index.ts';
+import { extractMacroMasks, plansFor } from '../../macro/planner/generic.ts';
+import { extractBattleFacts } from '../../macro/planner/static/facts.ts';
+import { buildMoveTable } from '../../macro/planner/static/move-table.ts';
+import { buildTimeline, HORIZON } from '../../macro/planner/static/timeline.ts';
+import { genericStaticMask, planGenericStatic } from '../../macro/planner/static/generic.ts';
+import { createGenericMacroExecutor } from '../../macro/executor/generic.ts';
+import { DELAY_BUCKETS } from '../../macro/vocabulary.ts';
+
+const rivals = [0, 2, 6, 7, 13];
+const data = await loadMatchData([5, ...rivals]);
+
+test('facts retain only values and allow a round trip through a live adapter', () => {
+  const state = startMatch(data, 5, 8, 14, 2),
+    p = state.players[1];
+  p.hand.cards = [
+    { id: 100, cost: 1 },
+    { id: 201, cost: 3 },
+  ];
+  p.mem[1704] = 2;
+  p.hitstop = 5;
+  p.inputData.commandInputBuffer.push(8);
+  const facts = extractBattleFacts(state, 1, data);
+  const snapshot = structuredClone(facts);
+  assert.equal(facts.relativeX, state.players[0].positionX - p.positionX);
+  assert.equal(facts.facing, -1);
+  assert.equal(facts.card, 100);
+  assert.equal(facts.handSize, 2);
+  assert.equal(facts.skills[4], 2);
+  assert.equal(facts.history.at(-1), 8);
+  p.mem[1704] = 0;
+  p.hand.cards.shift();
+  p.inputData.commandInputBuffer.fill(0);
+  assert.deepEqual(facts, snapshot);
+  const timeline = buildTimeline(snapshot, data);
+  assert.deepEqual(buildTimeline(JSON.parse(JSON.stringify(facts)), data), timeline);
+  assert.equal(timeline.freeze, 5);
+  assert.equal(planGenericStatic(snapshot, buildMoveTable(data, 2), timeline).macroMask[52], 0);
+  assert.throws(() => planGenericStatic(facts, buildMoveTable(data, 0), timeline), /mismatch/);
+});
+
+for (const id of rivals)
+  test('ground and air legal sets and inputs match the forecast for rival ' + id, () => {
+    for (const side of [0, 1] as const)
+      for (const air of [false, true]) {
+        const state = startMatch(data, side ? 5 : id, 7, 14, side ? id : 5);
+        if (air) {
+          state.players[side].positionY = 200;
+          setForecastAction(state, data, side, 9);
+        }
+        const result = genericStaticMask(state, side, data);
+        const forecast = extractMacroMasks(state, side, { data });
+        const expected = plansFor(state, side, { data });
+        assert.deepEqual(result.macroMask, forecast.macroMask);
+        assert.deepEqual(result.delayMask, forecast.delayMask);
+        assert.equal(result.isCancelContext, forecast.isCancelContext);
+        assert.equal(result.legalMacroCount, forecast.legalMacroCount);
+        for (let m = 0; m < result.plans.length; m++) {
+          const plan = result.plans[m]?.[0],
+            ref = expected.rows[m]?.[0];
+          assert.equal(plan?.expected, ref?.expected, 'macro ' + m);
+          if (plan && !plan.hold && ref && !ref.hold) assert.deepEqual(plan.words, ref.words);
+        }
+      }
+  });
+
+test('skill changes reuse PAT metadata while the hand and card lock change eligibility', () => {
+  const state = startMatch(data, 0, 7, 14, 5);
+  const p = state.players[0];
+  const table = buildMoveTable(data, 0);
+  assert.equal(genericStaticMask(state, 0, data).plans[43]?.[0]?.expected, 500);
+  p.mem[1704] = 1;
+  p.hand.cards = [
+    { id: 104, cost: 1 },
+    { id: 200, cost: 2 },
+  ];
+  const changed = genericStaticMask(state, 0, data);
+  assert.equal(buildMoveTable(data, 0), table);
+  assert.equal(changed.plans[43]?.[0]?.expected, 505);
+  assert.equal(changed.plans[51]?.[0]?.expected, 505);
+  assert.equal(changed.plans[54]?.[0]?.expected, 690);
+  assert.equal(changed.macroMask[52], 1);
+  p.mem[2102] = 1;
+  const locked = genericStaticMask(state, 0, data);
+  for (const m of [51, 52, 54]) assert.equal(locked.macroMask[m], 0);
+  assert.equal(locked.plans[43]?.[0]?.expected, 505);
+});
+
+test('PAT window bounds delays and the executor waits through a new hitstop', () => {
+  const state = startMatch(data, 2, 7, 14, 5);
+  const p = state.players[0];
+  setForecastAction(state, data, 0, 300);
+  p.collisionType = 1;
+  p.poseId = 3;
+  p.poseFrame = 0;
+  p.poseCancellable = true;
+  const facts = extractBattleFacts(state, 0, data);
+  const timeline = buildTimeline(facts, data);
+  assert.equal(timeline.ticks.length, HORIZON);
+  const masks = planGenericStatic(facts, buildMoveTable(data, 2), timeline);
+  assert.ok(masks.isCancelContext);
+  const plan = masks.plans[34]?.[1];
+  assert.ok(plan && !plan.hold);
+  const executor = createGenericMacroExecutor({ data, side: 0, plannerMode: 'static' });
+  executor.startMacro(state, 34, DELAY_BUCKETS[1], masks.plans);
+  assert.equal(executor.nextWord(state), 0);
+  for (let stop = 2; stop > 0; stop--) {
+    state.frame++;
+    p.hitstop = stop;
+    assert.equal(executor.nextWord(state), 0);
+  }
+  state.frame++;
+  p.hitstop = 0;
+  assert.equal(executor.nextWord(state), 32);
+});
+
+test('real stance change, exhausted dash count and low spirit constrain the air mask', () => {
+  const state = startMatch(data, 13, 7, 14, 5),
+    p = state.players[0];
+  const step = replayStepper(state, data);
+  step(1, 0);
+  for (let i = 0; i < 18; i++) step(0, 0);
+  assert.ok(p.positionY > 100);
+  p.airDashCount = 2;
+  p.spirit = 0;
+  const facts = extractBattleFacts(state, 0, data);
+  const masks = genericStaticMask(state, 0, data);
+  assert.equal(facts.grounded, false);
+  assert.equal(masks.macroMask[28], 1);
+  assert.equal(masks.macroMask.slice(11, 21).some(Boolean), false);
+  assert.equal(masks.macroMask.slice(34, 51).some(Boolean), false);
+  assert.deepEqual(masks.macroMask, extractMacroMasks(state, 0, { data }).macroMask);
+});

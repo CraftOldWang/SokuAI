@@ -5,7 +5,14 @@
 
 import type { BattleState, BattleData, PlayerState, Side } from '../../battle/types.ts';
 import type { MacroPlan, MacroMasks } from '../../contracts/index.ts';
-import { downed, inRange, character, charge } from '../mechanics/generic.ts';
+import {
+  downed,
+  inRange,
+  character,
+  charge,
+  lockedAttack,
+  cardOnlyDecision,
+} from '../mechanics/generic.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import { startMatch, copy } from '../../battle/engine.ts';
 import {
@@ -29,7 +36,7 @@ import {
   type Timeline,
   type Wait,
 } from '../timeline/generic.ts';
-import { MACRO_NAMES, DELAY_BUCKETS, MACRO_COUNT, CARD_ONLY_CADENCE } from '../vocabulary.ts';
+import { MACRO_NAMES, DELAY_BUCKETS, MACRO_COUNT } from '../vocabulary.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
 /** 战斗数据决定可试招式，可指定角色校验并传入两组可复用掩码。 */
@@ -440,21 +447,6 @@ export function framePlans(state: BattleState, data: BattleData) {
     plansCache.set(state, cached);
   }
   return cached;
-}
-
-function lockedAttack(p: PlayerState) {
-  return (
-    inRange(p.actionId, 300, 599) &&
-    !(p.poseCancellable || p.poseHighJumpCancellable || p.poseFrame + 2 >= p.poseDuration)
-  );
-}
-
-function cardOnlyDecision(state: BattleState, side: Side, p: PlayerState) {
-  return (
-    !p.hitstop &&
-    getTimeStopFrames(state.players[1 - side]) <= 0 &&
-    p.currentFrame % CARD_ONLY_CADENCE === 0
-  );
 }
 
 function lockedCycle(state: BattleState, side: Side, data: BattleData) {

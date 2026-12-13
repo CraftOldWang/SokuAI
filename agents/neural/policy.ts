@@ -4,8 +4,10 @@
  */
 
 import type { BattleState } from '../../battle/types.ts';
+import type { DelayBucket, MacroState } from '../../contracts/index.ts';
 import {
   ENV_DIM_V2,
+  GENERIC_MACRO_V3_SCHEMA,
   SELF_DIM_V2,
   decodeEgoAction,
   extractActionIds,
@@ -25,6 +27,8 @@ import { loadPolicy, loadGRUPolicy, readModelSource, sampleDir } from './checkpo
 import { decodeMacroModel, type ModelSource } from './loader.ts';
 import { recipeDriver, decisionCounters } from './recipe-driver.ts';
 import * as vocabulary from '../../macro/vocabulary.ts';
+import { isStaticForcedTick } from '../../macro/mechanics/generic.ts';
+import { genericStaticMask } from '../../macro/planner/static/generic.ts';
 export {
   loadPolicy,
   loadGRUPolicy,
@@ -88,6 +92,8 @@ export async function decodeModel(model: Record<string, any>) {
   return { ...policy, actionRepeat: model.actionRepeat ?? 1 };
 }
 
+export type OpponentPlannerMode = 'forecast' | 'static';
+
 interface AgentOptions {
   side: import('../../battle/types.ts').Side;
   data: import('../../battle/types.ts').BattleData;
@@ -101,7 +107,10 @@ interface AgentOptions {
   advanceOptions?: object;
   profiler?: { p2MaskMs: number; p2NnMs: number };
   lazyMask?: boolean;
-  onMacro?: (side: 0 | 1, state: BattleState, macroId: number) => void;
+  opponentPlannerMode?: OpponentPlannerMode;
+  onMacro?: (side: 0 | 1, state: BattleState, macroId: number, delay: DelayBucket) => void;
+  /** 每个通用宏结算时回报一次实战结果。 */
+  onMacroOutcome?: (side: 0 | 1, state: BattleState, outcome: MacroState) => void;
 }
 /** 把已加载的策略绑定到席位和随机源，返回按帧给出输入的玩家。 */
 export function createAgent(
@@ -119,12 +128,16 @@ export function createAgent(
     advanceOptions,
     profiler,
     lazyMask = false,
+    opponentPlannerMode = 'forecast',
     onMacro,
+    onMacroOutcome,
   }: AgentOptions,
 ) {
   if (!Number.isSafeInteger(actionRepeat) || actionRepeat < 1) {
     throw new Error('actionRepeat must be a positive integer');
   }
+  if (opponentPlannerMode !== 'forecast' && opponentPlannerMode !== 'static')
+    throw RangeError('Invalid opponent planner mode');
   if (
     lazyMask &&
     (policy.arch !== 'gru_macro' || policy.macroMode !== 'generic' || !policy.macroMaskIndependent)
@@ -152,7 +165,13 @@ export function createAgent(
       advanceOptions,
       profiler,
       lazyMask,
+      staticPlanner:
+        opponentPlannerMode === 'static' &&
+        policy.macroMode === 'generic' &&
+        policy.macroSchema === GENERIC_MACRO_V3_SCHEMA &&
+        Number(policy.charId) !== 5,
       onMacro,
+      onMacroOutcome,
     });
   }
   const selfHist: Float32Array[] = [];
@@ -250,7 +269,9 @@ function createMacroAgent(
     advanceOptions,
     profiler,
     lazyMask,
+    staticPlanner,
     onMacro,
+    onMacroOutcome,
   }: Record<string, any>,
 ) {
   const {
@@ -283,12 +304,18 @@ function createMacroAgent(
     macroMask: new Uint8Array(MACRO_COUNT),
     delayMask: new Uint8Array(MACRO_COUNT),
   };
+  const reportOutcome =
+    policy.macroMode === 'generic' && onMacroOutcome
+      ? (state: BattleState, outcome: MacroState) => onMacroOutcome(side, state, outcome)
+      : undefined;
   const executorOptions = {
     ...options,
     side,
     exactHold: v3,
     holdCadence: policy.holdCadence,
     basicHoldCadence: policy.basicHoldCadence,
+    plannerMode: staticPlanner ? 'static' : 'forecast',
+    onOutcome: reportOutcome,
   };
   let executor = createMacroExecutor(executorOptions);
   const clock = v3 && createCancelClock();
@@ -297,6 +324,7 @@ function createMacroAgent(
   const selfBase = self.subarray(0, SELF_DIM_V2);
   const selfExtra = self.subarray(SELF_DIM_V2);
   const rankMacros = lazyMask && createMacroRanking(MACRO_COUNT, temp, rng);
+  const lazyForecast = lazyMask && !staticPlanner;
   let previous: BattleState | undefined,
     previousFrame = -1,
     previousRound = -1,
@@ -316,6 +344,7 @@ function createMacroAgent(
       )
         return previousWord;
       if (previous && (state.currentRound !== previousRound || state.frame < previousFrame)) {
+        if (reportOutcome && state.currentRound !== previousRound) executor.needsDecision(state);
         executor = createMacroExecutor(executorOptions);
         hidden.fill(0);
         observingForced = false;
@@ -325,21 +354,29 @@ function createMacroAgent(
       if (clock) options.cancelContactAge = clock(state, side);
       if (executor.needsDecision(state)) {
         let maskStart = profiler && performance.now();
-        const knownForced = actionable && isKnownForcedTick?.(state, side, policy.charId, data);
+        const knownForced =
+          actionable &&
+          (staticPlanner
+            ? policy.skipForcedObservation && isStaticForcedTick(state, side, policy.charId)
+            : isKnownForcedTick?.(state, side, policy.charId, data));
         // 跳过强制观察时，攻击硬直帧可先判断能否出招，再决定是否运行网络。
         using precheck =
           !knownForced &&
-          lazyMask &&
+          lazyForecast &&
           actionable &&
           policy.skipForcedObservation &&
           (temp === 0 || (player.actionId >= 300 && player.actionId < 600))
             ? createLazyPlanSession(state, side, options)
             : undefined;
-        const masks = knownForced || lazyMask ? null : extractMacroMasks(state, side, options);
+        const staticMasks =
+          staticPlanner && !knownForced ? genericStaticMask(state, side, data) : undefined;
+        const masks =
+          staticMasks ??
+          (knownForced || lazyForecast ? null : extractMacroMasks(state, side, options));
         let forced =
           knownForced ||
           (precheck && !precheck.hasDecision()) ||
-          (!lazyMask && actionable && !hasMacroDecision(state, side, masks));
+          (!lazyForecast && actionable && !hasMacroDecision(state, side, masks));
         const observeForced = !observingForced && !policy.skipForcedObservation;
         // 旧版在负结果上仍为每个宏抽一次 Gumbel 噪声。保留随机序列和后续延迟采样。
         if (precheck && forced && temp > 0) for (let i = 0; i < MACRO_COUNT; i++) rng();
@@ -368,7 +405,7 @@ function createMacroAgent(
           let macroId,
             bits = 0,
             cancel;
-          if (lazyMask && !knownForced) {
+          if (lazyForecast && !knownForced) {
             const candidates = rankMacros(result.macroLogits);
             maskStart = profiler && performance.now();
             using localSession = precheck ? undefined : createLazyPlanSession(state, side, options);
@@ -381,13 +418,11 @@ function createMacroAgent(
           if (!forced || observeForced) hidden = result.hNext;
           if (!forced) {
             // 先选宏，再用该宏的位掩码限制延迟桶；执行器将这次决策展开为后续各帧的输入字。
-            if (!lazyMask) {
-              macroId = sampleMasked(
-                result.macroLogits,
-                (i) => masks.macroMask[i] !== 0,
-                temp,
-                rng,
-              );
+            if (!lazyForecast) {
+              const legal = (i: number) => masks.macroMask[i] !== 0;
+              macroId = rankMacros
+                ? rankMacros(result.macroLogits).find(legal)!
+                : sampleMasked(result.macroLogits, legal, temp, rng);
               bits = masks.delayMask[macroId];
               cancel = masks.isCancelContext;
             }
@@ -396,8 +431,9 @@ function createMacroAgent(
             if (profiler && bits !== 1) profiler.p2NnMs += performance.now() - nnStart;
             const index =
               bits === 1 ? 0 : sampleMasked(logits, (i) => (bits & (1 << i)) !== 0, delayTemp, rng);
-            executor.startMacro(state, macroId, DELAY_BUCKETS[index]);
-            onMacro?.(side, state, macroId);
+            const delay = DELAY_BUCKETS[index];
+            executor.startMacro(state, macroId, delay, staticMasks?.plans);
+            onMacro?.(side, state, macroId, delay);
             agent.macroDecisions++;
             agent.macroCounts[macroId]++;
             if (macroId === 51 && player.hand.cards[0]?.id >= 100) agent.attackCardChoices++;

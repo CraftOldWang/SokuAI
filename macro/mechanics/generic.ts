@@ -3,7 +3,9 @@
  * 通用规划器和特征块按角色槽数读取玩家状态。
  */
 
-import type { PlayerState } from '../../battle/types.ts';
+import { getTimeStopFrames } from '../../battle/queries/index.ts';
+import type { BattleState, PlayerState, Side } from '../../battle/types.ts';
+import { CARD_ONLY_CADENCE } from '../vocabulary.ts';
 
 /** 识别可进入地面恢复选择的两个倒地动作。 */
 export const downed = (id: number) => id === 97 || id === 98;
@@ -22,6 +24,36 @@ export function charge(p: PlayerState) {
     p.prevWord & (p.actionId < 400 ? 16 : p.actionId < 410 ? 32 : p.actionId < 500 ? 64 : 96);
   return held && !(held & (held - 1)) ? held : 0;
 }
+
+/** 无法取消且两帧内不会离开当前姿势的攻击。 */
+export function lockedAttack(p: PlayerState) {
+  return (
+    inRange(p.actionId, 300, 599) &&
+    !(p.poseCancellable || p.poseHighJumpCancellable || p.poseFrame + 2 >= p.poseDuration)
+  );
+}
+
+/** 只剩换牌可选时，限制请求策略的频率。 */
+export function cardOnlyDecision(state: BattleState, side: Side, p: PlayerState) {
+  return (
+    !p.hitstop &&
+    getTimeStopFrames(state.players[1 - side]) <= 0 &&
+    p.currentFrame % CARD_ONLY_CADENCE === 0
+  );
+}
+
+/** 检查无需构建静态计划的强制帧。 */
+export function isStaticForcedTick(state: BattleState, side: Side, charId?: number) {
+  const p = state.players[side];
+  character(p, charId);
+  return (
+    p.hp <= 0 ||
+    (lockedAttack(p) &&
+      !charge(p) &&
+      (p.hand.cards.length <= 1 || !cardOnlyDecision(state, side, p)))
+  );
+}
+
 /** 按每组技能槽数 stride 查已学变体，优先高编号，原版记为零。 */
 export function variant(p: PlayerState, slot: number, stride: number) {
   for (const v of [2, 1]) if (inRange(p.mem[1700 + stride * v + slot], 1, 127)) return v;

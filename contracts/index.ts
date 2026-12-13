@@ -219,6 +219,7 @@ export type {
   MacroExecutor,
   MacroMasks,
   MacroPlan,
+  MacroPlanTable,
   MacroState,
 } from '../types/soku.d.ts';
 

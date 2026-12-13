@@ -4,8 +4,15 @@
  */
 
 import type { BattleState, Side } from '../../battle/types.ts';
-import type { MacroExecutor, MacroPlan, MacroState, DelayBucket } from '../../contracts/index.ts';
+import type {
+  MacroExecutor,
+  MacroPlan,
+  MacroPlanTable,
+  MacroState,
+  DelayBucket,
+} from '../../contracts/index.ts';
 import { downed, inRange, character } from '../mechanics/generic.ts';
+import { getTimeStopFrames } from '../../battle/queries/index.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import {
   MACRO_NAMES,
@@ -47,10 +54,25 @@ function capture(state: BattleState, side: Side) {
 }
 
 const fighting = MATCH_PHASE.FIGHTING;
+interface GenericMacroExecutor extends MacroExecutor {
+  startMacro(
+    state: BattleState,
+    macroId: number,
+    delay?: DelayBucket,
+    plans?: MacroPlanTable,
+  ): void;
+}
+
 /** 按席位区分基础动作和其他持续动作的决策间隔，指令到期核对结果。 */
 export function createGenericMacroExecutor(
-  options: GenericOptions & { side: Side; holdCadence?: number; basicHoldCadence?: number },
-): MacroExecutor {
+  options: GenericOptions & {
+    side: Side;
+    holdCadence?: number;
+    basicHoldCadence?: number;
+    plannerMode?: 'forecast' | 'static';
+    onOutcome?: (state: BattleState, result: MacroState) => void;
+  },
+): GenericMacroExecutor {
   const {
     side,
     holdCadence = DEFAULT_HOLD_CADENCE,
@@ -61,7 +83,14 @@ export function createGenericMacroExecutor(
     ![holdCadence, basicHoldCadence].every((n) => Number.isInteger(n) && n >= 1)
   )
     throw RangeError('Invalid macro executor options');
-  let active: { m: number; delay: DelayBucket; plan: MacroPlan } | null = null,
+  let active: {
+      m: number;
+      delay: DelayBucket;
+      plan: MacroPlan;
+      staticPlan: boolean;
+      extraWait: number;
+      initialFreeze: number;
+    } | null = null,
     previous: ReturnType<typeof capture> | null = null,
     elapsed = 0,
     last: MacroState = { active: false, committed: false, interrupted: false, elapsedFrames: 0 };
@@ -81,7 +110,22 @@ export function createGenericMacroExecutor(
         entered(old, p) ||
         old.poseCancellable !== p.poseCancellable;
     // 到预计完成帧，再从实战前后状态核对动作或换牌是否生效；据此记录完成或 command-rejected。
-    else if (elapsed >= plan.elapsed) {
+    else if (elapsed >= plan.elapsed + active.extraWait) {
+      // A dive may reach the floor on the last command tick. Contact stops
+      // displacement on impact, then the landing sequence starts one tick later.
+      if (
+        active.staticPlan &&
+        elapsed < 180 &&
+        p.characterId === 6 &&
+        (m === 49 || m === 50) &&
+        p.actionId === plan.expected &&
+        p.sequenceId === 4 &&
+        (p.hitstop > 0 || (p.positionY <= 0 && p.speedY < 0))
+      ) {
+        active.extraWait++;
+        previous = null;
+        return;
+      }
       done = receipt(m, old, p, plan.ids) && (m === 52 || p.actionId === plan.expected);
       if (!done) reason = 'command-rejected';
     } else if (
@@ -100,22 +144,37 @@ export function createGenericMacroExecutor(
         interruptReason: reason,
       };
       active = null;
+      options.onOutcome?.(state, last);
     }
     previous = null;
   }
   return {
     /** 用延迟帧数查找当前合法方案，已有宏在执行或对应桶无解时抛错。 */
-    startMacro(state, m, delay: DelayBucket = 0) {
+    startMacro(state, m, delay: DelayBucket = 0, plans) {
       observe(state);
       character(state.players[side], options.charId);
-      const { sides, accepted } = framePlans(state, options.data);
-      const selected = accepted[side];
-      const row =
-        selected?.m === m ? selected.row : (sides[side] ?? plansFor(state, side, options)).rows[m];
+      let row = plans?.[m];
+      if (!plans && options.plannerMode !== 'static') {
+        const { sides, accepted } = framePlans(state, options.data);
+        const selected = accepted[side];
+        row =
+          selected?.m === m
+            ? selected.row
+            : (sides[side] ?? plansFor(state, side, options)).rows[m];
+      }
       const plan = row?.[DELAY_BUCKETS.indexOf(delay)];
       if (active || !plan)
         throw RangeError('Illegal generic macro ' + MACRO_NAMES[m] + ' at ' + delay);
-      active = { plan, m, delay };
+      const hitstop = state.players[side].hitstop;
+      const stop = plans ? getTimeStopFrames(state.players[1 - side]) : 0;
+      active = {
+        plan,
+        m,
+        delay,
+        staticPlan: !!plans,
+        extraWait: 0,
+        initialFreeze: hitstop + stop - Number(hitstop > 0 && stop > 0),
+      };
       elapsed = 0;
       previous = null;
     },
@@ -131,9 +190,20 @@ export function createGenericMacroExecutor(
       previous = capture(state, side);
       const { plan, m } = active;
       if (plan.hold) return holdWord(m, state.players[side], state.players[1 - side]);
-      return elapsed < plan.wait
-        ? (plan.waitWord ?? 0)
-        : plan.words[Math.min(elapsed - plan.wait, plan.words.length - 1)];
+      // Delay buckets count active ticks. Include new hitstop during the wait
+      // without counting the initial freeze already built into the plan twice.
+      if (
+        active.staticPlan &&
+        plan.wait &&
+        elapsed >= active.initialFreeze &&
+        (elapsed <= plan.wait + active.extraWait ||
+          ((m === 49 || m === 50) && state.players[side].sequenceId === 4)) &&
+        elapsed < 180 &&
+        (state.players[side].hitstop > 0 || getTimeStopFrames(state.players[1 - side]) > 0)
+      )
+        active.extraWait++;
+      const index = elapsed - plan.wait - active.extraWait;
+      return index < 0 ? (plan.waitWord ?? 0) : plan.words[Math.min(index, plan.words.length - 1)];
     },
     /** 执行中返回当前宏和已过帧数，空闲时返回最近一次结算状态。 */
     status() {

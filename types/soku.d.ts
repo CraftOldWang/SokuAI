@@ -822,6 +822,9 @@ export type MacroPlan =
       waitWord?: InputWord;
     };
 
+/** 按宏编号和延迟桶下标索引的输入计划。 */
+export type MacroPlanTable = readonly (readonly (MacroPlan | undefined)[] | undefined)[];
+
 /** 执行器 status / lastOutcome 返回的状态。通用执行器会省略部分初始字段。 */
 export interface MacroState {
   active: boolean;

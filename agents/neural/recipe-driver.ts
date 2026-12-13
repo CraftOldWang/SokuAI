@@ -6,7 +6,8 @@
 import { createBattleView } from '../../battle/view.ts';
 import type { HitHistorySnapshot } from '../../battle/queries/index.ts';
 import type { BattleData, BattleState, Side } from '../../battle/types.ts';
-import { MACRO_COUNT, DELAY_COUNT } from '../../macro/vocabulary.ts';
+import { MACRO_COUNT, DELAY_COUNT, DELAY_BUCKETS } from '../../macro/vocabulary.ts';
+import type { DelayBucket } from '../../contracts/index.ts';
 import { decodeMacroModel, type ModelSource } from './loader.ts';
 import { NeuralFrameAgent } from './neural-agent.ts';
 import { encodeEgoAction } from '../../features/frame.ts';
@@ -28,7 +29,7 @@ interface Options {
   rng: () => number;
   temp?: number;
   delayTemp?: number;
-  onMacro?: (side: Side, state: BattleState, macro: number) => void;
+  onMacro?: (side: Side, state: BattleState, macro: number, delay: DelayBucket) => void;
 }
 
 /** 按模型配方建立玩家并绑定本方，逐帧调用时同步记录决策。 */
@@ -68,7 +69,7 @@ export function recipeDriver(source: ModelSource, options: Options) {
         const bits = masks.delayMask[macroId];
         if (bits & (bits - 1)) driver.multiCancelDelayCounts[delayBucket]++;
       }
-      onMacro?.(side, current!, macroId);
+      onMacro?.(side, current!, macroId, DELAY_BUCKETS[delayBucket]);
     },
   });
   agent.reset({ data, side, charId, seed: 0 });

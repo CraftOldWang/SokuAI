@@ -71,6 +71,7 @@ class Recipe:
     freshStartRatio: float = 0.2
     snapshotCategory: str = ""
     opponentTemperature: float = 0.55
+    opponentPlannerMode: Literal["forecast", "static"] = "forecast"
     minibatchSize: int = 1024
     gaeMode: Literal["frame", "decision"] = "frame"
     criticMode: Literal["shared", "separate"] = "shared"
@@ -106,6 +107,8 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Unknown AdamW backend")
     if data["gaeMode"] not in ("frame", "decision"):
         raise ValueError("Invalid gaeMode")
+    if data["opponentPlannerMode"] not in ("forecast", "static"):
+        raise ValueError("Invalid opponentPlannerMode")
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
     if data["criticMode"] not in ("shared", "separate"):

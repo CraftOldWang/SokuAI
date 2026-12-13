@@ -37,3 +37,26 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=1 p
 `helpers/` 存放共用的测试数据生成器和独立对照实现；`conftest.py` 配置 Python 测试的导入路径。
 
 完整 Node 回归需要本地引擎、Lua、Cleista、录像和既有模型。新训练与回放冒烟使用合成策略和临时输出目录。
+
+## Generic 静态规划器实测
+
+训练配方中设置 `"opponentPlannerMode": "static"` 可启用非妖梦 Generic v3 冻结对手的静态规划。默认值为 `"forecast"`。
+
+以下 PowerShell 命令在新目录复现五名角色各 21,000 个真实决策的对照和另 21,000 次实战选择。已有输入录像时跳过 `collect`，可直接复测同一批决策。先完成验证，再单独计时，避免负载干扰。
+
+```powershell
+$dir = 'output/route2/bench/static_mask'
+foreach ($id in 0,2,6,7,13) {
+  foreach ($shard in 0,1,2) {
+    $common = @('--character', $id, '--shard', $shard, '--count', 7000)
+    node tools/route2-static-mask-validation.ts collect @common --directory "$dir/corpus" --seed 58100
+    node tools/route2-static-mask-validation.ts score @common --directory "$dir/corpus"
+    node tools/route2-static-mask-validation.ts live @common --directory "$dir/execution" --seed 118100
+  }
+}
+node tools/route2-static-mask-results.ts
+python -m tools.route2_static_rollout_benchmark
+python -m tools.route2_static_rollout_benchmark --report-only
+```
+
+`score` 按输入录像重放，检查全量合法集合和延迟位。每个分片的 `*.score.json` 按宏和动作列出差异与样例。`live` 用另一组种子运行静态策略，按执行器实际回执统计成功、拒绝、中断和未结算次数。两者都在静态调用范围内监测仿真操作。汇总脚本校验源码指纹、采样量、分组覆盖和门槛，明细见 `summary.json`。
