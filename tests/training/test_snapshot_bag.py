@@ -197,3 +197,44 @@ def test_lookahead_keeps_first_cycle_unique_across_reordered_dispatches():
         ]
     assert len(set(restored[:360])) == 360
     assert restored[-1] in restored[:360]
+
+
+def test_quota_lua_fallback_only_for_missing_characters():
+    recipe = _recipe()
+    rows = [*_pool(), {"id": "other", "sourceType": "human_replay", "opponent": "3"}]
+    characters = {f"{c}.json": c for c in (0, 2, 6, 7, 13)}
+    with pytest.raises(ValueError, match="No compatible opponent"):
+        BalancedCurriculum(recipe, rows, characters)
+    recipe = replace(recipe, snapshotLuaFallback=True)
+    curriculum = BalancedCurriculum(recipe, rows, characters)
+    specs = curriculum.schedule(len(rows)).take(len(rows))
+    assert {s.anchor for s in specs if s.opponent == "lua"} == {
+        row["id"] for row in rows if row["opponent"] in {"3", "5"}
+    }
+
+
+def test_phase_transition_preserves_reservations_rng_and_coverage():
+    first = _recipe(lookaheadBlockSize=24, freshStartRatio=0.55)
+    original = _curriculum(first)
+    schedule = LookaheadSchedule(first, original)
+    schedule.dispatch([0, 1, 2, 3])
+    state = original.quota_state_dict()
+    second = replace(
+        first, freshStartRatio=0.65, opponentMix={**first.opponentMix, "selfplay": 10}
+    )
+    resumed = _curriculum(second)
+    with pytest.raises(ValueError, match="opponent configuration"):
+        resumed.restore_quota(state)
+    resumed.restore_quota(state, new_mix=True)
+    assert resumed.snapshots.state_dict() == {**state["snapshots"], "fresh_ratio": 0.65}
+    assert resumed.rng.getstate() == state["rng"]
+    assert not resumed.opponent_draws
+    restored = LookaheadSchedule(second, resumed, schedule.state_dict())
+    assert restored.state_dict() == schedule.state_dict()
+    games = [s for _ in range(40) for s in restored.dispatch(range(4)).values()]
+    assert any(s.opponent == "selfplay" for s in games)
+    same_phase = _curriculum(second)
+    same_phase.restore_quota(resumed.quota_state_dict(), new_mix=True)
+    assert same_phase.quota_state_dict() == resumed.quota_state_dict()
+    with pytest.raises(ValueError, match="reserved opponents"):
+        _curriculum(first).restore_quota(resumed.quota_state_dict(), new_mix=True)

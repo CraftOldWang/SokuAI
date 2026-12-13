@@ -204,6 +204,7 @@ class TrainingRun:
         self.step = 0
         self.optimizer_steps = 0
         self.best_f1: dict[str, float] | None = None
+        self.best_loss: dict[str, float] | None = None
         self.best_gate: dict[str, float] | None = None
         self.min_batch_supervised_rows: int | None = None
         self.cosine_steps = recipe.updates
@@ -227,6 +228,9 @@ class TrainingRun:
                 self.demo_sampler.load_state_dict(data["demo_sampler"])
         if resume:
             optimizer_state = data["optimizer"]
+            # Match the checkpoint's grouping before loading Adam moments by position.
+            if recipe.criticMode == "separate" and len(optimizer_state["param_groups"]) == 2:
+                self._split_critic_group()
             if recipe.optimizer == "adamw":
                 # torch.load mapped the step counters to CPU. The requested
                 # flags tell AdamW where they belong when it restores them.
@@ -247,6 +251,7 @@ class TrainingRun:
                 )
             if resume.parent.resolve() == run_dir.resolve():
                 self.best_f1 = data.get("best_f1")
+                self.best_loss = data.get("best_loss")
                 self.best_gate = data.get("best_gate")
             self.min_batch_supervised_rows = data.get("min_batch_supervised_rows")
             self.cosine_steps = max(data.get("cosine_steps", 0), self.step + recipe.updates)
@@ -261,6 +266,10 @@ class TrainingRun:
             torch.set_rng_state(data["rng"])
             if self.device.type == "cuda" and data.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(data["cuda_rng"])
+        if recipe.criticLr is not None and recipe.criticMode == "separate":
+            if len(self.optimizer.param_groups) == 1:
+                self._split_critic_group()
+            self.optimizer.param_groups[1]["lr"] = recipe.criticLr
         if recipe.klCoef and algorithm != "bc":
             # KL 只需策略侧；跳过独立估值编码器的复制和存档。
             critic = self.model.critic_encoder
@@ -402,19 +411,25 @@ class TrainingRun:
         idle(self.recipe.quietCooldownMs / 1000, self.device)
         return metrics["loss"]
 
+    def _split_critic_group(self) -> None:
+        """仅独立学习率需要拆分参数组，保留按参数绑定的 Adam 状态。"""
+        self.optimizer.param_groups[0]["params"] = list(self.actor_params)
+        self.optimizer.add_param_group({"params": list(self.critic_params)})
+
     def _split_step(self, gradients: dict[str, list[Tensor]]) -> None:
         """两组独立裁剪，一起检查有限性，再用同一个 AdamW 更新。"""
         # 整组无梯度时 PyTorch 返回 CPU 标量 0，仍需和另一组放在同一设备。
         actor = torch.nn.utils.clip_grad_norm_(self.actor_params, 1.0).to(self.device)
-        critic = torch.nn.utils.clip_grad_norm_(self.critic_params, 1.0).to(self.device)
+        limit = self.recipe.criticMaxGradNorm
+        critic = torch.nn.utils.clip_grad_norm_(self.critic_params, limit).to(self.device)
         if not torch.isfinite(torch.stack((actor, critic))).all():
             raise RuntimeError("Non-finite actor or critic gradient norm")
         gradients["grad_norm_actor_pre_clip"].append(actor)
         gradients["grad_norm_critic_pre_clip"].append(critic)
         gradients["grad_norm_pre_clip"].append(torch.hypot(actor, critic))
         gradients["actor_clip_fraction"].append((actor > 1).float())
-        gradients["critic_clip_fraction"].append((critic > 1).float())
-        gradients["grad_clip_fraction"].append(((actor > 1) | (critic > 1)).float())
+        gradients["critic_clip_fraction"].append((critic > limit).float())
+        gradients["grad_clip_fraction"].append(((actor > 1) | (critic > limit)).float())
         self.actor_update.snapshot()
         self.critic_update.snapshot()
         self.optimizer.step()
@@ -438,6 +453,7 @@ class TrainingRun:
             best_score=best["val_attack_f1"] if best else float("-inf"),
             best_validation=best,
             best_f1=self.best_f1,
+            **({"best_loss": self.best_loss} if self.best_loss is not None else {}),
             best_gate=self.best_gate,
             min_batch_supervised_rows=self.min_batch_supervised_rows,
             cosine_steps=self.cosine_steps,
@@ -454,6 +470,8 @@ class TrainingRun:
             anchor=self.anchor.state_dict() if self.anchor is not None else None,
         )
         if best:
+            if self.best_loss and self.best_loss["checkpoint_step"] == self.step:
+                _publish(folder / "last.pt", folder / "best_loss.pt")
             if self.best_f1 and self.best_f1["checkpoint_step"] == self.step:
                 _publish(folder / "last.pt", folder / "best_f1.pt")
             if best["checkpoint_step"] != self.step:

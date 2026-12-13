@@ -244,7 +244,7 @@ def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
 
 
 def _select(run: TrainingRun, validation: dict[str, float]) -> bool:
-    """按攻击 F1 分别选出全体和五项全部合格的最佳检查点，平分时保留较早者。"""
+    """独立记录最低损失，正式策略仍按门槛和攻击 F1 选择，平分时保留较早者。"""
     rows = run.min_batch_supervised_rows or 0
     score = validation["val_attack_f1"]
     candidate = {
@@ -254,6 +254,8 @@ def _select(run: TrainingRun, validation: dict[str, float]) -> bool:
         "val_selection_score": score,
     }
     passed = evaluate_health(candidate, rows)["passed"] is True
+    if run.best_loss is None or validation["val_loss"] < run.best_loss["val_loss"]:
+        run.best_loss = candidate
     if run.best_f1 is None or score > run.best_f1["val_attack_f1"]:
         run.best_f1 = candidate
     if passed and (run.best_gate is None or score > run.best_gate["val_attack_f1"]):
@@ -289,6 +291,7 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
                 "min_batch_supervised_rows": run.min_batch_supervised_rows,
                 **(last_validation or {}),
                 "best": best,
+                "best_loss": run.best_loss,
                 "best_gate": run.best_gate,
                 "best_f1": run.best_f1,
                 "gatePassed": run.best_gate is not None,

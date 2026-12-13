@@ -93,12 +93,12 @@ def _diagnostics(
     logp = output.log_prob(batch.delay.flatten()).view_as(batch.log_prob)
     log_ratio = (logp - batch.log_prob).clamp(-20, 20)
     change = log_ratio.expm1()
+    residual_variance = (returns - batch.value).var(correction=0)
     return {
         "approx_kl": float((change - log_ratio).mean()),
         "clip_fraction": float((change.abs() > clip).float().mean()),
-        "explained_variance": float(
-            1 - (returns - batch.value).var(correction=0) / (returns.var(correction=0) + 1e-8)
-        ),
+        "explained_variance": float(1 - residual_variance / (returns.var(correction=0) + 1e-8)),
+        "residual_variance": float(residual_variance),
     }
 
 

@@ -81,12 +81,16 @@ class Recipe:
     snapshotCategoryQuotas: dict[str, float] | None = None
     snapshotCharacterQuotas: dict[str, float] | None = None
     snapshotMaxFrames: int | None = None
+    snapshotLuaFallback: bool = False
+    resumeWithNewMix: bool = False
     demoPath: str = ""
     demoCoef: float = 0.0
     demoBatchSize: int = 32
     demoDelayWeight: float = 1.0
     demoSeed: int = 221
     demoPoolWeights: dict[str, float] | None = None
+    criticLr: float | None = None
+    criticMaxGradNorm: float = 1.0
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -115,8 +119,19 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Invalid criticMode")
     if data["criticMode"] == "separate" and data["algorithm"] != "ppo":
         raise ValueError("criticMode 'separate' requires PPO")
-    if type(data["allowFailedBcGate"]) is not bool:
-        raise ValueError("Invalid allowFailedBcGate")
+    for key in ("criticLr", "criticMaxGradNorm"):
+        value = data[key]
+        if key == "criticLr" and value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError("Invalid " + key)
+        if key == "criticLr" and value > 1:
+            raise ValueError("Invalid criticLr")
+        if data["criticMode"] != "separate" and (key == "criticLr" or value != 1):
+            raise ValueError(f"{key} requires criticMode 'separate'")
+    for key in ("allowFailedBcGate", "snapshotLuaFallback", "resumeWithNewMix"):
+        if type(data[key]) is not bool:
+            raise ValueError("Invalid " + key)
     if data["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("Invalid device")
     if data["deckPolicy"] not in ("default", "mainstream", "modern", "god"):

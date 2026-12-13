@@ -40,6 +40,8 @@ def online_curriculum(
     block_counts: dict[str, int] = {}
     pool_sha = ""
     if recipe.snapshotPoolPath:
+        if recipe.snapshotLuaFallback and recipe.snapshotSamplingMode == "quota_bag":
+            args.append("--snapshot-lua-fallback")
         args.extend(["--snapshots", recipe.snapshotPoolPath, "--source-type", recipe.sourceType])
         if recipe.snapshotPoolSha256:
             args.extend(["--snapshot-sha256", recipe.snapshotPoolSha256])
@@ -81,7 +83,7 @@ def train_online(run: TrainingRun, creationflags: int) -> Policy:
         raise ValueError("workers * envsPerWorker must be divisible by groupSize")
     curriculum, worker_args = online_curriculum(replace(r, seed=r.seed + run.step), creationflags)
     if run.quota_state is not None:
-        curriculum.restore_quota(run.quota_state)
+        curriculum.restore_quota(run.quota_state, new_mix=r.resumeWithNewMix)
     actor = run.writer.run_dir / "actor.json"
     if "selfplay" in r.opponentMix and not r.frozenOpponents:
         export_weights(run.model, actor)

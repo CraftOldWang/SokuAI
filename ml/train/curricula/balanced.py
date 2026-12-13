@@ -60,6 +60,7 @@ class BalancedCurriculum:
         self.block_counts = block_counts or {}
         self.snapshots: SnapshotSampler | QuotaSnapshotSampler
         self.opponent_draws: Counter[str] = Counter()
+        self.lua_fallback = recipe.snapshotLuaFallback and "lua" in recipe.opponentMix
         self.opponent_choices: tuple[_OpponentChoice, ...] = ()
         if recipe.snapshotSamplingMode == "quota_bag":
             self.snapshots = QuotaSnapshotSampler(
@@ -76,7 +77,7 @@ class BalancedCurriculum:
             self.opponent_weight = sum(choice.weight for choice in self.opponent_choices)
             self.opponent_total = 0
             for character in self.snapshots.character_sizes:
-                if not any(
+                if not self.lua_fallback and not any(
                     choice.character in (None, character) for choice in self.opponent_choices
                 ):
                     raise ValueError(f"No compatible opponent for snapshot character {character}")
@@ -147,11 +148,13 @@ class BalancedCurriculum:
             snapshots.reserve() if snapshots.wants_snapshot(self.rng) else (None, None)
         )
         # Fresh starts repay the largest deficit in the entire opponent mix.
-        options = (
+        options = [
             choice
             for choice in self.opponent_choices
             if character is None or choice.character in (None, character)
-        )
+        ]
+        if not options and self.lua_fallback:
+            options = [choice for choice in self.opponent_choices if choice.name == "lua"]
         self.opponent_total += 1
         name = max(
             options,
@@ -184,10 +187,26 @@ class BalancedCurriculum:
             "difficulties": difficulties,
         }
 
-    def restore_quota(self, state: QuotaCurriculumState) -> None:
+    def restore_quota(self, state: QuotaCurriculumState, *, new_mix: bool = False) -> None:
         if not isinstance(self.snapshots, QuotaSnapshotSampler):
             raise TypeError("Snapshot sampling mode mismatch on resume")
-        if (state["opponents"], state["difficulties"]) != self._quota_configuration():
+        opponents, difficulties = self._quota_configuration()
+        if new_mix and (
+            state["opponents"] != opponents
+            or state["snapshots"]["fresh_ratio"] != self.snapshots.fresh_ratio
+        ):
+            # Keep existing reservations and bag positions. Only new draws use the new mix.
+            previous = {(name, char) for name, char, _ in state["opponents"]}
+            current = {(name, char) for name, char, _ in opponents}
+            if not previous <= current or state["difficulties"] != difficulties:
+                raise ValueError("Incompatible reserved opponents on resume")
+            state = {
+                **state,
+                "opponents": opponents,
+                "opponent_draws": {},
+                "snapshots": {**state["snapshots"], "fresh_ratio": self.snapshots.fresh_ratio},
+            }
+        if (state["opponents"], state["difficulties"]) != (opponents, difficulties):
             raise ValueError("Snapshot opponent configuration mismatch on resume")
         self.snapshots.restore(state["snapshots"])
         self.rng.setstate(state["rng"])

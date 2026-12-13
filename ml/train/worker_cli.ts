@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { loadMatchData } from '../../battle/engine.ts';
+import { createGodAgent, trainingOpponents } from '../../agents/lua/index.ts';
 import { createLayout } from '../../features/index.ts';
 import type { OpponentPlannerMode } from '../../agents/neural/policy.ts';
 import {
@@ -34,6 +35,7 @@ async function opponentFor(
   temperature: number,
   profiler: StepTiming,
   opponentPlannerMode: OpponentPlannerMode,
+  luaCharacter = 5,
 ) {
   if (opponent === 'lua') {
     const level = difficulty ?? 'normal';
@@ -45,6 +47,13 @@ async function opponentFor(
       level !== 'human'
     )
       throw Error('Invalid Lua difficulty');
+    if (luaCharacter !== 5) {
+      const entry = trainingOpponents.find(
+        (o) => o.charId === luaCharacter && o.id.endsWith('_main'),
+      );
+      if (!entry) throw Error('Missing Lua script for snapshot character ' + luaCharacter);
+      return { opponent: await createGodAgent(entry.id, { difficulty: level }) };
+    }
     return { opponent: await buildOpponent({ type: 'lua', difficulty: level }) };
   }
   if (opponent === 'scripted' || opponent === 'masher')
@@ -70,6 +79,7 @@ async function main() {
       'observe-forced': { type: 'string' },
       snapshots: { type: 'string' },
       'snapshot-metadata': { type: 'boolean' },
+      'snapshot-lua-fallback': { type: 'boolean' },
       'opponent-temperature': { type: 'string', default: '0.55' },
       'opponent-planner-mode': { type: 'string', default: 'forecast' },
       'opponent-paths': { type: 'string' },
@@ -157,10 +167,14 @@ async function main() {
   const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
     const timing = { advanceMs: 0, p1PlanMs: 0, p2MaskMs: 0, p2NnMs: 0 };
-    const rival = await opponentFor(spec, temperature, timing, opponentPlannerMode);
+    const luaCharacter =
+      values['snapshot-lua-fallback'] && spec.opponent === 'lua' && spec.anchor != null
+        ? (pool?.rows[Number(spec.anchor)]?.opponent ?? 5)
+        : 5;
+    const rival = await opponentFor(spec, temperature, timing, opponentPlannerMode, luaCharacter);
     const { opponent } = rival;
     const neural = 'charId' in rival;
-    const charId = neural ? rival.charId : 5;
+    const charId = neural ? rival.charId : luaCharacter;
     // 空索引表示课程明确选择新开局，指定索引必须按原池行号成功恢复。
     const { reset, characters, side } =
       spec.anchor == null

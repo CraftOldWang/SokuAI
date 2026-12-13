@@ -13,7 +13,7 @@ from ml.networks import Policy, StateEncoder
 from ml.networks.policy import MACROS
 from ml.train import bc
 from ml.train.bc.health import write_health
-from ml.train.bc.trainer import validate, windows
+from ml.train.bc.trainer import _select, validate, windows
 from ml.train.cli import main
 from ml.train.recipes import starter
 from ml.train.run import TrainingRun
@@ -212,6 +212,37 @@ def test_gate_winner_beats_higher_f1_with_failed_projectile_ratio(tmp_path, monk
     health = report["bc_health"]
     assert health["checkpointStep"] == 1 and health["passed"]
     assert len(health["checks"]) == 5 and all(c["passed"] for c in health["checks"].values())
+
+
+def test_best_loss_is_independent_and_keeps_earlier_ties_on_resume(tmp_path):
+    recipe, model, data = _validation_fixture()
+    run = TrainingRun("bc", recipe, tmp_path, model=model)
+    run.min_batch_supervised_rows = 64
+    metrics = validate(run, data)
+    for step, loss, f1, ratio in [(1, 1.3, 0.37, 1), (2, 1.1, 0.41, 0.4), (3, 0.95, 0.39, 0.4)]:
+        run.step = step
+        _select(
+            run,
+            {
+                **metrics,
+                "val_loss": loss,
+                "val_attack_f1": f1,
+                "projectile_vs_noproj_attack_ratio": ratio,
+            },
+        )
+        run.save()
+
+    best = torch.load(tmp_path / "best_loss.pt", weights_only=True)
+    assert best["step"] == best["best_loss"]["checkpoint_step"] == 3
+    assert best["best_loss"]["val_loss"] == 0.95
+    assert torch.load(tmp_path / "checkpoint.pt", weights_only=True)["step"] == 1
+    assert torch.load(tmp_path / "best_f1.pt", weights_only=True)["step"] == 2
+
+    resumed = TrainingRun("bc", recipe, tmp_path, resume=tmp_path / "last.pt")
+    resumed.step += 1
+    _select(resumed, {**metrics, "val_loss": 0.95})
+    resumed.save()
+    assert torch.load(tmp_path / "best_loss.pt", weights_only=True)["step"] == 3
 
 
 @pytest.mark.parametrize("flag", ["passed", "gatePassed"])
