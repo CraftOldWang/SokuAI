@@ -28,6 +28,7 @@ interface Split {
   valSets: string[];
 }
 interface BCMeta {
+  basicHoldCadence?: number;
   macroMode: string;
   blockIds: string[];
   layoutFingerprint: string;
@@ -273,6 +274,8 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
   }
   return {
     contract,
+    basicHoldCadence:
+      meta.basicHoldCadence === undefined ? actions.basicHoldCadence : meta.basicHoldCadence,
     episodes,
     readReplay,
     readEpisode,

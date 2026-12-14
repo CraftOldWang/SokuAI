@@ -138,6 +138,7 @@ class Policy(nn.Module):
     ):
         """用编码器隐藏宽度构造默认输出头，也可单独替换各头并注册具名辅助任务。"""
         super().__init__()
+        self.basic_hold_cadence = 1
         self.encoder = encoder
         h = encoder.hidden_dim
         self.macro_head = macro_head or MacroActionHead(h)

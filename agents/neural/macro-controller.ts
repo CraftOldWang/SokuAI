@@ -50,6 +50,7 @@ export interface MacroOptions {
   onOutcome?: (state: BattleState, outcome: MacroState) => void;
   /** 其他持续动作的节奏。基础动作和续按前冲每帧结束。 */
   holdCadence?: number;
+  basicHoldCadence?: number;
 }
 /** 同一决策点的观测和合法掩码，resetRecurrent 标记此前发生过记忆重置。 */
 export interface Decision {
@@ -110,6 +111,7 @@ export class MacroController {
       decisionPlans:
         this.#generic || plannerMode === 'static' ? undefined : createYoumuDecisionPlans(),
       holdCadence: options.holdCadence,
+      basicHoldCadence: options.basicHoldCadence,
       actionable: true,
       exactHold: true,
       v3: true,

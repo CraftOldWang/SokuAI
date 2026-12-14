@@ -130,3 +130,26 @@ test('phase 4 modules respect the import boundaries', () => {
     }
   }
 });
+
+test('damage weight scales only HP taken and applies to event fallback', async () => {
+  const data = await loadMatchData(5, 5);
+  const before = startMatch(data),
+    after = startMatch(data);
+  after.players[0].hp -= 125;
+  after.players[1].hp -= 250;
+  for (const weight of [undefined, 1, 1.2]) {
+    const reward = rewardFromRecipe({
+      rewardTerms: ['winLoss', 'damage'],
+      damageTakenWeight: weight,
+    });
+    const expected = (250 - (weight ?? 1) * 125) / 1000;
+    assert.equal(
+      reward.reward({ before: { state: before }, after: { state: after }, events: [] }),
+      expected,
+    );
+    assert.deepEqual(reward.summary().terms, { winLoss: 0, damage: expected });
+    reward.reset();
+    reward.observe([{ kind: 'hit_landed', attacker: 1, damage: 125, isCounter: false }]);
+    assert.equal(reward.summary().total, (-(weight ?? 1) * 125) / 1000);
+  }
+});

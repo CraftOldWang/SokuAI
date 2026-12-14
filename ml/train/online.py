@@ -106,6 +106,10 @@ def online_curriculum(
         recipe.opponentPlannerMode,
         "--youmu-planner-mode",
         recipe.youmuPlannerMode,
+        "--basic-hold-cadence",
+        str(recipe.basicHoldCadence),
+        "--damage-taken-weight",
+        str(recipe.damageTakenWeight),
     ]
     rows: list[dict[str, str]] = []
     characters: dict[str, int] = {}

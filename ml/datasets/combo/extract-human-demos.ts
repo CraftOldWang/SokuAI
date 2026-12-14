@@ -10,6 +10,7 @@ export interface HumanDemoOptions {
   manifest: string;
   split?: string;
   outDir: string;
+  basicHoldCadence?: number;
   warmupDecisions?: number;
 }
 
@@ -25,12 +26,25 @@ type WindowRecord = HumanWindow & {
 };
 
 export async function extractHumanDemos(
-  { dataset, manifest, split, outDir, warmupDecisions = 10 }: HumanDemoOptions,
+  {
+    dataset,
+    manifest,
+    split,
+    outDir,
+    basicHoldCadence = 1,
+    warmupDecisions = 10,
+  }: HumanDemoOptions,
   simulate = simulateHumanReplay,
 ) {
   if (!Number.isSafeInteger(warmupDecisions) || warmupDecisions < 0)
     throw Error('Invalid warmupDecisions');
   const bc = loadHumanBC(dataset, manifest, split);
+  if (
+    !Number.isSafeInteger(basicHoldCadence) ||
+    basicHoldCadence < 1 ||
+    bc.basicHoldCadence !== basicHoldCadence
+  )
+    throw Error('Incompatible BC basicHoldCadence');
   const out = checkedPath(outDir);
   mkdirSync(out, { recursive: true });
   if (readdirSync(out).length) throw Error('Expected empty demo output directory');
@@ -115,6 +129,7 @@ export async function extractHumanDemos(
     format: 'human-combo-v1',
     macroMode: 'youmu',
     ...bc.contract,
+    basicHoldCadence,
     manifestSha256: bc.manifestSha256,
     trainReplays: bc.episodes.size,
     validationReplaysExcluded: bc.validationReplays,
@@ -137,6 +152,7 @@ if (import.meta.main) {
       manifest: { type: 'string' },
       split: { type: 'string' },
       out: { type: 'string' },
+      'basic-hold-cadence': { type: 'string' },
       'warmup-decisions': { type: 'string' },
     },
   });
@@ -149,6 +165,7 @@ if (import.meta.main) {
     manifest: values.manifest,
     split: values.split,
     outDir: values.out,
+    basicHoldCadence: Number(values['basic-hold-cadence'] ?? 1),
     warmupDecisions: Number(values['warmup-decisions'] ?? 10),
   });
   console.log(JSON.stringify(result, null, 2));

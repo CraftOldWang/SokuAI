@@ -23,7 +23,7 @@ export function writeOpponent(
 
   out[0] = ((opp.positionX - self.positionX) * dir) / 1280;
   out[1] = (opp.positionY - self.positionY) / 600;
-  out[2] = (opp.speedX * dir) / 20;
+  out[2] = (opp.speedX * (range === 'legacy' ? 1 : oppDir) * dir) / 20;
   out[3] = opp.speedY / 20;
   out[4] = +(data ? !isOnGround({ state, data }, opp) : opp.positionY > 0);
   out[5] = oppDir * dir;

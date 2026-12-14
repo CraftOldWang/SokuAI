@@ -10,7 +10,7 @@ import { advance } from '../../battle/forecast/index.ts';
 import { advanceWithEvents, type BattleEvent } from '../../battle/events.ts';
 import { hitHistory } from '../../battle/queries/index.ts';
 import { toEgoWord } from '../../battle/queries/input.ts';
-import { DELAY_BUCKETS, isAttackMacro, isBasicHold } from '../vocabulary.ts';
+import { DELAY_BUCKETS, isAttackMacro, isBasicHold, holdNeedsNextFrame } from '../vocabulary.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
 type InputStream = { inputWords: ArrayLike<number> };
@@ -28,6 +28,7 @@ export interface ReplayEvent {
 }
 /** 注入角色对应的执行器和事件分类器，复用同一套回放匹配流程。 */
 export interface LabelOptions {
+  basicHoldCadence?: number;
   executor: (options: { side: Side; data: BattleData; actionable: boolean }) => MacroExecutor;
   labelEvent: (before: PlayerState, after: PlayerState) => ReplayEvent | null;
 }
@@ -310,6 +311,10 @@ function tryHold(tape: Tape, side: Side, data: BattleData, macro: number, action
   let branch = state,
     reason = null;
   // 按可操作时机标注时，遇到新指令、转向或物理状态分歧就截取已匹配前缀；首帧即分歧则保留失败原因。
+  // A multi-tick basic hold cannot release early on a human input change.
+  // Keep the executor's full span and mark divergent runs unsupervised.
+  const canSplit =
+    actionable && !(holdNeedsNextFrame(macro) && (tape.options.basicHoldCadence ?? 1) > 1);
   const stopAt = (i: number, why: string) => ({
     dt: Math.max(1, i),
     reason: i ? null : why,
@@ -324,7 +329,7 @@ function tryHold(tape: Tape, side: Side, data: BattleData, macro: number, action
     if (reason) continue;
     const next = tape.get(i + 1)!;
     if (next.event && !(next.event.macro === 11 && macro === 11)) {
-      if (actionable) return stopAt(i, 'command-inside-hold');
+      if (canSplit) return stopAt(i, 'command-inside-hold');
       reason = 'command-inside-hold';
       continue;
     }
@@ -339,7 +344,7 @@ function tryHold(tape: Tape, side: Side, data: BattleData, macro: number, action
       (macro >= 13 && macro <= 20 && (word & 143) !== (human & 143)) ||
       ((macro === 2 || macro === 4) && (word & 14) !== (human & 14))
     ) {
-      if (actionable) return stopAt(i, 'hold-direction-changed');
+      if (canSplit) return stopAt(i, 'hold-direction-changed');
       reason = 'hold-direction-changed';
       continue;
     }
@@ -355,7 +360,7 @@ function tryHold(tape: Tape, side: Side, data: BattleData, macro: number, action
       !samePhysical(branch.players[1 - side], next.state.players[1 - side]) ||
       (self.actionId === 214 && flightDirection(self) !== flightDirection(recorded))
     ) {
-      if (actionable) return stopAt(i, 'hold-effect-mismatch');
+      if (canSplit) return stopAt(i, 'hold-effect-mismatch');
       reason = 'hold-effect-mismatch';
     }
   }

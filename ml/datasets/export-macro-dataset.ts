@@ -375,6 +375,7 @@ async function worker(
   schema: string,
   myonDeliveryGate: boolean,
   blocks = defaultBlocks,
+  basicHoldCadence: number = BASIC_HOLD_CADENCE,
 ) {
   const obsLayout = createLayout(blocks.split(','));
   const genericMode = schema.startsWith('generic-');
@@ -414,7 +415,8 @@ async function worker(
     v3,
     v4,
     v5,
-    exactHold: v3,
+    exactHold: v3 || basicHoldCadence > 1,
+    basicHoldCadence,
     myonDeliveryGate,
     macroMask: new Uint8Array(MACRO_COUNT),
     delayMask: new Uint8Array(MACRO_COUNT),
@@ -582,11 +584,21 @@ function startWorker(
   schema: string,
   gate: boolean,
   blocks: string,
+  basicHoldCadence: number,
 ) {
   return new Promise<void>((resolveWorker, reject) => {
     const processWorker = spawn(
       process.execPath,
-      [fileURLToPath(import.meta.url), '--worker', manifest, folder, schema, String(gate), blocks],
+      [
+        fileURLToPath(import.meta.url),
+        '--worker',
+        manifest,
+        folder,
+        schema,
+        String(gate),
+        blocks,
+        String(basicHoldCadence),
+      ],
       { stdio: 'inherit', windowsHide: true },
     );
     processWorker.once('error', reject);
@@ -641,7 +653,20 @@ export function summarizeAllMatchups(
 }
 
 export async function main(argv: string[]) {
-  if (argv[0] === '--worker') return worker(argv[1], argv[2], argv[3], argv[4] === 'true', argv[5]);
+  if (argv[0] === '--worker')
+    return worker(
+      argv[1],
+      argv[2],
+      argv[3],
+      argv[4] === 'true',
+      argv[5],
+      Number(argv[6] ?? BASIC_HOLD_CADENCE),
+    );
+  const cadenceArg = argv.indexOf('--basic-hold-cadence');
+  const basicHoldCadence =
+    cadenceArg < 0 ? BASIC_HOLD_CADENCE : Number(argv.splice(cadenceArg, 2)[1]);
+  if (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
+    throw Error('Invalid --basic-hold-cadence');
   const blockArg = argv.indexOf('--blocks');
   const blocks = blockArg < 0 ? defaultBlocks : argv.splice(blockArg, 2)[1];
   const obsLayout = createLayout(blocks.split(','));
@@ -849,8 +874,16 @@ export async function main(argv: string[]) {
         await mkdir(folder);
         await writeFile(manifest, JSON.stringify(entries));
         if (genericMode && count === 1)
-          await worker(manifest, folder, workerSchema, myonDeliveryGate, blocks);
-        else await startWorker(manifest, folder, workerSchema, myonDeliveryGate, blocks);
+          await worker(manifest, folder, workerSchema, myonDeliveryGate, blocks, basicHoldCadence);
+        else
+          await startWorker(
+            manifest,
+            folder,
+            workerSchema,
+            myonDeliveryGate,
+            blocks,
+            basicHoldCadence,
+          );
         return folder;
       }),
     );
@@ -907,7 +940,7 @@ export async function main(argv: string[]) {
       macroNames: MACRO_NAMES,
       delayBuckets: DELAY_BUCKETS,
       holdCadence: DEFAULT_HOLD_CADENCE,
-      basicHoldCadence: BASIC_HOLD_CADENCE,
+      basicHoldCadence,
       ...(args.schema !== 'v1' ? { cardOnlyCadence: CARD_ONLY_CADENCE } : {}),
       forcedFlag: 8,
       targetEncoding: 'macro=low-byte, delay-index=high-byte',

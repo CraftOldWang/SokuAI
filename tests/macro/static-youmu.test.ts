@@ -569,3 +569,35 @@ test('a buffered backdash beats normals on recovery but still allows a high jump
     assert.equal(p.currentFrame, 0);
   }
 });
+
+test('multi-tick WAIT has identical static and forecast receipts through freezes and interrupts', () => {
+  for (const event of ['none', 'guard', 'cancel', 'turn', 'landing', 'hit']) {
+    const state = event === 'cancel' ? atPose(301, 0, 4, 0, 9, 0) : startMatch(data);
+    const p = state.players[0];
+    p.hitstop = 3;
+    if (event === 'cancel') p.poseCancellable = false;
+    const { plans } = planYoumuStaticFromState(state, 0, data);
+    const pair = (['forecast', 'static'] as const).map((plannerMode) =>
+      createYoumuMacroExecutor({ side: 0, data, v5: true, plannerMode, basicHoldCadence: 4 }),
+    );
+    for (const e of pair) e.startMacro(state, 0, 0, plans);
+    const end = event === 'none' ? 7 : 2;
+    for (let i = 1; i <= end; i++) {
+      for (const e of pair) {
+        assert.equal(e.needsDecision(state), false);
+        assert.equal(e.nextWord(state), 0);
+      }
+      state.frame++;
+      p.hitstop = Math.max(0, p.hitstop - 1);
+      if (i === 2) {
+        if (event === 'guard') Object.assign(p, { actionId: 150, hitstop: 5 });
+        if (event === 'cancel') p.poseCancellable = true;
+        if (event === 'turn') p.direction = -1;
+        if (event === 'landing') p.actionId = 10;
+        if (event === 'hit') p.actionId = 50;
+      }
+      for (const e of pair) assert.equal(e.needsDecision(state), i === end, event);
+      assert.deepEqual(pair[0].status(), pair[1].status());
+    }
+  }
+});

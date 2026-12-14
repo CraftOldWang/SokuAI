@@ -59,7 +59,7 @@ export async function decodeModel(model: Record<string, any>) {
   if (model.arch === 'gru_macro' && model.recipe) {
     const source = model as ModelSource;
     // Validate the contract at load time. Each player owns its recurrent state.
-    decodeMacroModel(source);
+    const backend = decodeMacroModel(source);
     return {
       arch: source.arch,
       source,
@@ -68,6 +68,7 @@ export async function decodeModel(model: Record<string, any>) {
       actionRepeat: 1,
       featureVersion: 1,
       macroMode: source.recipe.macroMode,
+      basicHoldCadence: backend.options.basicHoldCadence,
       macroRuntime: vocabulary,
       macroSchema: 'recipe-v1',
       delay: 0,

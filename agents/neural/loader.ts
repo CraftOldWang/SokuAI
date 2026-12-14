@@ -63,6 +63,7 @@ export function decodeMacroModel(source: ModelSource) {
     throw Error('Unsupported model schema');
   const {
     blockIds,
+    basicHoldCadence,
     layoutFingerprint,
     macroMode,
     recurrentSemantics: s,
@@ -78,6 +79,11 @@ export function decodeMacroModel(source: ModelSource) {
     typeof s.observeForcedSpan !== 'boolean'
   )
     throw Error('Invalid macro recipe');
+  if (
+    basicHoldCadence !== undefined &&
+    (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
+  )
+    throw Error('Invalid basicHoldCadence');
   const layout = createLayout(blockIds, layoutFingerprint);
   const { actionsFingerprint, observationFingerprint } = source.fingerprints ?? {};
   if (typeof actionsFingerprint !== 'string') throw Error('Missing contract fingerprint');
@@ -98,6 +104,7 @@ export function decodeMacroModel(source: ModelSource) {
         arch: source.arch,
         hiddenDim: source.hiddenDim,
         macroMode,
+        ...(basicHoldCadence && basicHoldCadence !== 1 ? { basicHoldCadence } : {}),
         layoutFingerprint,
         actionsFingerprint,
         ...(observationFingerprint === undefined ? {} : { observationFingerprint }),

@@ -7,6 +7,7 @@ import { loadMatchData, startMatch } from '../../battle/engine.ts';
 import { LocalSimulatorRuntime } from '../../battle/runtime.ts';
 import { cloneBattleState } from '../../battle/state.ts';
 import type { PlayerState, Side } from '../../battle/types.ts';
+import { extractEnvFeaturesV2 } from '../../features/frame.ts';
 import { Episode } from '../../env/episode.ts';
 import { runMatch } from '../../env/match.ts';
 import { createLayout, FeatureWriter, route2BlockIds } from '../../features/index.ts';
@@ -153,4 +154,50 @@ test('borrowed worker frames carry the counter through forced frames and truncat
     [0, 1],
   );
   assert.deepEqual([...controller.observation(result.observation).dense.slice(-18, -16)], [0, 0]);
+});
+
+test('D31 converts local opponent speed to observer coordinates only in recipe features', () => {
+  const state = startMatch(data);
+  const [self, opp] = state.players;
+  const writer = new FeatureWriter(createLayout(['self', 'environment']));
+  opp.speedX = -7;
+  for (const direction of [-1, 1] as const)
+    for (const facing of [-1, 1] as const) {
+      self.direction = direction;
+      opp.direction = facing;
+      const { dense } = writer.write({ state, side: 0, data });
+      assert.equal(dense[31], Math.fround((opp.speedX * facing * direction) / 20));
+      assert.equal(
+        extractEnvFeaturesV2(state, 0, data)[2],
+        Math.fround((opp.speedX * direction) / 20),
+      );
+    }
+});
+
+test('BC inverse labels spend four active WAIT ticks after hitstop', () => {
+  const state = startMatch(data);
+  state.players[0].hitstop = 3;
+  const frameCount = state.inputIndex + 14;
+  const player = { inputWords: new Uint16Array(frameCount) };
+  const options = {
+    data,
+    v5: true,
+    basicHoldCadence: 4,
+    executor: createYoumuMacroExecutor,
+    labelEvent: (a: PlayerState, b: PlayerState) => realizedEvent(a, b, true, true),
+  };
+  const tape = tapeFor(
+    state,
+    { frameCount, player1: player, player2: player },
+    data,
+    0,
+    true,
+    options,
+  );
+  for (const dt of [7, 4]) {
+    const masks = extractYoumuMacroMasks(tape.get(0)!.state, 0, options);
+    const label = inverse(tape, 0, data, masks, true);
+    assert.deepEqual([label.macro, label.reason, label.dt], [0, null, dt]);
+    tape.consume(dt);
+  }
 });

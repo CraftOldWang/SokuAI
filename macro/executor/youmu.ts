@@ -145,7 +145,7 @@ export function createYoumuMacroExecutor({
   if (side !== 0 && side !== 1) throw new RangeError('side must be 0 or 1');
   if (!Number.isInteger(holdCadence) || holdCadence < 1)
     throw new RangeError('holdCadence must be positive');
-  if (!Number.isInteger(basicHoldCadence) || basicHoldCadence < 1)
+  if (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
     throw new RangeError('basicHoldCadence must be positive');
   const scratch = createScratch();
   let plan: ActivePlan | null = null;
@@ -185,6 +185,8 @@ export function createYoumuMacroExecutor({
     plan.elapsed += Math.max(1, state.frame - emitted.frame);
     if (!wasFrozen) plan.activeTicks++;
     const hold = plan.hold;
+    const basic = hold && holdNeedsNextFrame(plan.macro) && !legacyActiveHold;
+    const multiTick = basic && basicHoldCadence > 1;
     const isTech = plan.macro >= 25 && plan.macro <= 27;
     const reset =
       p.actionId !== old.actionId ||
@@ -222,6 +224,7 @@ export function createYoumuMacroExecutor({
     // there without spending an active tick or delaying the next decision.
     if (
       plannerMode === 'static' &&
+      !multiTick &&
       hold &&
       p.prevWord === word &&
       ((wasFrozen && holdNeedsNextFrame(plan.macro) && p.actionId === old.actionId) ||
@@ -249,8 +252,8 @@ export function createYoumuMacroExecutor({
     }
     if (hold) {
       plan.committed ||= !wasFrozen;
-      if (!legacyActiveHold && holdNeedsNextFrame(plan.macro) && plan.elapsed >= basicHoldCadence)
-        return finish();
+      // Cadence one preserves per-frame decisions even during hitstop.
+      if (basic && !multiTick) return finish();
       if (exactHold) {
         const ground = onGround({ state, data }, p);
         if (plan.awaitAirAttack && !ground) {
@@ -296,7 +299,11 @@ export function createYoumuMacroExecutor({
         (opp.actionId >= 300 || oldOpponentAction >= 300)
       )
         return finish();
-      if (plan.activeTicks >= holdCadence || p.direction !== old.direction) return finish();
+      if (
+        plan.activeTicks >= (multiTick ? basicHoldCadence : holdCadence) ||
+        p.direction !== old.direction
+      )
+        return finish();
     } else if (plan.triggered && !isTech) return finish('command-rejected');
     if (isTech && plan.elapsed > 150) return finish('tech-expired');
     if (!hold && !isTech && p.direction !== old.direction && plan.startedPrefix)

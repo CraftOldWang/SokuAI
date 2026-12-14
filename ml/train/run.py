@@ -198,6 +198,7 @@ class TrainingRun:
                 self.model,
                 initialize_critic=algorithm == "ppo" and initial.get("algorithm") == "bc",
             )
+        self.model.basic_hold_cadence = recipe.basicHoldCadence
         self.model.to(self.device)
         self.model.encoder.gru.flatten_parameters()
         if self.model.critic_encoder is not None:
@@ -263,6 +264,7 @@ class TrainingRun:
                 device=self.device,
                 seed=recipe.demoSeed,
                 pool_weights=recipe.demoPoolWeights,
+                basic_hold_cadence=recipe.basicHoldCadence,
                 burn_in_steps=recipe.demoBurnInSteps,
             )
             if resume and "demo_sampler" in data:

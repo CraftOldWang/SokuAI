@@ -13,7 +13,7 @@ import {
 } from './kernels.ts';
 import type { FeatureBuffers, FeatureLayout } from '../../features/index.ts';
 import type { RecurrentSemantics } from '../../contracts/index.ts';
-import { MACRO_COUNT, DELAY_COUNT } from '../../macro/vocabulary.ts';
+import { MACRO_COUNT, DELAY_COUNT, BASIC_HOLD_CADENCE } from '../../macro/vocabulary.ts';
 import type { MacroOptions } from './macro-controller.ts';
 
 /** 宏动作分数和延迟分数，后者可在选定宏编号后按需计算。 */
@@ -37,6 +37,7 @@ export interface MacroRecipe {
   layoutFingerprint: string;
   macroMode: 'generic' | 'youmu';
   holdCadence?: number;
+  basicHoldCadence?: number;
   recurrentSemantics: RecurrentSemantics;
   /** 按布局中的类别顺序查嵌入表，未映射的编号使用第零行。 */
   embeddings: readonly { table: string; vocab?: Record<number, number> }[];
@@ -114,6 +115,7 @@ export class JsMacroBackend implements InferenceBackend {
       semantics: recipe.recurrentSemantics,
       macroMode: recipe.macroMode,
       holdCadence: recipe.holdCadence,
+      basicHoldCadence: recipe.basicHoldCadence ?? BASIC_HOLD_CADENCE,
     };
     if (!Number.isSafeInteger(h) || h < 1) throw Error('Invalid GRU hidden size');
     const { denseDim: d, entityCapacity: capacity, tokenDim } = layout;

@@ -107,6 +107,8 @@ def _check_dataset(dataset: BCDataset, recipe: Recipe) -> None:
     """校验示范与配方的动作、布局和监督约定。"""
     if dataset.macro_mode != "youmu":
         raise ValueError("Expected youmu BC macroMode")
+    if dataset.basic_hold_cadence != recipe.basicHoldCadence:
+        raise ValueError("Dataset basicHoldCadence mismatch")
     if dataset.block_ids is not None and dataset.block_ids != recipe.blockIds:
         raise ValueError("Dataset layout mismatch")
     if not dataset.supervised.any():
@@ -307,12 +309,12 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
             )
             run.sequence_cursor = (cycle, index + 1, torch.empty(0))
 
-            def objective() -> dict[str, Tensor]:
+            def objective(batch: BCDataset = batch) -> dict[str, Tensor]:
                 return _evaluate(run.model, batch, recipe=run.recipe).losses(
                     run.recipe.delayLossWeight
                 )
 
-            def evaluate() -> dict[str, float]:
+            def evaluate(count: int = count) -> dict[str, float]:
                 """按保存周期和末次更新执行完整验证，记录本次检查是否通过。"""
                 nonlocal last_validation
                 assert run.min_batch_supervised_rows is not None

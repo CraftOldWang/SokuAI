@@ -8,14 +8,14 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Literal
 
-from .replay_split import grouped_split
-
 import torch
 from torch import Tensor
 
 from contracts import load_action_contract
 from ml.networks import create_layout, fingerprints
 from ml.networks.policy import DELAYS, MACROS
+
+from .replay_split import grouped_split
 
 
 @dataclass
@@ -37,6 +37,7 @@ class BCDataset:
 
     supervision_mask: Tensor | None = None
     forced: Tensor | None = None
+    basic_hold_cadence: int = 1
 
     @property
     def supervised(self) -> Tensor:
@@ -100,6 +101,7 @@ class BCDataset:
             self.macro_mode,
             optional(self.supervision_mask),
             optional(self.forced),
+            self.basic_hold_cadence,
         )
 
     def sequence_bounds(self, reset_round: bool) -> tuple[BCDataset, Tensor, Tensor]:
@@ -179,6 +181,7 @@ class BCDataset:
         path: Path,
         *,
         macro_mode: Literal["youmu", "generic"] = "youmu",
+        basic_hold_cadence: int = 1,
         repeat_weight: float = 1.0,
         demo_weight: float = 1.0,
         block_ids: Sequence[str] | None = None,
@@ -192,11 +195,13 @@ class BCDataset:
         if meta.get("actionsFingerprint") != fingerprints()["actionsFingerprint"]:
             raise ValueError("Incompatible BC actionsFingerprint")
         actions = load_action_contract()
+        cadence = meta.get("basicHoldCadence", actions.basicHoldCadence)
+        if type(cadence) is not int or cadence < 1 or cadence != basic_hold_cadence:
+            raise ValueError("Incompatible BC basicHoldCadence")
         for key, expected in (
             ("macroNames", list(actions.macroNames)),
             ("delayBuckets", list(actions.delayBuckets)),
             ("holdCadence", actions.defaultHoldCadence),
-            ("basicHoldCadence", actions.basicHoldCadence),
             ("cardOnlyCadence", actions.cardOnlyCadence),
         ):
             if key in meta and meta[key] != expected:
@@ -285,6 +290,7 @@ class BCDataset:
             macro_mode,
             valid,
             (flags & 8).bool() if meta.get("forcedFlag") == 8 else ~valid,
+            cadence,
         )
         return dataset.partition(meta["episodes"], split, seed)
 
@@ -306,7 +312,10 @@ class BCDataset:
 
 
 def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = None) -> BCDataset:
-    if not sources or len({(s.block_ids, s.macro_mode) for s in sources}) != 1:
+    if (
+        not sources
+        or len({(s.block_ids, s.macro_mode, s.basic_hold_cadence) for s in sources}) != 1
+    ):
         raise ValueError("Expected compatible BC sources")
     scales = [1.0] * len(sources) if weights is None else weights
     if len(scales) != len(sources):
@@ -314,7 +323,7 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
     merged: dict[str, Tensor | None] = {}
     for field in fields(BCDataset):
         key = field.name
-        if key in ("block_ids", "macro_mode"):
+        if key in ("block_ids", "macro_mode", "basic_hold_cadence"):
             continue
         values = [getattr(s, key) for s in sources]
         if key == "episode_start":
@@ -369,4 +378,5 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         sources[0].macro_mode,
         merged["supervision_mask"],
         merged["forced"],
+        sources[0].basic_hold_cadence,
     )

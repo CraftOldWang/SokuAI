@@ -78,6 +78,8 @@ async function main() {
       'worker-id': { type: 'string' },
       blocks: { type: 'string' },
       rewards: { type: 'string' },
+      'basic-hold-cadence': { type: 'string' },
+      'damage-taken-weight': { type: 'string' },
       gamma: { type: 'string' },
       horizon: { type: 'string' },
       'reset-on-round': { type: 'string' },
@@ -158,6 +160,12 @@ async function main() {
   )
     throw Error('Invalid worker options');
   const layout = createLayout((values.blocks ?? '').split(','));
+  const basicHoldCadence = Number(values['basic-hold-cadence'] ?? 1);
+  const damageTakenWeight = Number(values['damage-taken-weight'] ?? 1);
+  if (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
+    throw RangeError('Invalid basicHoldCadence');
+  if (!Number.isFinite(damageTakenWeight) || damageTakenWeight <= 0)
+    throw RangeError('Invalid damageTakenWeight');
   const rewardTerms = (values.rewards ?? '').split(',').filter(Boolean);
   const semantics = {
     resetOnRound: flag(values['reset-on-round']),
@@ -214,6 +222,7 @@ async function main() {
     const env = new MacroEnv({
       data,
       youmuPlannerMode,
+      basicHoldCadence,
       layout,
       semantics,
       gamma,
@@ -224,7 +233,7 @@ async function main() {
       timing,
       profiledOpponent: neural,
       retainFrames: false,
-      rewards: [rewardFromRecipe({ rewardTerms }, side)],
+      rewards: [rewardFromRecipe({ rewardTerms, damageTakenWeight }, side)],
     });
     return { env, initial: env.reset(reset) };
   });

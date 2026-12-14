@@ -41,7 +41,7 @@ test('Wire v4 replay parity with static Route 2, from packet bytes to Input byte
   assert.deepEqual([layout.denseDim, layout.tokenDim, layout.entityCapacity], [471, 32, 16]);
   // Local training artifacts are optional. A shared 1D embedding still exercises
   // every token, validity flag and dense feature on machines without U400.
-  async function syntheticActor() {
+  async function syntheticActor(basicHoldCadence?: number) {
     const fixture = recurrentFixture({ kind: 'youmu', cards: true, charId: 5 });
     return decodeModel({
       arch: 'gru_macro',
@@ -53,6 +53,7 @@ test('Wire v4 replay parity with static Route 2, from packet bytes to Input byte
       hiddenDim: fixture.hiddenDim,
       fingerprints: modelFingerprints(),
       recipe: {
+        basicHoldCadence,
         blockIds: layout.blockIds,
         layoutFingerprint: layout.fingerprint,
         macroMode: 'youmu',
@@ -104,6 +105,7 @@ test('Wire v4 replay parity with static Route 2, from packet bytes to Input byte
     // the same bytes, outside of the U400 timings.
     const extra: ReturnType<typeof pair>[] = [];
     if (file === replays[0]) {
+      extra.push(pair(await syntheticActor(4), 'cadence 4'));
       for (const version of ['v4_3', 'v5_3', 'fixture']) {
         const path = fileURLToPath(
           new URL('../../models/youmu_ppo_macro_' + version + '_final.json', import.meta.url),

@@ -64,10 +64,14 @@ export class CompositeReward implements BattleObserver<{
   }
 }
 /** 按配方中的名称为指定席位创建奖励项，未知名称会报错。 */
-export function rewardFromRecipe(recipe: { rewardTerms: readonly string[] }, side: Side = 0) {
+export function rewardFromRecipe(
+  recipe: { rewardTerms: readonly string[]; damageTakenWeight?: number },
+  side: Side = 0,
+) {
   return new CompositeReward(
     recipe.rewardTerms.map((name) => {
       if (!Object.hasOwn(registry, name)) throw Error('Unknown reward term ' + name);
+      if (name === 'damage') return new DamageDelta(side, recipe.damageTakenWeight);
       return new registry[name as TermName](side);
     }),
   );

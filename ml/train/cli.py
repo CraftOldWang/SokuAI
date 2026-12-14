@@ -69,7 +69,9 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(str(error))
     if recipe.algorithm == "bc":
         root = Path(recipe.datasetPath)
-        data = BCDataset.load(root, block_ids=recipe.blockIds)
+        data = BCDataset.load(
+            root, block_ids=recipe.blockIds, basic_hold_cadence=recipe.basicHoldCadence
+        )
         episodes = json.loads((root / "meta.json").read_text(encoding="utf8"))["episodes"]
         train = data.partition(episodes, "train", recipe.seed)
         val = data.partition(episodes, "val", recipe.seed) if train is not data else None

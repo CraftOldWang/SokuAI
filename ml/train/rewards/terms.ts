@@ -43,16 +43,30 @@ export class WinLoss extends Term {
 /** 将对方失血减去本方失血后按千分之一计分。 */
 export class DamageDelta extends Term {
   readonly name = 'damage';
+  readonly damageTakenWeight: number;
+  constructor(side: Side, damageTakenWeight = 1) {
+    super(side);
+    if (!Number.isFinite(damageTakenWeight) || damageTakenWeight <= 0)
+      throw RangeError('Invalid damageTakenWeight');
+    this.damageTakenWeight = damageTakenWeight;
+  }
+  private score(dealt: number, taken: number) {
+    // Keep the original rounding for default recipes.
+    return this.damageTakenWeight === 1
+      ? (dealt - taken) * 0.001
+      : (dealt - this.damageTakenWeight * taken) / 1000;
+  }
   /** 只统计失血，保留击倒帧并忽略回合间补血，缺少帧状态时改按命中事件计分。 */
   observe(events: readonly BattleEvent[], frame?: RewardFrame) {
     if (frame) {
       const lost = (side: number) =>
         Math.max(0, frame.before.state.players[side].hp - frame.after.state.players[side].hp);
-      this.total += (lost(1 - this.side) - lost(this.side)) * 0.001;
+      this.total += this.score(lost(1 - this.side), lost(this.side));
     } else
       for (const e of events)
         if (e.kind === 'hit_landed')
-          this.total += (e.attacker === this.side ? 1 : -1) * e.damage * 0.001;
+          this.total +=
+            e.attacker === this.side ? this.score(e.damage, 0) : this.score(0, e.damage);
   }
 }
 /** 让对手防御耗灵或破防时加分，本方承受时扣分。 */

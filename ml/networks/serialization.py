@@ -35,11 +35,14 @@ def metadata(model: Policy) -> dict[str, Any]:
 
 def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
     enc = model.encoder
+    cadence = model.basic_hold_cadence
+    options = {"basicHoldCadence": cadence} if cadence != 1 else {}
     identity = compute_contract_fingerprint(
         {
             "arch": "gru_macro",
             "hiddenDim": enc.hidden_dim,
             "macroMode": "youmu",
+            **options,
             "layoutFingerprint": enc.layout.fingerprint,
             **contracts,
         }
@@ -54,6 +57,7 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
             "blockIds": list(enc.layout.block_ids),
             "layoutFingerprint": enc.layout.fingerprint,
             "macroMode": "youmu",
+            **options,
             "recurrentSemantics": enc.semantics,
             "embeddings": [
                 {"table": group.name + ".weight"}
@@ -113,6 +117,9 @@ def restore_model(
     ):
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]
+    cadence = recipe.get("basicHoldCadence", 1)
+    if type(cadence) is not int or cadence < 1:
+        raise ValueError("Invalid basicHoldCadence")
     layout = create_layout(tuple(recipe["blockIds"]))
     if recipe["layoutFingerprint"] != layout.fingerprint:
         raise ValueError("Observation layout fingerprint mismatch")
@@ -145,7 +152,10 @@ def restore_model(
         raise ValueError(
             f"Checkpoint critic mode mismatch: saved {critic_mode}, requested {model.critic_mode}"
         )
+    model.basic_hold_cadence = cadence
     expected = _metadata(model, expected_fingerprints)
+    if "basicHoldCadence" in recipe:
+        expected["recipe"]["basicHoldCadence"] = cadence
     if "modelFingerprint" not in data:
         # Pre-v3 checkpoints are still fully checked field by field.
         del expected["modelFingerprint"]

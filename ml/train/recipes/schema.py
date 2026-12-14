@@ -105,6 +105,8 @@ class Recipe:
     criticMaxGradNorm: float = 1.0
     demoMacroClassWeights: DemoMacroClassWeights | None = None
     demoBurnInSteps: int = 10
+    basicHoldCadence: int = 1
+    damageTakenWeight: float = 1.0
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -159,7 +161,7 @@ def parse_recipe(data: object) -> Recipe:
         "initWeights",
         "snapshotCategory",
     ):
-        if not isinstance(data[key], str):
+        if type(data[key]) is not str:
             raise ValueError("Invalid " + key)
     if data["snapshotPoolSha256"] and (
         not data["snapshotPoolPath"] or not re.fullmatch("[a-f0-9]{64}", data["snapshotPoolSha256"])
@@ -183,6 +185,9 @@ def parse_recipe(data: object) -> Recipe:
             )
         ):
             raise ValueError("Invalid " + key)
+    weight = data["damageTakenWeight"]
+    if type(weight) not in (float, int) or not math.isfinite(weight) or weight <= 0:
+        raise ValueError("Invalid damageTakenWeight")
     cap = data["snapshotMaxFrames"]
     if cap is not None and (type(cap) is not int or not 1 <= cap < 2**53):
         raise ValueError("Invalid snapshotMaxFrames")
@@ -243,6 +248,7 @@ def parse_recipe(data: object) -> Recipe:
     for k in (
         "seed",
         "demoSeed",
+        "basicHoldCadence",
         "demoBatchSize",
         "demoBurnInSteps",
         "batchSize",

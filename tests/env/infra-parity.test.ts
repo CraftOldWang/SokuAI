@@ -75,7 +75,18 @@ for (const observeForcedSpan of [false, true]) {
   test('ten-block worker transition bytes, observeForcedSpan=' + observeForcedSpan, async () => {
     const hash = createHash('sha256');
     const semantics = { resetOnRound: true, observeForcedSpan };
+    let legacySpeed = 0,
+      egoSpeed = 0;
     const env = new MacroEnv({
+      observers: [
+        {
+          onFrame({ after }) {
+            const [self, opp] = after.state.players;
+            legacySpeed = Math.fround((opp.speedX * self.direction) / 20);
+            egoSpeed = Math.fround((opp.speedX * opp.direction * self.direction) / 20);
+          },
+        },
+      ],
       data,
       layout,
       semantics,
@@ -120,6 +131,12 @@ for (const observeForcedSpan of [false, true]) {
         [dense.length, tokens.length, validityMask.length, t.macroMask.length, t.delayMask.length],
         [453, 32, 16, 55, 55],
       );
+      // Verify the new D31 separately, then reconstruct the original packet for the pinned hash.
+      for (const obs of [t.observation, t.finalObservation]) {
+        if (!obs) continue;
+        assert.equal(obs.dense[31], egoSpeed);
+        obs.dense[31] = legacySpeed;
+      }
       hash.update(
         encodePacket({ ...packet, telemetry: { ...packet.telemetry, simMs: 0 } }, layout),
       );

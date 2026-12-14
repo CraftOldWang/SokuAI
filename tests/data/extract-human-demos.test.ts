@@ -79,25 +79,34 @@ function fixture(t: TestContext, packed = true) {
 
 for (const packed of [true, false])
   test('BC train windows round-trip ' + (packed ? 'packed' : 'split') + ' columns', async (t) => {
-    const { options, layout, meta } = fixture(t, packed);
+    const { options, layout, meta, put } = fixture(t, packed);
+    const basicHoldCadence = packed ? 4 : 1;
+    if (packed) {
+      put('meta.json', JSON.stringify({ ...meta, basicHoldCadence }));
+      await assert.rejects(extractHumanDemos(options), /basicHoldCadence/);
+    }
     let calls = 0;
-    const result = await extractHumanDemos(options, async (bytes, sides) => {
-      calls++;
-      assert.equal(bytes.toString(), 'train');
-      assert.deepEqual(sides, [1]);
-      return new Map([
-        [
-          1,
+    const result = await extractHumanDemos(
+      { ...options, basicHoldCadence },
+      async (bytes, sides) => {
+        calls++;
+        assert.equal(bytes.toString(), 'train');
+        assert.deepEqual(sides, [1]);
+        return new Map([
           [
-            { roundIndex: 1, startFrame: 103, endFrame: 106, pools: [...DEMO_POOLS] },
-            { roundIndex: 1, startFrame: 200, endFrame: 201, pools: ['limit100'] },
+            1,
+            [
+              { roundIndex: 1, startFrame: 103, endFrame: 106, pools: [...DEMO_POOLS] },
+              { roundIndex: 1, startFrame: 200, endFrame: 201, pools: ['limit100'] },
+            ],
           ],
-        ],
-      ]);
-    });
+        ]);
+      },
+    );
     assert.equal(calls, 1);
     const read = (name: string) => readFileSync(join(options.outDir, name));
     assert.deepEqual(JSON.parse(read('meta.json').toString()), result);
+    assert.equal(result.basicHoldCadence, basicHoldCadence);
     assert.equal(result.actionFingerprint, meta.actionsFingerprint);
     assert.equal(result.layoutFingerprint, layout.fingerprint);
     assert.equal(result.validationReplaysExcluded, 1);
