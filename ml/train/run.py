@@ -10,7 +10,7 @@ from math import cos, pi
 from pathlib import Path
 from shutil import copyfile
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from torch import Tensor
@@ -26,7 +26,16 @@ from .curricula.balanced import LookaheadState, QuotaCurriculumState
 from .recipes import Recipe, write_snapshot
 from .throttle import idle
 
+if TYPE_CHECKING:
+    from .ppo.graph import PPOGraph
+
 DEMO_GRAD_INTERVAL = 20
+
+
+class BackwardDone(NamedTuple):
+    """该小批已写入参数梯度，只需统计、裁剪和更新。"""
+
+    parts: dict[str, Tensor]
 
 
 class FailedBcGate(ValueError):
@@ -95,8 +104,8 @@ def resolve_device(recipe: Recipe) -> torch.device:
 
 def _grad_norm(module: torch.nn.Module, zero: Tensor) -> Tensor:
     """合并模块内有梯度的参数，计算裁剪前的二范数。"""
-    norms = [p.grad.norm() for p in module.parameters() if p.grad is not None]
-    return torch.stack(norms).norm() if norms else zero
+    grads = [p.grad for p in module.parameters() if p.grad is not None]
+    return torch.stack(torch._foreach_norm(grads)).norm() if grads else zero
 
 
 def _actor_grad_metrics(model: Policy, parts: dict[str, Tensor]) -> dict[str, Tensor]:
@@ -233,6 +242,7 @@ class TrainingRun:
             )
         self.step = 0
         self.optimizer_steps = 0
+        self.ppo_graph: PPOGraph | None = None
         self.best_f1: dict[str, float] | None = None
         self.best_loss: dict[str, float] | None = None
         self.best_gate: dict[str, float] | None = None
@@ -331,9 +341,13 @@ class TrainingRun:
             batches, epochs=epochs, rollout=rollout, evaluate=evaluate, skip_step=skip_step
         )
 
+    @property
+    def actor_diagnostics_due(self) -> bool:
+        return (self.optimizer_steps + 1) % DEMO_GRAD_INTERVAL == 0
+
     def update_batches(
         self,
-        batches: Callable[[], Iterator[tuple[int, dict[str, Tensor]]]],
+        batches: Callable[[], Iterator[tuple[int, dict[str, Tensor] | BackwardDone]]],
         *,
         epochs: int,
         rollout: dict[str, float] | None = None,
@@ -364,15 +378,16 @@ class TrainingRun:
         }
         with self.timer.record():
             for _ in range(0 if skip_step else epochs):
-                for count, parts in batches():
-                    self.optimizer.zero_grad(set_to_none=True)
-                    if (
-                        "demo_loss" in parts
-                        and (self.optimizer_steps + 1) % DEMO_GRAD_INTERVAL == 0
-                    ):
-                        for key, metric in _actor_grad_metrics(self.model, parts).items():
-                            gradients[key].append(metric)
-                    torch.autograd.backward(parts["loss"])
+                for count, result in batches():
+                    if isinstance(result, BackwardDone):
+                        parts = result.parts
+                    else:
+                        parts = result
+                        self.optimizer.zero_grad(set_to_none=True)
+                        if "demo_loss" in parts and self.actor_diagnostics_due:
+                            for key, metric in _actor_grad_metrics(self.model, parts).items():
+                                gradients[key].append(metric)
+                        torch.autograd.backward(parts["loss"])
                     if self.recipe.algorithm == "ppo":
                         zero = parts["loss"].new_zeros(())
                         for name, module in modules.items():
@@ -389,8 +404,11 @@ class TrainingRun:
                         self.optimizer.step()
                     self.optimizer_steps += 1
                     samples += count
-                    for key, value in parts.items():
-                        totals[key] = totals.get(key, 0) + value.detach() * count
+                    for key in parts:
+                        totals[key] = totals.get(key, 0) + parts[key].detach() * count
+                    # Release eager AccumulateGrad nodes before the iterator can
+                    # start a first capture on a different CUDA stream.
+                    del parts, result
         self.step += 1
         metrics = dict.fromkeys(
             (

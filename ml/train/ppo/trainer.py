@@ -26,7 +26,9 @@ from ml.train.objective import (
     unroll,
 )
 from ml.train.recipes import Recipe
-from ml.train.run import TrainingRun
+from ml.train.run import BackwardDone, TrainingRun
+
+from .graph import PPOGraph, PPOInputs
 
 
 def gae(
@@ -121,8 +123,44 @@ def optimize(
     reference = reference_probs(run, batch, reset_cpu=reset_cpu)
     steps, envs = advantage.shape
     width = max(1, r.minibatchSize // steps)
+    graph = PPOGraph.prepare(run, (steps, min(width, envs)))
 
-    def batches() -> Iterator[tuple[int, dict[str, Tensor]]]:
+    def objective(data: PPOInputs, cuts: Tensor) -> dict[str, Tensor]:
+        return clipped_objective(
+            run.model,
+            data.batch,
+            data.advantage,
+            r.clip,
+            returns=data.returns,
+            adv_stats=data.stats,
+            reference=data.reference,
+            value_coef=r.valueCoef,
+            entropy_coef=r.entropyCoef,
+            kl_coef=r.klCoef,
+            diagnostics=False,
+            reset_cpu=cuts,
+        )
+
+    def minibatch(inputs: PPOInputs, cuts: Tensor) -> dict[str, Tensor] | BackwardDone:
+        # Keep autograd references local so the generator cannot retain an eager
+        # loss across the first side-stream capture.
+        replay = graph.try_replay(run, inputs, cuts, objective) if graph else None
+        losses = objective(inputs, cuts) if replay is None else replay
+        if run.demo_sampler is not None and r.demoCoef > 0:
+            demo = demo_objective(
+                run.model,
+                run.demo_sampler.sample(),
+                r.demoDelayWeight,
+                macro_class_weights=r.demoMacroClassWeights,
+            )
+            losses["loss"] = losses["loss"] + r.demoCoef * demo["demo_loss"]
+            losses.update(demo)
+            if replay is not None:
+                # PPO scalars are detached. Only weighted Demo CE accumulates here.
+                torch.autograd.backward(losses["loss"])
+        return BackwardDone(losses) if replay is not None else losses
+
+    def batches() -> Iterator[tuple[int, dict[str, Tensor] | BackwardDone]]:
         """按本轮排列逐批计算损失，尾批按实际列数计权。"""
         order = torch.randperm(envs, device="cpu") if width < envs else None
         indices = order.to(advantage.device, non_blocking=True) if order is not None else None
@@ -140,30 +178,8 @@ def optimize(
                         reference.macro.index_select(1, index),
                         reference.delay.index_select(1, index),
                     )
-            losses = clipped_objective(
-                run.model,
-                part,
-                adv,
-                r.clip,
-                returns=targets,
-                adv_stats=adv_stats,
-                reference=ref,
-                value_coef=r.valueCoef,
-                entropy_coef=r.entropyCoef,
-                kl_coef=r.klCoef,
-                diagnostics=False,
-                reset_cpu=resets[:, start : start + width],
-            )
-            if run.demo_sampler is not None and r.demoCoef > 0:
-                demo = demo_objective(
-                    run.model,
-                    run.demo_sampler.sample(),
-                    r.demoDelayWeight,
-                    macro_class_weights=r.demoMacroClassWeights,
-                )
-                losses["loss"] = losses["loss"] + r.demoCoef * demo["demo_loss"]
-                losses.update(demo)
-            yield adv.numel(), losses
+            inputs = PPOInputs(part, adv, targets, adv_stats, ref)
+            yield adv.numel(), minibatch(inputs, resets[:, start : start + width])
 
     run.update_batches(
         batches,

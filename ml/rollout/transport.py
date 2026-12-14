@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import lru_cache
-from collections.abc import Mapping, Sequence
 from struct import Struct, pack
 from typing import IO
 
@@ -22,9 +22,9 @@ from contracts import (
     compute_contract_fingerprint,
     load_worker_protocol_contract,
 )
-from ml.sampling import EpisodeSpec
 from ml.networks import Layout
 from ml.networks.policy import DELAYS, MACROS
+from ml.sampling import EpisodeSpec
 
 from .transitions import BufferField, Observation, Transition
 
@@ -117,6 +117,8 @@ DECISION_EXTRA = 2 * MACROS + 2
 SUMMARY = Struct("<fIIIffffffIff")
 UINT32 = Struct("<I")
 RESULT = Struct("<fIf")
+# forced、reset、步进结果，最后三个标志位在定长路径上已统一检查为零。
+_STEP_TRAILER = Struct("<??fIf3x")
 
 
 @dataclass(frozen=True)
@@ -249,6 +251,91 @@ class Decoder:
             raise ValueError("Trailing bytes")
 
 
+def _fixed_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition] | None:
+    """整包提取无末帧的转移。批量检查失败时保留原游标，交由逐条解码报告首个错误。"""
+    fields = reader.fields
+    count = len(ids)
+    mask_start = UINT32.size + fields.size
+    trailer_start = mask_start + 2 * MACROS
+    stride = trailer_start + _STEP_TRAILER.size
+    if not count or len(reader.data) - reader.offset != count * stride:
+        return None
+
+    records = np.frombuffer(reader.data, dtype=np.uint8, offset=reader.offset).reshape(
+        count, stride
+    )
+    if records[:, -3:].any():  # terminated、truncated 或存在末帧（含截短到定长的包）
+        return None
+
+    # 实体槽可能未对齐。沿字节索引取出所有环境的同一列，再按行连续存放。
+    words: NDArray[np.uint32] = np.ndarray(
+        (count, max(0, fields.size - 3)),
+        dtype="<u4",
+        buffer=records,
+        offset=UINT32.size,
+        strides=(stride, 1),
+    )
+    dense = words[:, fields.dense].view(np.dtype("<f4")).copy(order="C")
+    validity = records[:, UINT32.size :][:, fields.validity].copy(order="C")
+    masks = records[:, mask_start : mask_start + MACROS]
+    delays = records[:, mask_start + MACROS : trailer_start]
+    if (
+        (validity > 1).any()
+        or not np.isfinite(dense).all()
+        or (records[:, trailer_start : trailer_start + 2] > 1).any()
+        or (masks.max(axis=1) != 1).any()
+        or delays.max() >= 1 << DELAYS
+        or (masks & (delays == 0)).any()
+    ):
+        return None
+
+    tokens = words[:, fields.tokens].view(np.dtype("<i4")).copy(order="C")
+    # 各行共享本次解码的底层数组，连同切片一起设为只读。
+    dense.flags.writeable = tokens.flags.writeable = validity.flags.writeable = False
+    rows = []
+    for i, env_id in enumerate(ids):
+        start = reader.offset + i * stride
+        if UINT32.unpack_from(reader.data, start)[0] != env_id:
+            raise ValueError("Unexpected worker route")
+        forced, reset, reward, dt, discount = _STEP_TRAILER.unpack_from(
+            reader.data, start + trailer_start
+        )
+        obs = Observation(
+            BufferField(dense[i]),
+            BufferField(tokens[i]),
+            BufferField(validity[i]),
+            BufferField(masks[i]),
+            BufferField(delays[i]),
+            reset,
+            forced,
+        )
+        row = Transition(env_id, obs, reward, dt, discount)
+        row.validate()
+        rows.append(row)
+    return rows
+
+
+def _variable_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition]:
+    rows = []
+    for env_id in ids:
+        obs = reader.decision(env_id)
+        reward, dt, discount = RESULT.unpack(reader.take(RESULT.size))
+        row = Transition(
+            env_id,
+            obs,
+            reward,
+            dt,
+            discount,
+            reader.boolean(),
+            reader.boolean(),
+            reader.observation(final=True) if reader.boolean() else None,
+        )
+        row.validate()
+        rows.append(row)
+    reader.finish()
+    return rows
+
+
 def decode_result(
     payload: bytes, layout: Layout, ids: Sequence[int]
 ) -> tuple[list[Transition], Telemetry]:
@@ -274,23 +361,9 @@ def decode_result(
         )
     ):
         raise ValueError("Invalid worker telemetry")
-    rows = []
-    for env_id in ids:
-        obs = reader.decision(env_id)
-        reward, dt, discount = RESULT.unpack(reader.take(RESULT.size))
-        row = Transition(
-            env_id,
-            obs,
-            reward,
-            dt,
-            discount,
-            reader.boolean(),
-            reader.boolean(),
-            reader.observation(final=True) if reader.boolean() else None,
-        )
-        row.validate()
-        rows.append(row)
-    reader.finish()
+    rows = _fixed_rows(reader, ids)
+    if rows is None:
+        rows = _variable_rows(reader, ids)
     if stats.fighting_frames > sum(row.duration_frames for row in rows):
         raise ValueError("Invalid fighting frame count")
     return rows, stats
