@@ -23,6 +23,14 @@ interface Rect {
   bottom: number;
 }
 interface Projectile {
+  attackFlags: number;
+  attackLevel: number;
+  onBlockEnemyStun: number;
+  spiritDamage: number;
+  hitstop: number;
+  cadence?: number;
+  rearm?: number;
+  remaining?: number;
   x: number;
   y: number;
   vx: number;
@@ -37,13 +45,73 @@ function bounds(boxes: readonly Rect[]) {
 function projectiles(state: BattleState, data: BattleData, side: Side) {
   const manager = state.objectManagers[1 - side];
   const out: Projectile[] = [];
+  const actor = state.players[side];
+  const guarding = actor.characterId === 5 && actor.actionId >= 150 && actor.actionId <= 166;
+  const owner = state.players[1 - side].characterId;
   for (let i = 0; i < Math.min(manager.order.length, 64) && out.length < 8; i++) {
     const obj = manager.slots[manager.order[i] & 65535];
-    if (!obj || obj.ally === side || obj.collisionType || getRemainingCollisions(obj) <= 0)
+    if (!obj || obj.ally === side || getRemainingCollisions(obj) <= 0) continue;
+    // qR0 and zYn can rearm an already blocked projectile. Only expose
+    // these to the guard clock, never to ordinary incoming-contact checks.
+    let cadence = 0;
+    if (guarding) {
+      if (owner === 0 && obj.actionId === 801 && obj.sequenceId === 1) cadence = 6;
+
+      if (owner === 17 && obj.actionId === 806 && obj.sequenceId === 0) cadence = 4;
+      if (owner === 14 && obj.actionId === 800 && obj.sequenceId === 5) cadence = 6;
+      if (owner === 6 && obj.actionId === 854 && obj.sequenceId === 2) cadence = 1;
+      if (owner === 14 && obj.actionId === 800 && obj.sequenceId === 4) cadence = 6;
+      if (owner === 5 && obj.actionId === 820 && obj.sequenceId <= 1) cadence = 4;
+      if (owner === 18 && obj.actionId === 861 && obj.sequenceId === 1) cadence = 10;
+    }
+    if (obj.collisionType && (!cadence || obj.collisionType !== 2)) continue;
+    // AV0 relaunches the hanging knives toward the defender after
+    // customData[3] ticks. The visible sequence has no active hitbox yet.
+    if (guarding && owner === 2 && obj.actionId === 850 && obj.sequenceId === 1) {
+      const ticks = Math.max(0, (obj.customData?.[3] ?? 0) - obj.currentFrame) + 1;
+      const x = obj.positionX + ticks * obj.speedX * obj.direction;
+      const y = obj.positionY + ticks * obj.speedY;
+      const angle = Math.atan2(actor.positionY + 100 - y, actor.positionX - x);
+      const hit = moveSequences(data, owner, 850)?.[2]?.poses[0];
+      if (hit)
+        out.push({
+          x,
+          y,
+          vx: 35 * Math.cos(angle),
+          vy: 35 * Math.sin(angle),
+          face: obj.direction,
+          boxes: bounds(hit.hitBoxes),
+          attackFlags: hit.attackFlags.value,
+          attackLevel: hit.attackLevel,
+          spiritDamage: hit.spiritDamage,
+          onBlockEnemyStun: hit.onBlockEnemyStun,
+          hitstop: ticks,
+        });
       continue;
+    }
     const frame = getCollisionAnimation({ state, data }, obj)?.frame;
     if (!frame?.attackBoxes.length) continue;
     out.push({
+      attackFlags: frame.attackFlags.value,
+      attackLevel: frame.traits.attackLevel,
+      onBlockEnemyStun: frame.traits.onBlockEnemyStun,
+      spiritDamage: frame.traits.spiritDamage,
+      hitstop: obj.hitstop,
+      ...(cadence
+        ? {
+            cadence,
+            remaining: getRemainingCollisions(obj),
+            rearm: obj.collisionType
+              ? Math.max(
+                  0,
+                  cadence -
+                    1 -
+                    actor.currentFrame -
+                    Math.max(0, frame.traits.onBlockEnemyStun - 1 - actor.hitstop - obj.hitstop),
+                )
+              : 0,
+          }
+        : {}),
       x: obj.positionX,
       y: obj.positionY,
       vx: obj.speedX * obj.direction,
@@ -94,7 +162,14 @@ export interface PlannerFacts {
   opponentSequence: number;
   opponentPose: number;
   opponentFrame: number;
+  opponentCurrentFrame: number;
   opponentCollision: number;
+  opponentHitstop: number;
+  opponentBufferedDown: boolean;
+  opponentBufferedA: boolean;
+  opponentBufferTimer: number;
+  opponentAttackLock: number;
+  sakuyaSlow: number;
   regenDelay: number;
   relativeX: number;
   relativeSpeedX: number;
@@ -184,7 +259,14 @@ export function extractBattleFacts(state: BattleState, side: Side, data: BattleD
     opponentSequence: q.sequenceId,
     opponentPose: q.poseId,
     opponentFrame: q.poseFrame,
+    opponentCurrentFrame: q.currentFrame,
     opponentCollision: q.collisionType,
+    opponentHitstop: q.hitstop,
+    opponentBufferedDown: q.inputData.bufferedKeyInput.verticalAxis > 0,
+    opponentBufferedA: !!q.inputData.bufferedKeyInput.a,
+    opponentBufferTimer: q.inputData.bufferTimer,
+    opponentAttackLock: readActorInt16(q, 2124),
+    sakuyaSlow: q.characterId === 2 ? readActorInt16(q, 2194) : 0,
     regenDelay: readActorInt16(p, 1186),
     relativeX: q.positionX - p.positionX,
     relativeSpeedX: q.speedX * q.direction - p.speedX * p.direction,

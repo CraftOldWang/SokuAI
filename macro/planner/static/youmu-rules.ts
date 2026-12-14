@@ -838,5 +838,5 @@ export {
   BE_GROUND,
   JUMP,
   specialCommand,
-  movementCommand,
+  movementMatches,
 };

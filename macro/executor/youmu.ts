@@ -13,7 +13,7 @@ import type {
 import { byte, freeze, chargeButton, meaningfulCharge } from '../mechanics/youmu.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import { isOnGround as onGround } from '../../battle/queries/index.ts';
-import { deliveryAllowed } from '../mechanics/myon.ts';
+import { canDeliverMyon, deliveryAllowed, staticMyonBusy } from '../mechanics/myon.ts';
 import { canCycleCardNow } from '../mechanics/cards.ts';
 import {
   MACRO_NAMES,
@@ -25,7 +25,7 @@ import {
   holdNeedsNextFrame,
 } from '../vocabulary.ts';
 import { extractBattleFacts } from '../planner/static/facts.ts';
-import { staticAirAttackOpen } from '../planner/static/youmu.ts';
+import { prepareStatic, staticAirAttackOpen } from '../planner/static/youmu.ts';
 import type { Command } from '../planner/generic.ts';
 import {
   type YoumuOptions,
@@ -216,14 +216,14 @@ export function createYoumuMacroExecutor({
     }
     if (state.matchState !== fighting || state.currentRound !== emitted.currentRound)
       return finish('round-change');
-    // Verify a hold receipt on the first active tick, including a successful
-    // block or a natural landing/tumble. A new hit still interrupts the input.
+    // Input history is written even in hitstop. A basic hold can complete
+    // there without spending an active tick or delaying the next decision.
     if (
       plannerMode === 'static' &&
       hold &&
-      !wasFrozen &&
       p.prevWord === word &&
-      ((plan.macro === 0 && HIT(old.actionId) && HIT(p.actionId)) ||
+      ((wasFrozen && holdNeedsNextFrame(plan.macro) && p.actionId === old.actionId) ||
+        (plan.macro === 0 && HIT(old.actionId) && HIT(p.actionId)) ||
         ((plan.macro === 2 || plan.macro === 4) && GUARD(p.actionId)) ||
         p.actionId === 10 ||
         p.actionId === 215)
@@ -247,15 +247,6 @@ export function createYoumuMacroExecutor({
     }
     if (hold) {
       plan.committed ||= !wasFrozen;
-      // Do not retire a static hold entirely inside hitstop. It needs
-      // at least one real dispatch before the next policy decision.
-      if (
-        plannerMode === 'static' &&
-        !plan.activeTicks &&
-        wasFrozen &&
-        p.direction === old.direction
-      )
-        return;
       if (holdNeedsNextFrame(plan.macro) && plan.elapsed >= basicHoldCadence) return finish();
       if (exactHold) {
         const ground = onGround({ state, data }, p);
@@ -351,6 +342,9 @@ export function createYoumuMacroExecutor({
         );
       const p = state.players[side];
       const hold = !!selected.hold;
+      // A single word dispatched on the decision tick was just checked by the
+      // compiler. Longer plans must revalidate against the eventual input frame.
+      const scheduled = !selected.hold && selected.acceptAt !== undefined && selected.elapsed > 1;
       plan = {
         macro: macroId,
         delay: delayBucket,
@@ -362,18 +356,27 @@ export function createYoumuMacroExecutor({
         committed: false,
         triggered: false,
         expected: selected.expected ?? 0,
-        awaitAirAttack: hold && exactHold && isJumpStartup(p.actionId),
+        awaitAirAttack:
+          hold &&
+          exactHold &&
+          isJumpStartup(p.actionId) &&
+          !staticAirAttackOpen(extractBattleFacts(state, side, data), data, {
+            v3,
+            v4,
+            v5,
+            actionable,
+          }),
         startedPrefix: false,
-        words: [],
-        acceptAt: 0,
+        words: scheduled ? selected.words.map((w) => world(w, p.direction)) : [],
+        acceptAt: scheduled ? selected.acceptAt! : 0,
         card:
           macroId === 51 || (macroId === 52 && !v4) || macroId === 54
             ? (p.hand.cards[0]?.id ?? -1)
             : null,
         handSize: p.hand.cards.length,
-        dashStart: false,
+        dashStart: scheduled && isDashAttack(macroId) && p.actionId <= 5,
         instant: false,
-        command: selected.hold ? undefined : selected,
+        command: selected.hold || scheduled ? undefined : selected,
       };
       emitted = undefined;
       return;
@@ -491,10 +494,6 @@ export function createYoumuMacroExecutor({
     if (plan.command) {
       const { wait, waitWord, words } = plan.command;
       if (plan.elapsed < wait) return (word = waitWord ?? 0);
-      if (plannerMode === 'static' && freeze(p, opp) > words.length - 1 - (plan.elapsed - wait)) {
-        plan.command = { ...plan.command, wait: wait + 1 };
-        return word;
-      }
       const index = plan.elapsed - wait;
       plan.triggered = index === words.length - 1;
       return (word = words[index] ?? 0);
@@ -524,7 +523,11 @@ export function createYoumuMacroExecutor({
       return word;
     }
     if (until === 0) {
-      const ctx = prepare(state, side, data, scratch, actionable, advanceOptions);
+      const facts = plannerMode === 'static' ? extractBattleFacts(state, side, data) : undefined;
+      const reference = facts
+        ? undefined
+        : prepare(state, side, data, scratch, actionable, advanceOptions);
+      const ctx = reference ?? prepareStatic(facts!, data, { v3, v4, v5, actionable });
       const target = targetAt(ctx, macro, 0);
       if (!target || (target !== plan.expected && !(macro === 28 || macro === 30))) {
         finish('window-closed');
@@ -533,7 +536,12 @@ export function createYoumuMacroExecutor({
       if (
         myonDeliveryGate &&
         ((macro >= 37 && macro <= 39) || macro === 49 || macro === 50) &&
-        !deliveryAllowed(ctx, target, 0)
+        !(reference
+          ? deliveryAllowed(reference, target, 0)
+          : canDeliverMyon(data, ctx.freeze, target, 0, {
+              present: !!facts!.youmu!.myon,
+              busy: staticMyonBusy(facts!.youmu!.myon, facts!, data),
+            }))
       ) {
         finish('myon-busy');
         return word;

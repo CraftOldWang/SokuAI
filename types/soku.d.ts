@@ -820,6 +820,8 @@ export type MacroPlan =
       ids?: ReadonlySet<number>;
       wait: number;
       waitWord?: InputWord;
+      /** 妖梦按有效帧调度的指令在此时重验。即时输入和固定防御配方按原词执行。 */
+      acceptAt?: number;
     };
 
 /** 按宏编号和延迟桶下标索引的输入计划。 */

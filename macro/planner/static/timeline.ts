@@ -47,7 +47,7 @@ function wakeFrames(f: PlannerFacts, data: BattleData, ring: ActionSequence[]) {
 }
 
 // Translate the two local PAT rectangles into the same world space.
-function intersects(
+export function intersects(
   face: number,
   boxes: PlannerFacts['hurt'],
   dx: number,
@@ -70,24 +70,52 @@ function intersects(
   }
   return false;
 }
-// Collision precedes input dispatch. While a non-invulnerable attack
-// is locked, overlapping live boxes can interrupt even a one-tick cancel.
-export function incomingContact(f: PlannerFacts, data: BattleData) {
+// resolveHits runs after animation, dispatch and object movement and before
+// fighter movement. Use the new hurt pose when testing an instant receipt.
+export function incomingContact(f: PlannerFacts, data: BattleData, target?: number) {
   if (f.hitstop || f.timeStop || (f.opponentAction < 300 && !f.projectiles.length)) return false;
-  const self = moveSequences(data, f.characterId, f.actionId);
-  const hurt = self?.[f.sequenceId % self.length]?.poses[f.framePoseId ?? f.poseId]?.hurtBoxes;
+  const self = moveSequences(data, f.characterId, target ?? f.actionId);
+  const seq = self?.[target === undefined ? f.sequenceId % self.length : 0];
+  const next = f.poseFrame + 1 >= f.poseDuration ? f.poseId + 1 : (f.framePoseId ?? f.poseId);
+  const pose = seq?.poses[target === undefined ? next : 0];
+  const hurt = pose?.hurtBoxes;
   if (!hurt?.length) return false;
-  if (!f.opponentCollision && f.opponentAction >= 300) {
+  if (
+    !pose?.flags.meleeInvincible &&
+    !f.opponentCollision &&
+    f.opponentAction >= 300 &&
+    !f.opponentHitstop
+  ) {
     const other = moveSequences(data, f.opponentCharacter, f.opponentAction);
-    const hit = other?.[f.opponentSequence % other.length]?.poses[f.opponentPose]?.hitBoxes;
+    const poses = other?.[f.opponentSequence % other.length]?.poses;
+    const current = poses?.[f.opponentPose];
+    const hit =
+      current &&
+      poses?.[f.opponentPose + Number(f.opponentFrame + 1 >= current.duration)]?.hitBoxes;
     if (
       hit?.length &&
       intersects(f.facing, hurt, f.relativeX, f.opponentY - f.positionY, f.opponentFacing, hit)
     )
       return true;
   }
-  return f.projectiles.some((b) =>
-    intersects(f.facing, hurt, b.x - f.positionX, b.y - f.positionY, b.face, b.boxes),
+  return f.projectiles.some(
+    (b) =>
+      !b.hitstop &&
+      !(
+        pose?.flags.graze &&
+        b.attackFlags & 4194304 &&
+        !(b.attackFlags & 8388608) &&
+        (!(b.attackFlags & 16777216) || f.spirit >= 4)
+      ) &&
+      !(pose?.flags.projectileInvincible && !(b.attackFlags & 262144)) &&
+      intersects(
+        f.facing,
+        hurt,
+        b.x + b.vx - f.positionX,
+        b.y + b.vy - f.positionY,
+        b.face,
+        b.boxes,
+      ),
   );
 }
 

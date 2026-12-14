@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -18,6 +19,7 @@ const { values } = parseArgs({
     shards: { type: 'string', default: '1' },
     shard: { type: 'string', default: '0' },
     merge: { type: 'boolean' },
+    'guard-samples': { type: 'string' },
   },
 });
 const shards = Number(values.shards),
@@ -40,6 +42,7 @@ const { isOnGround, getTimeStopFrames } = await import('../battle/queries/index.
 const { MATCH_PHASE } = await import('../battle/constants/common.ts');
 const {
   MACRO_NAMES,
+  extractBattleFacts,
   DELAY_BUCKETS,
   extractYoumuMacroMasks,
   persistentMyon,
@@ -60,6 +63,9 @@ async function provenance() {
     'macro/planner/youmu.ts',
     'macro/planner/static/youmu.ts',
     'macro/planner/static/youmu-rules.ts',
+    'macro/planner/static/youmu-guard.ts',
+    'macro/planner/static/guard-pressure.ts',
+    'macro/planner/static/spell-guard.ts',
     'macro/planner/static/facts.ts',
     'macro/planner/static/timeline.ts',
     'macro/mechanics/myon.ts',
@@ -262,7 +268,17 @@ function score(
     groups.push('postContactCancel');
   if ((a >= 50 && a <= 166) || (a >= 220 && a <= 226) || (macro >= 21 && macro <= 27))
     groups.push('techBeGuard');
-  if (a >= 150 && a <= 166) groups.push('guard');
+  if (a >= 150 && a <= 166) {
+    groups.push('guard');
+    if (values['guard-samples']) {
+      const ref = [8, 9, 10, 21, 22, 23, 24].map((m) => reference.delayMask[m]);
+      const f = extractBattleFacts(s, side, data);
+      appendFileSync(
+        values['guard-samples'],
+        JSON.stringify({ id, s: s.frame, side, ref, f }) + '\n',
+      );
+    }
+  }
   if (reference.macroMask.subarray(21, 25).some(Boolean)) groups.push('borderEscape');
   if (reference.macroMask.subarray(25, 28).some(Boolean)) groups.push('tech');
   if (p.hand.cards.length) groups.push('cards');
@@ -604,10 +620,11 @@ async function merge() {
   const total = metrics(result.groups.all);
   const gates = {
     zeroSimulation: Object.values(result.calls).every((v) => v === 0),
-    jaccard: total.jaccard >= 0.98,
-    execution: total.execution >= 0.995,
-    retention: total.retention >= 0.995,
-    delayAgreement: total.delayAgreement >= 0.98,
+    jaccard: total.jaccard >= 0.995,
+    guard: !!result.groups.guard && metrics(result.groups.guard).jaccard >= 0.985,
+    execution: total.execution >= 0.997,
+    retention: total.retention >= 0.999,
+    delayAgreement: total.delayAgreement >= 0.992,
   };
   const groups = Object.fromEntries(Object.entries(result.groups).map(([k, c]) => [k, metrics(c)]));
   const complete =
