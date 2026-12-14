@@ -38,6 +38,7 @@ export interface MacroRecipe {
   blockIds: readonly string[];
   layoutFingerprint: string;
   macroMode: 'generic' | 'youmu';
+  charId?: number;
   cycleHead?: boolean;
   holdCadence?: number;
   basicHoldCadence?: number;
@@ -117,6 +118,7 @@ export class JsMacroBackend implements InferenceBackend {
       layout,
       semantics: recipe.recurrentSemantics,
       macroMode: recipe.macroMode,
+      charId: recipe.charId ?? 5,
       cycleHead: recipe.cycleHead,
       holdCadence: recipe.holdCadence,
       basicHoldCadence: recipe.basicHoldCadence ?? BASIC_HOLD_CADENCE,

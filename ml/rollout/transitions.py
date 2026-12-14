@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import cast, overload
+from typing import Literal, cast, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -81,6 +81,7 @@ class Transition:
     terminated: bool = False
     truncated: bool = False
     final_obs: Observation | None = None
+    outcome: Literal["win", "loss", "draw"] | None = None
 
     def validate(self, gamma: float | None = None) -> None:
         """检查正帧数、有限奖励和结束标志。终止与截断互斥且都需末观测。
@@ -95,6 +96,10 @@ class Transition:
             raise ValueError("Invalid semi-MDP transition")
         if self.terminated and (self.truncated or self.discount != 0):
             raise ValueError("Invalid terminal discount or flags")
+        if self.outcome is not None and (
+            not self.terminated or self.outcome not in ("win", "loss", "draw")
+        ):
+            raise ValueError("Invalid terminal outcome")
         if (self.terminated or self.truncated) and self.final_obs is None:
             raise ValueError("Missing final observation")
         if (

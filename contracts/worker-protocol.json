@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 6,
+  "schemaVersion": 7,
   "byteOrder": "little-endian",
   "header": [
     { "name": "schemaVersion", "encoding": "uint16" },
@@ -45,7 +45,7 @@
       "direction": "collector-to-worker",
       "fields": [
         { "name": "count", "encoding": "uint32" },
-        { "name": "actions", "encoding": "(envId:u32,macroId:u16,delayBucket:u16)[]" }
+        { "name": "actions", "encoding": "(envId:u32,macroId:u16,delayPlus6Cycle:u16)[]" }
       ]
     },
     "stepResult": {
@@ -87,6 +87,7 @@
     { "name": "discount", "encoding": "float32" },
     { "name": "terminated", "encoding": "bool" },
     { "name": "truncated", "encoding": "bool" },
-    { "name": "finalObservation", "encoding": "optional-observation-with-roundReset" }
+    { "name": "finalObservation", "encoding": "optional-observation-with-roundReset" },
+    { "name": "outcome", "encoding": "terminated-only:uint8:1=win,2=loss,3=draw" }
   ]
 }

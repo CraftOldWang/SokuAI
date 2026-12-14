@@ -21,6 +21,9 @@ import {
   createYoumuDecisionPlans,
   createCancelClock,
   createGenericMacroExecutor,
+  createLazyPlanSession,
+  isKnownForcedTick,
+  MACRO_COUNT,
   createYoumuMacroExecutor,
   extractGenericMacroMasks,
   extractYoumuMacroMasks,
@@ -35,6 +38,7 @@ import {
 } from '../../macro/index.ts';
 import type { AgentContext, FrameView } from '../frame-agent.ts';
 import { isFighting } from '../../battle/queries/index.ts';
+import { genericStaticMask } from '../../macro/planner/static/generic.ts';
 
 export const defaultSemantics = Object.freeze(loadWorkerProtocolContract().recurrentSemantics);
 export type PlannerMode = 'forecast' | 'static';
@@ -51,7 +55,9 @@ export interface MacroOptions {
   layout?: FeatureLayout;
   semantics?: RecurrentSemantics;
   macroMode?: 'generic' | 'youmu';
+  charId?: number;
   youmuPlannerMode?: PlannerMode;
+  opponentPlannerMode?: PlannerMode;
   onOutcome?: (state: BattleState, outcome: MacroState) => void;
   /** 其他持续动作的节奏。基础动作和续按前冲每帧结束。 */
   holdCadence?: number;
@@ -97,6 +103,8 @@ export class MacroController {
   /** 绑定本方和特征布局，并通知观察器开始新的一局。 */
   constructor(context: AgentContext, options: MacroOptions = {}, observer?: RecurrentObserver) {
     this.#context = context;
+    if (options.charId !== undefined && options.charId !== context.charId)
+      throw Error('Recipe character mismatch');
     this.layout = options.layout ?? createLayout();
     this.#writer = new FeatureWriter(this.layout);
     this.semantics = options.semantics ?? defaultSemantics;
@@ -104,7 +112,8 @@ export class MacroController {
       (options.macroMode ?? (context.charId === 5 ? 'youmu' : 'generic')) === 'generic';
     if (!this.#generic && context.charId !== 5) throw Error('Youmu executor requires character 5');
     if (options.cycleHead && this.#generic) throw Error('Conditional cycling requires Youmu');
-    const plannerMode = this.#generic ? 'forecast' : (options.youmuPlannerMode ?? 'forecast');
+    const plannerMode =
+      (this.#generic ? options.opponentPlannerMode : options.youmuPlannerMode) ?? 'forecast';
     if (plannerMode !== 'forecast' && plannerMode !== 'static')
       throw RangeError('Invalid Youmu planner mode');
     this.#observer = observer;
@@ -135,6 +144,7 @@ export class MacroController {
       side,
       data,
       hitHistory,
+      macroMode: this.#generic ? 'generic' : 'youmu',
       youmuPlannerMode: this.#settings.plannerMode,
       cancelContactAge: this.#clock(state, side),
     });
@@ -148,7 +158,7 @@ export class MacroController {
     };
   }
   /** 同一视图只处理一次，强制帧返回 undefined，按 observeForcedSpan 决定是否仍观察。 */
-  inspect(view: FrameView): Decision | undefined {
+  inspect(view: FrameView, rankGeneric?: () => number[]): Decision | undefined {
     if (this.#view === view) return this.#decision;
     this.#view = view;
     this.#decision = undefined;
@@ -168,14 +178,42 @@ export class MacroController {
     }
     this.#clock(state, side);
     if (this.#executor.needsDecision(state)) {
-      const masks = this.#generic
-        ? extractGenericMacroMasks(state, side, settings)
-        : settings.plannerMode === 'static'
-          ? planYoumuStaticFromState(state, side, settings.data, settings)
-          : extractYoumuMacroMasks(state, side, settings);
-      if (settings.cycleHead) restrictCyclePulse(state, side, masks, settings.decisionPlans);
-      if ((this.#generic ? hasGenericMacroDecision : hasYoumuMacroDecision)(state, side, masks)) {
-        const observation = this.observation(view);
+      let observation: FeatureBuffers | undefined;
+      let masks: MacroMasks | undefined;
+      if (this.#generic && settings.plannerMode === 'forecast' && rankGeneric) {
+        // 冻结对手无需把完整掩码发回 Python。先确认有决策，再对得分最高的候选逐个仿真。
+        if (!isKnownForcedTick(state, side, settings.charId, settings.data)) {
+          using session = createLazyPlanSession(state, side, settings);
+          if (session.hasDecision()) {
+            observation = this.observation(view);
+            this.#observer!.observe(observation, false);
+            const m = rankGeneric().find(session.planSingleMacro);
+            if (m === undefined) throw Error('Missing legal generic macro');
+            const selected = session.completeMacro(m);
+            const macroMask = new Uint8Array(MACRO_COUNT),
+              delayMask = new Uint8Array(MACRO_COUNT);
+            macroMask[m] = 1;
+            delayMask[m] = selected.bits;
+            masks = { macroMask, delayMask, isCancelContext: selected.cancel, legalMacroCount: 1 };
+          }
+        }
+      } else {
+        masks = this.#generic
+          ? settings.plannerMode === 'static'
+            ? genericStaticMask(state, side, settings.data)
+            : extractGenericMacroMasks(state, side, settings)
+          : settings.plannerMode === 'static'
+            ? planYoumuStaticFromState(state, side, settings.data, settings)
+            : extractYoumuMacroMasks(state, side, settings);
+        if (settings.cycleHead) restrictCyclePulse(state, side, masks, settings.decisionPlans);
+        if (!(this.#generic ? hasGenericMacroDecision : hasYoumuMacroDecision)(state, side, masks))
+          masks = undefined;
+      }
+      if (masks) {
+        if (!observation) {
+          observation = this.observation(view);
+          this.#observer?.observe(observation, false);
+        }
         this.#decision = {
           observation,
           masks,
@@ -186,7 +224,6 @@ export class MacroController {
         };
         this.#pendingReset = false;
         this.#roundChanged = false;
-        this.#observer?.observe(observation, false);
         return this.#decision;
       }
     }

@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from struct import Struct, pack
-from typing import IO
+from typing import IO, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -206,6 +206,12 @@ class Decoder:
             raise ValueError("Invalid boolean")
         return bool(b)
 
+    def outcome(self) -> Literal["win", "loss", "draw"]:
+        code = self.take(1)[0]
+        if code not in (1, 2, 3):
+            raise ValueError("Invalid terminal outcome")
+        return "win" if code == 1 else "loss" if code == 2 else "draw"
+
     def observation(self, *, final: bool = False) -> Observation:
         """实体块逐槽交错存放，按模型输入拆成三组。"""
         fields = self.fields
@@ -321,15 +327,18 @@ def _variable_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition]:
     for env_id in ids:
         obs = reader.decision(env_id)
         reward, dt, discount = RESULT.unpack(reader.take(RESULT.size))
+        terminated, truncated = reader.boolean(), reader.boolean()
+        final = reader.observation(final=True) if reader.boolean() else None
         row = Transition(
             env_id,
             obs,
             reward,
             dt,
             discount,
-            reader.boolean(),
-            reader.boolean(),
-            reader.observation(final=True) if reader.boolean() else None,
+            terminated,
+            truncated,
+            final,
+            reader.outcome() if terminated and final is not None else None,
         )
         row.validate()
         rows.append(row)
@@ -363,8 +372,16 @@ def decode_result(
     ):
         raise ValueError("Invalid worker telemetry")
     rows = _fixed_rows(reader, ids)
+    if rows is not None and stats.episodes_completed:
+        raise ValueError("Inconsistent worker outcomes")
     if rows is None:
         rows = _variable_rows(reader, ids)
+        if (
+            sum(r.outcome == "win" for r in rows) != stats.wins
+            or sum(r.outcome == "loss" for r in rows) != stats.losses
+            or sum(r.terminated or r.truncated for r in rows) != stats.episodes_completed
+        ):
+            raise ValueError("Inconsistent worker outcomes")
     if stats.fighting_frames > sum(row.duration_frames for row in rows):
         raise ValueError("Invalid fighting frame count")
     return rows, stats

@@ -96,7 +96,11 @@ const CHUNK = 1024;
 // 各列独立连续存储，行号相同。self.f32、env.f32 的行宽取自 schema；acts.i16 每行依次存己方、对手 actionId。
 // macro_masks.u8 每个宏占一字节；delay_masks.u8 同宽，每字节的第 k 位表示该宏允许第 k 个延迟桶。
 // targets.u16 低字节为宏、高字节为延迟桶索引；flags.u8 保存监督标志，dt.u16 为该步跨越的引擎帧数。
-function columns(obsLayout: ReturnType<typeof createLayout>, cards: boolean): Columns {
+function columns(
+  obsLayout: ReturnType<typeof createLayout>,
+  cards: boolean,
+  compact = false,
+): Columns {
   const files: Columns = {
     'self.f32': [Float32Array, SELF_DIM],
     'env.f32': [Float32Array, ENV_DIM_V2],
@@ -112,6 +116,10 @@ function columns(obsLayout: ReturnType<typeof createLayout>, cards: boolean): Co
     'frame_index.u32': [Uint32Array, 1],
   };
   // 妖梦 v4/v5 和通用 v3 另写 self_card_ids.bin、opp_card_ids.bin，每侧每行按手牌顺序存五个小端 uint16。
+  if (compact) {
+    for (const name of ['self.f32', 'env.f32', 'acts.i16']) delete files[name];
+    return files;
+  }
   if (!cards) return files;
   return {
     ...files,
@@ -388,6 +396,7 @@ async function worker(
   blocks = defaultBlocks,
   basicHoldCadence: number = BASIC_HOLD_CADENCE,
   cycleHead = false,
+  compact = false,
 ) {
   const obsLayout = createLayout(blocks.split(','));
   const genericMode = schema.startsWith('generic-');
@@ -404,6 +413,7 @@ async function worker(
   if (hasCardTokens && endianness() !== 'LE')
     throw new Error('Macro card export requires little-endian typed arrays');
   const extract = genericMode ? generic.extractMacroMasks : extractMacroMasks;
+  const hasDecision = genericMode ? generic.hasMacroDecision : hasMacroDecision;
   const featuresFor = genericMode ? generic.extractMacroExtraFeatures : extractMacroExtraFeatures;
   const items: ExportSelection[] = JSON.parse(await readFile(inputPath(manifestPath), 'utf8'));
   const summary = stats(),
@@ -416,7 +426,7 @@ async function worker(
   const selfDim = layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM);
   const obsWriter = new FeatureWriter(obsLayout);
   const dense = new Float32Array(obsLayout.denseDim + obsLayout.entityCapacity);
-  const out = writer(folder, envDim, selfDim, columns(obsLayout, hasCardTokens));
+  const out = writer(folder, envDim, selfDim, columns(obsLayout, hasCardTokens, compact));
   const self = new Float32Array(selfDim),
     acts = new Int16Array(2);
   const common = {
@@ -456,7 +466,7 @@ async function worker(
     delayMask: new Uint8Array(MACRO_COUNT),
   };
   const hasChoice = (state: BattleState, side: Side) =>
-    hasMacroDecision(state, side, masksFor(state, side, scanOptions));
+    hasDecision(state, side, masksFor(state, side, scanOptions));
   try {
     for (const item of items) {
       const replay = parseReplayBinary(await readFile(inputPath(item.path)));
@@ -502,7 +512,7 @@ async function worker(
             didCycleHand(p, tape.get(1)!.state.players[side]);
           const forced =
             actionable &&
-            !hasMacroDecision(state, side, masks) &&
+            !hasDecision(state, side, masks) &&
             !(masks.macroMask[52] && tape.get(1)!.event?.macro === 52);
           const label: ReturnType<typeof inverse> = forced
             ? { macro: 0, bucket: 0, command: false, ...forcedSpan(tape, side, hasChoice) }
@@ -520,9 +530,11 @@ async function worker(
           summary.cycleWithAction += Number(cycle && label.macro !== 0);
           reachability?.inspect(tape, label);
           const before = rawNonfiniteCount();
-          self.set(extractSelfFeaturesV2(state, side, data));
-          self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
-          const env = macroEnvFeatures(state, side, envDim, data);
+          if (!compact) {
+            self.set(extractSelfFeaturesV2(state, side, data));
+            self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
+          }
+          const env = compact ? undefined : macroEnvFeatures(state, side, envDim, data);
           acts[0] = p.actionId;
           acts[1] = state.players[1 - side].actionId;
           episode.valid += Number(valid);
@@ -531,6 +543,7 @@ async function worker(
             state,
             side,
             data,
+            macroMode: genericMode ? 'generic' : 'youmu',
             cancelContactAge: maskOptions.cancelContactAge,
             hitHistory: tape.hitHistory,
           });
@@ -538,9 +551,7 @@ async function worker(
           summary.rawNonfiniteBeforeSanitization += rawNonfiniteCount() - before;
           dense.set(obs.validityMask, obsLayout.denseDim);
           const row: (number | Column)[] = [
-            self,
-            env,
-            acts,
+            ...(env ? [self, env, acts] : []),
             masks.macroMask,
             masks.delayMask,
             target,
@@ -551,7 +562,7 @@ async function worker(
             label.roundIndex,
             label.frameIndex,
           ];
-          if (hasCardTokens) {
+          if (hasCardTokens && !compact) {
             const { selfCards, oppCards } = extractHandCardTokens(state, side);
             row.push(selfCards, oppCards);
           }
@@ -617,6 +628,7 @@ function startWorker(
   blocks: string,
   basicHoldCadence: number,
   cycleHead: boolean,
+  compact: boolean,
 ) {
   return new Promise<void>((resolveWorker, reject) => {
     const processWorker = spawn(
@@ -631,6 +643,7 @@ function startWorker(
         blocks,
         String(basicHoldCadence),
         String(cycleHead),
+        String(compact),
       ],
       { stdio: 'inherit', windowsHide: true },
     );
@@ -695,9 +708,11 @@ export async function main(argv: string[]) {
       argv[5],
       Number(argv[6] ?? BASIC_HOLD_CADENCE),
       argv[7] === 'true',
+      argv[8] === 'true',
     );
   const cycleHead = argv.includes('--cycle-head');
-  argv = argv.filter((v) => v !== '--cycle-head');
+  const compact = argv.includes('--compact');
+  argv = argv.filter((v) => v !== '--cycle-head' && v !== '--compact');
   const cadenceArg = argv.indexOf('--basic-hold-cadence');
   const basicHoldCadence =
     cadenceArg < 0 ? BASIC_HOLD_CADENCE : Number(argv.splice(cadenceArg, 2)[1]);
@@ -876,7 +891,7 @@ export async function main(argv: string[]) {
   });
   const count = Math.min(args.concurrency, selected.length);
   const hasCardTokens = v4 || genericV3;
-  const names = Object.keys(columns(obsLayout, hasCardTokens));
+  const names = Object.keys(columns(obsLayout, hasCardTokens, compact));
   const workerSchema = genericMode
     ? `${genericV3 ? 'generic-v3:' : 'generic-'}${args.targetChar}`
     : v3 || v4
@@ -911,7 +926,16 @@ export async function main(argv: string[]) {
         await mkdir(folder);
         await writeFile(manifest, JSON.stringify(entries));
         if (genericMode && count === 1)
-          await worker(manifest, folder, workerSchema, myonDeliveryGate, blocks, basicHoldCadence);
+          await worker(
+            manifest,
+            folder,
+            workerSchema,
+            myonDeliveryGate,
+            blocks,
+            basicHoldCadence,
+            cycleHead,
+            compact,
+          );
         else
           await startWorker(
             manifest,
@@ -921,6 +945,7 @@ export async function main(argv: string[]) {
             blocks,
             basicHoldCadence,
             cycleHead,
+            compact,
           );
         return folder;
       }),
@@ -961,6 +986,7 @@ export async function main(argv: string[]) {
     const meta = {
       blockIds: obsLayout.blockIds,
       macroMode: genericMode ? 'generic' : 'youmu',
+      ...(compact ? { compact: true } : {}),
       ...(cycleHead ? { cycleHead: true, cycleFlag: 16 } : {}),
       actionsFingerprint: modelFingerprints().actionsFingerprint,
       layoutFingerprint: obsLayout.fingerprint,
@@ -1025,10 +1051,12 @@ export async function main(argv: string[]) {
       obsLayout,
       total.steps,
       total.reachability,
-      {
-        self: meta.selfDim,
-        env: meta.envDim,
-      },
+      compact
+        ? undefined
+        : {
+            self: meta.selfDim,
+            env: meta.envDim,
+          },
       total.rawNonfiniteBeforeSanitization,
       new Set(episodes.map((ep) => ep.oppChar)),
       {

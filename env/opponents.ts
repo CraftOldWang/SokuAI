@@ -68,7 +68,10 @@ export async function buildFrozenOpponent(path: string | URL, options?: FrozenOp
   try {
     const actor = await entry.backend;
     if ('fork' in actor)
-      return { opponent: new NeuralFrameAgent(actor.fork(), options), charId: 5 };
+      return {
+        opponent: new NeuralFrameAgent(actor.fork(), options),
+        charId: actor.options.charId ?? 5,
+      };
     const { policy, charId } = actor;
     let player: ReturnType<typeof createAgent> | undefined;
     const opponent: FrameAgent = {

@@ -54,14 +54,16 @@ export function youmuMatchScenario(
   deckPolicy: Exclude<DeckPolicy, 'empty'>,
   neural: boolean,
   opponentChar = 5,
+  learnerChar = 5,
 ): ScenarioSpec {
-  const characters = [5, opponentChar] as const;
+  const characters = [learnerChar, opponentChar] as const;
   if (deckPolicy !== 'mainstream') return { characters, deckPolicy };
+  const first = (id: number) => (hasMainstreamOpponentDeck(id) ? getMainstreamOpponentDeck(id) : 0);
   return {
     characters,
     deckPolicy,
-    p1Deck: getMainstreamOpponentDeck(5),
-    p2Deck: neural ? getMainstreamOpponentDeck(opponentChar) : [...DEFAULT_DECKS[1]],
+    p1Deck: first(learnerChar),
+    p2Deck: neural || opponentChar !== 5 ? first(opponentChar) : [...DEFAULT_DECKS[1]],
   };
 }
 
@@ -142,7 +144,7 @@ export function trainingDecks(
 }
 
 // Both deck overrides accept a character's God AI slot or twenty card IDs (CSV or JSON).
-function explicitDeck(data: BattleData, value: DeckOverride, char: number): number[] {
+export function explicitDeck(data: BattleData, value: DeckOverride, char: number): number[] {
   if (typeof value === 'number') return godDeck(data, char, value);
   if (typeof value === 'string') value = value.trim();
   if (!Array.isArray(value) && /^\d+$/.test(String(value)))

@@ -173,7 +173,12 @@ export function buildTimeline(f: PlannerFacts, data: BattleData): StaticTimeline
   const incoming = opponent?.[f.opponentSequence % opponent.length]?.poses;
   let op = f.opponentPose,
     of = f.opponentFrame;
-  const horizon = (id >= 300 && id < 600) || (id >= 150 && id <= 166) ? HORIZON : 5;
+  const horizon =
+    f.characterId === 19 && f.grounded && id <= 5
+      ? 22
+      : (id >= 300 && id < 600) || (id >= 150 && id <= 166)
+        ? HORIZON
+        : 5;
   for (let i = 0; i < horizon; i++) {
     const seq = ring[s],
       old = seq?.poses[p];

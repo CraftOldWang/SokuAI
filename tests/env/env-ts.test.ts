@@ -210,6 +210,23 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
     oppInferMs: 0.375,
   };
   const response: Packet = { ...route, type: 'stepResult', telemetry, transitions: [transition] };
+  const ended = { ...transition, terminated: true, truncated: false, discount: 0 };
+  for (const outcome of ['win', 'loss', 'draw'] as const) {
+    const complete: Packet = {
+      ...response,
+      telemetry: {
+        ...telemetry,
+        wins: Number(outcome === 'win'),
+        losses: Number(outcome === 'loss'),
+      },
+      transitions: [{ ...ended, outcome }],
+    };
+    const encoded = encodePacket(complete, layout);
+    assert.deepEqual(decodePacket(encoded, layout), complete);
+    encoded[encoded.length - 1] = 9;
+    assert.throws(() => decodePacket(encoded, layout), /outcome/);
+  }
+  assert.throws(() => encodePacket({ ...response, transitions: [ended] }, layout), /outcome/);
   const bytes = encodePacket(response, layout);
   const start = 24 + 52 + 29 * 4 + 2 * 4;
   assert.equal(bytes.readFloatLE(start), 1.5);

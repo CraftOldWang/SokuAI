@@ -1,0 +1,445 @@
+"""从按角色验证的回放训练冻结陪练，按代训练克星和主策略。"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import Any
+
+from ml.datasets.replay_split import grouped_split
+from ml.sampling.league import LeagueMember
+from ml.networks import load_checkpoint, save_checkpoint
+from ml.atomic import publish
+
+from .recipes import Recipe, load_recipe, starter
+
+SHARES = {"anchor": 0.35, "history": 0.20, "exploiter": 0.30, "style": 0.15}
+
+
+def read(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid document: {path}")
+    return value
+
+
+def write(path: Path, data: object) -> None:
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf8"
+    )
+    publish(temp, path)
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def role_weights(members: dict[str, LeagueMember]) -> dict[str, float]:
+    counts = Counter(m.role for m in members.values())
+    if set(counts) != set(SHARES):
+        raise ValueError("Expected anchors, history, exploiters and styles")
+    return {name: SHARES[member.role] / counts[member.role] for name, member in members.items()}
+
+
+def select_counters(previous: dict[str, Any], eligible: list[int], n: int) -> list[int]:
+    """按上一代主策略对各角色的战绩挑选。未打过的角色保留中性先验。"""
+    wins: Counter[int] = Counter()
+    losses: Counter[int] = Counter()
+    for name, score in previous.get("results", {}).items():
+        member = previous["members"][name]
+        if member["role"] == "history":
+            continue
+        key = member["charId"]
+        wins[key] += score["win"]
+        losses[key] += score["loss"]
+    return sorted(eligible, key=lambda c: (wins[c] + 1) / (wins[c] + losses[c] + 2))[:n]
+
+
+def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
+    """每阶段独立存档。已完成且方案和权重一致才复用，损坏的输出不覆盖。"""
+    out.mkdir(parents=True, exist_ok=True)
+    config = out / "plan.json"
+    marker = out / "frozen.json"
+    actor = out / "actor.json"
+    if config.exists() and load_recipe(config) != plan:
+        raise ValueError(f"New plan requires a new stage directory: {out}")
+    if marker.exists():
+        saved = read(marker)
+        if saved.get("actor") != digest(actor) or saved.get("checkpoint") != digest(
+            out / "checkpoint.pt"
+        ):
+            raise ValueError(f"Frozen model changed: {out}")
+        return
+    write(config, asdict(plan))
+    command = [sys.executable, "-m", "ml.train.cli", "--recipe", str(config), "--out", str(out)]
+    if quiet:
+        command.extend(["--quiet", "--torch-threads", "1"])
+    checkpoint = out / ("last.pt" if plan.algorithm == "bc" else "checkpoint.pt")
+    remaining = plan.updates
+    if (out / "updates.jsonl").exists():
+        if not checkpoint.exists():
+            raise ValueError(f"Unfinished stage without checkpoint: {out}")
+        import torch
+
+        step = int(torch.load(checkpoint, map_location="cpu", weights_only=True)["step"])
+        if step > plan.updates or read(out / "report.json")["step"] != step:
+            raise ValueError(f"Report and checkpoint disagree: {out}")
+        remaining -= step
+        command.extend(["--resume", str(checkpoint), "--override", f"updates={remaining}"])
+    if remaining:
+        print(f"Training {out} ({remaining} updates)", flush=True)
+        subprocess.run(command, check=True)
+    if read(out / "report.json")["step"] != plan.updates:
+        raise ValueError("Incomplete stage")
+    write(
+        marker,
+        {
+            "actor": digest(actor),
+            "checkpoint": digest(out / "checkpoint.pt"),
+            "steps": plan.updates,
+        },
+    )
+
+
+def anchor_deck(root: Path, char: int, seed: int) -> list[int]:
+    """从训练组取最常见的改卡组合，选其中一副完整实战牌组。"""
+    meta = read(root / "datasets" / f"c{char}" / "meta.json")
+    manifest = root / "manifests" / f"char-{char}.json"
+    if digest(manifest) != meta["selectionManifestSha256"]:
+        raise ValueError("Training manifest changed")
+    train = set(grouped_split([e["group"] for e in meta["episodes"]], seed)["trainSets"])
+    rows = [r for r in read(manifest)["replays"] if str(r["set"]) in train]
+    skills = Counter(r["skillCards"] for r in rows)
+    best = skills.most_common(1)[0][0]
+    decks = Counter(
+        tuple(r["decks"][r["characters"].index(char)]) for r in rows if r["skillCards"] == best
+    )
+    return list(decks.most_common(1)[0][0])
+
+
+def train_anchors(args: argparse.Namespace) -> None:
+    for char in args.characters:
+        data = args.root / "datasets" / f"c{char}"
+        meta = read(data / "meta.json")
+        health = read(data / "health.json")
+        if (
+            meta["charId"] != char
+            or meta["macroMode"] != "generic"
+            or meta["emptyPerspectives"]
+            or not health["passed"]
+        ):
+            raise ValueError(f"Check exported perspectives and health: {data}")
+        plan = replace(
+            starter("bc"),
+            charId=char,
+            macroMode="generic",
+            basicHoldCadence=meta["basicHoldCadence"],
+            blockIds=tuple(meta["blockIds"]),
+            datasetPath=str(data),
+            device=args.device,
+            workers=args.workers,
+            hiddenDim=192,
+            learningRate=0.002,
+            updates=args.bc_updates,
+            saveEvery=max(1, args.bc_updates // 4),
+            classWeights=tuple(2.0 if 28 <= m <= 51 else 1.0 for m in range(55)),
+            seed=args.seed,
+            quietCooldownMs=160 if args.quiet else 0,
+        )
+        folder = args.root / "anchors" / f"c{char}"
+        train_stage(plan, folder, args.quiet)
+        metrics = read(folder / "validation.json")
+        print(
+            f"c{char}: attack F1={metrics['best']['val_attack_f1']:.3f}, gate={metrics['gatePassed']}",
+            flush=True,
+        )
+
+
+def export_anchors(args: argparse.Namespace) -> None:
+    """每个角色单独导出并复核摘要。某个角色健康检查失败时仍收集其余角色的结果。"""
+    manifests = args.root / "manifests"
+    table = {row["id"]: row for row in read(manifests / "index.json")["characters"]}
+    failed = []
+    for char in args.characters:
+        dest = args.root / "datasets" / f"c{char}"
+        info = table[char]
+        manifest = manifests / info["file"]
+        if digest(manifest) != info["sha256"]:
+            raise ValueError(f"Manifest changed: {manifest}")
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            command = [
+                "node",
+                "ml/datasets/export-macro-dataset.ts",
+                "--generic-macro-v3",
+                "--target-char",
+                str(char),
+                "--manifest",
+                str(manifest),
+                "--verified-manifest-sha256",
+                info["sha256"],
+                "--min-elo",
+                "0",
+                "--allow-unrated",
+                "--compact",
+                "--basic-hold-cadence",
+                "4",
+                "--workers",
+                "1",
+                "--blocks",
+                "self,environment,actions,cards,projectiles,macro-context",
+                "--out",
+                str(dest),
+            ]
+            print(f"Exporting {char}", flush=True)
+            with dest.with_suffix(".log").open("w", encoding="utf8") as log:
+                status = subprocess.run(
+                    command,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=0x4000 if args.quiet and sys.platform == "win32" else 0,
+                )
+            if status.returncode:
+                failed.append(char)
+                continue
+        if not (dest / "health.json").is_file() or not (dest / "meta.json").is_file():
+            failed.append(char)
+            continue
+        meta = read(dest / "meta.json")
+        if (
+            meta.get("selectionManifestSha256") != info["sha256"]
+            or meta.get("charId") != char
+            or meta["totalReplays"] != info["count"]
+            or meta["emptyPerspectives"]
+            or not read(dest / "health.json")["passed"]
+        ):
+            failed.append(char)
+            continue
+        print(f"c{char}: {meta['totalMacroSteps']} decisions, {meta['valid']} verified", flush=True)
+    if failed:
+        raise ValueError(f"Review export logs and health reports for {failed}")
+
+
+def online(
+    args: argparse.Namespace, source: Path, members: dict[str, LeagueMember], main: bool, seed: int
+) -> Recipe:
+    prior = load_recipe(source / "recipe.snapshot.json")
+    if (
+        prior.algorithm == "bc"
+        and not args.experimental_bc
+        and not read(source / "bc_health.json")["passed"]
+    ):
+        raise ValueError(f"BC gate failed: {source}")
+    n = args.main_updates if main else args.counter_updates
+    return replace(
+        starter("ppo"),
+        seed=seed,
+        initWeights=str(source / "checkpoint.pt"),
+        charId=prior.charId,
+        macroMode=prior.macroMode,
+        cycleHead=prior.cycleHead,
+        blockIds=prior.blockIds,
+        basicHoldCadence=prior.basicHoldCadence,
+        recurrentSemantics=prior.recurrentSemantics,
+        hiddenDim=prior.hiddenDim,
+        device=args.device,
+        workers=args.workers,
+        envsPerWorker=args.envs,
+        stepsPerUpdate=128,
+        batchSize=32,
+        epochs=2,
+        updates=n,
+        saveEvery=max(1, n // 4),
+        learningRate=0.00005 if main else 0.00015,
+        horizonFrames=65000,
+        gaeMode="frame",
+        gaeLambda=0.96,
+        damageTakenWeight=1.2,
+        klCoef=0.018 if main else 0.01,
+        criticMode="separate",
+        criticLr=0.00045,
+        lookaheadBlockSize=min(24, args.workers * args.envs),
+        quietCooldownMs=350 if args.quiet else 0,
+        youmuPlannerMode="static",
+        opponentPlannerMode=args.planner,
+        deckPolicy="mainstream",
+        freshStartRatio=1.0,
+        allowFailedBcGate=args.experimental_bc and prior.algorithm == "bc",
+        rewardTerms=("winLoss", "damage"),
+        opponentMix=role_weights(members) if main else {name: 1.0 for name in members},
+        leagueMembers=members,
+        pfsp=main and not args.uniform,
+    )
+
+
+def evolve(args: argparse.Namespace) -> None:
+    if args.previous:
+        previous = read(args.previous / "main" / "league.json")
+        source = args.previous / "main"
+        old = read(args.previous / "pool.json")
+        generation = int(old["generation"]) + 1
+    elif args.main:
+        previous = {}
+        old = {}
+        source = args.main
+        generation = 1
+    else:
+        raise ValueError("Specify --main or --previous")
+    if load_recipe(source / "recipe.snapshot.json").charId != 5:
+        raise ValueError("Expected Youmu main")
+    folder = args.out or args.root / f"gen-{generation:02}"
+    folder.mkdir(parents=True, exist_ok=True)
+    members: dict[str, LeagueMember] = {}
+    for key, v in old.get("members", {}).items():
+        if v["role"] in ("history", "exploiter"):
+            if digest(Path(v["path"])) != old["digests"][key]:
+                raise ValueError(f"Historical member changed: {key}")
+            members[key] = LeagueMember(**v)
+    for c in args.characters:
+        anchor = args.root / "anchors" / f"c{c}"
+        file = anchor / "actor.json"
+        if digest(file) != read(anchor / "frozen.json")["actor"]:
+            raise ValueError(f"Anchor changed: {anchor}")
+        recipe = load_recipe(anchor / "plan.json")
+        if recipe.charId != c:
+            raise ValueError("Wrong anchor character")
+        member = LeagueMember(str(file), c, "anchor", 0.55)
+        members[f"anchor-{c}"] = member
+        members[f"style-{c}"] = replace(
+            member,
+            role="style",
+            temperature=0.88,
+            delayTemperature=0.75,
+            deck=anchor_deck(args.root, c, recipe.seed),
+        )
+    key = f"history-{generation:02}"
+    members[key] = LeagueMember(str(source / "actor.json"), 5, "history", 0.55)
+    counters = args.counters or select_counters(previous, args.characters, args.counter_count)
+    if not set(counters) <= set(args.characters):
+        raise ValueError("Missing selected counter anchor")
+    seed = args.seed + generation * 100
+    for c in counters:
+        rival = folder / f"counter-{c}"
+        plan = online(args, args.root / "anchors" / f"c{c}", {key: members[key]}, False, seed + c)
+        train_stage(plan, rival, args.quiet)
+        members[f"exploiter-{generation:02}-{c}"] = LeagueMember(
+            str(rival / "actor.json"), c, "exploiter", 0.6
+        )
+    if args.counters_only:
+        return
+    plan = online(args, source, members, True, seed + 30)
+    pool = {
+        "generation": generation,
+        "members": asdict(plan)["leagueMembers"],
+        "weights": plan.opponentMix,
+        "digests": {k: digest(Path(m.path)) for k, m in members.items()},
+        "counters": counters,
+    }
+    if (folder / "pool.json").exists() and read(folder / "pool.json") != pool:
+        raise ValueError("Generation already contains a different pool")
+    write(folder / "pool.json", pool)
+    train_stage(plan, folder / "main", args.quiet)
+
+
+def retain_rounds(plan: Recipe, folder: Path) -> Recipe:
+    """从已校验的妖梦 PPO 权重派生实验起点，只改变回合记忆，不继承优化器。"""
+    if plan.algorithm != "ppo" or plan.charId != 5 or not plan.recurrentSemantics["resetOnRound"]:
+        raise ValueError("Expected a round-resetting Youmu PPO plan")
+    model = load_checkpoint(Path(plan.initWeights), semantics=plan.recurrentSemantics)
+    if (model.char_id, model.macro_mode) != (plan.charId, plan.macroMode):
+        raise ValueError("Main policy identity mismatch")
+    semantics = plan.recurrentSemantics.copy()
+    semantics["resetOnRound"] = False
+    for encoder in (model.encoder, model.critic_encoder):
+        if encoder is not None:
+            encoder.semantics = semantics
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "retained-init.pt"
+    save_checkpoint(model, path, algorithm="ppo", source_sha256=digest(Path(plan.initWeights)))
+    return replace(plan, recurrentSemantics=semantics, initWeights=str(path))
+
+
+def refit(args: argparse.Namespace) -> None:
+    """复用同一轮的对手、起始策略、种子和预算，不重训克星。"""
+    if not args.previous or not args.out or args.previous.resolve() == args.out.resolve():
+        raise ValueError("refit requires --previous and a separate --out")
+    plan = load_recipe(args.previous / "main" / "plan.json")
+    pool = read(args.previous / "pool.json")
+    if not plan.leagueMembers or asdict(plan)["leagueMembers"] != pool["members"]:
+        raise ValueError("Expected matching pool and main plan")
+    for name, member in plan.leagueMembers.items():
+        if digest(Path(member.path)) != pool["digests"][name]:
+            raise ValueError(f"Changed opponent: {name}")
+    if args.uniform:
+        plan = replace(plan, pfsp=False)
+    if args.retain_rounds:
+        plan = retain_rounds(plan, args.out)
+    train_stage(plan, args.out / "main", args.quiet)
+
+
+def character_ids(value: str) -> list[int]:
+    ids = [int(x) for x in value.split(",")]
+    if not ids or len(ids) != len(set(ids)) or not all(0 <= x < 20 for x in ids):
+        raise argparse.ArgumentTypeError("Expected distinct character IDs 0..19")
+    return ids
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("phase", choices=("export", "anchors", "evolve", "refit"))
+    p.add_argument("--root", type=Path, default=Path("output/league"))
+    p.add_argument("--characters", type=character_ids, default=list(range(20)))
+    p.add_argument("--out", type=Path)
+    start = p.add_mutually_exclusive_group()
+    start.add_argument("--main", type=Path)
+    start.add_argument("--previous", type=Path)
+    p.add_argument("--counters", type=character_ids)
+    p.add_argument("--counter-count", type=int, default=1, choices=(1, 2, 3))
+    p.add_argument("--counters-only", action="store_true")
+    p.add_argument(
+        "--experimental-bc",
+        action="store_true",
+        help="Allow exploratory PPO from BC that missed an existing gate",
+    )
+    p.add_argument("--uniform", action="store_true", help="Use fixed role weights without PFSP")
+    p.add_argument(
+        "--retain-rounds",
+        action="store_true",
+        help="On refit, carry the main GRU within each match",
+    )
+    p.add_argument("--device", choices=("cuda", "cpu", "auto"), default="auto")
+    p.add_argument("--planner", choices=("forecast", "static"), default="forecast")
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--bc-updates", type=int, default=400)
+    p.add_argument("--main-updates", type=int, default=80)
+    p.add_argument("--counter-updates", type=int, default=80)
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--envs", type=int, default=8)
+    p.add_argument("--quiet", action="store_true")
+    args = p.parse_args()
+    if min(args.bc_updates, args.main_updates, args.counter_updates, args.workers, args.envs) < 1:
+        p.error("Expected positive budgets")
+    if args.quiet:
+        args.workers = min(4, args.workers)
+    if args.retain_rounds and args.phase != "refit":
+        p.error("Use refit --retain-rounds with an existing frozen league")
+    if args.phase == "refit":
+        refit(args)
+    elif args.phase == "export":
+        export_anchors(args)
+    elif args.phase == "anchors":
+        train_anchors(args)
+    else:
+        evolve(args)
+
+
+if __name__ == "__main__":
+    main()

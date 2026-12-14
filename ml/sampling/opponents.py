@@ -54,7 +54,7 @@ class OpponentAssignment:
         """前瞻调度按导出模型的角色与观测块数估算规划负载。"""
         if name == "selfplay":
             return 2 if name in self.modern else 1
-        if not name.endswith(".json"):
+        if not name.endswith(".json") and name not in self.ids:
             return 0
         path = name.removeprefix("neural:")
         character = self.ids.get(path, 5)

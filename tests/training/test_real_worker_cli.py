@@ -53,7 +53,7 @@ def cli(algorithm: str, out: Path, *options: str, variant: str = "v1") -> list[s
 )
 def test_two_persistent_workers(tmp_path: Path, route2: bool, static: bool) -> None:
     """验证常驻进程按新版协议返回两路战斗帧。"""
-    assert PROTOCOL.schemaVersion == 6
+    assert PROTOCOL.schemaVersion == 7
     ids = (
         load_recipe(Path("ml/train/recipes/youmu_bc_route2.json")).blockIds
         if route2

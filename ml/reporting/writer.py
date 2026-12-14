@@ -7,6 +7,7 @@ import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
+from ml.atomic import publish
 
 
 def assert_reward_accounting(terms: Mapping[str, float], total: float) -> None:
@@ -42,4 +43,4 @@ class ReportWriter:
             out.write(line)
         tmp = self.run_dir / "report.json.tmp"
         tmp.write_text(line, encoding="utf8")
-        tmp.replace(self.run_dir / "report.json")
+        publish(tmp, self.run_dir / "report.json")

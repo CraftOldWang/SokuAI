@@ -68,15 +68,18 @@ def _stock(payload, layout, ids):
     for env_id in ids:
         obs = reader.decision(env_id)
         reward, dt, discount = RESULT.unpack(reader.take(RESULT.size))
+        terminated, truncated = reader.boolean(), reader.boolean()
+        final = reader.observation(final=True) if reader.boolean() else None
         row = Transition(
             env_id,
             obs,
             reward,
             dt,
             discount,
-            reader.boolean(),
-            reader.boolean(),
-            reader.observation(final=True) if reader.boolean() else None,
+            terminated,
+            truncated,
+            final,
+            reader.outcome() if terminated and final is not None else None,
         )
         row.validate()
         rows.append(row)
@@ -119,6 +122,8 @@ def _packet(layout, ids, *, mixed=False):
         if terminated or truncated:
             data.extend(_observation(layout, i + 100))
             data.append(truncated)
+            if terminated:
+                data.append(1)
     return bytes(data)
 
 
@@ -157,6 +162,12 @@ def test_mixed_terminal_and_truncated():
     rows, stats = decode_result(payload, ROUTE2, ids)
     expected, telemetry = _stock(payload, ROUTE2, ids)
     assert (rows, stats) == (expected, telemetry)
+    assert [r.outcome for r in rows] == ["win", None, None, None]
+    assert rows[2].truncated
+    broken = bytearray(payload)
+    broken[12:16] = pack("<I", 0)
+    with pytest.raises(ValueError, match="Inconsistent worker outcomes"):
+        decode_result(bytes(broken), ROUTE2, ids)
     for row, ref in zip(rows, expected, strict=True):
         _check_obs(row.observation, ref.observation)
         if ref.final_obs is not None:

@@ -137,9 +137,17 @@ for (const observeForcedSpan of [false, true]) {
         assert.equal(obs.dense[31], egoSpeed);
         obs.dense[31] = legacySpeed;
       }
-      hash.update(
-        encodePacket({ ...packet, telemetry: { ...packet.telemetry, simMs: 0 } }, layout),
+      const legacy = encodePacket(
+        { ...packet, telemetry: { ...packet.telemetry, simMs: 0 } },
+        layout,
       );
+      assert.equal(legacy.readUInt16LE(0), 7);
+      legacy.writeUInt16LE(6, 0);
+      if (t.terminated) {
+        assert.ok(t.outcome);
+        legacy.writeUInt32LE(legacy.readUInt32LE(12) - 1, 12);
+      }
+      hash.update(t.terminated ? legacy.subarray(0, -1) : legacy);
       forced += Number(t.forced && !t.terminated && !t.truncated);
       rewards += Number(t.reward !== 0);
       longest = Math.max(longest, t.durationFrames);

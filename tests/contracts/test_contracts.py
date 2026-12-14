@@ -87,7 +87,7 @@ def test_loads_all_three_contracts() -> None:
     observation = load_observation_contract()
     protocol = load_worker_protocol_contract()
     assert actions.schemaVersion == observation.schemaVersion == 1
-    assert protocol.schemaVersion == 6
+    assert protocol.schemaVersion == 7
     assert [f["name"] for f in protocol.packets["hello"]["fields"]] == [
         "actionsFingerprint",
         "layoutFingerprint",
@@ -138,6 +138,7 @@ def test_loads_all_three_contracts() -> None:
         "terminated",
         "truncated",
         "finalObservation",
+        "outcome",
     ]
 
 

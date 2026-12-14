@@ -63,8 +63,9 @@ export type Telemetry = {
   oppPlanMs: number;
   oppInferMs: number;
 };
+const OUTCOMES = ['win', 'loss', 'draw'] as const;
 export type TransitionRecord = SemiMdpTransition<FeatureBuffers & { roundReset: boolean }> &
-  DecisionPayload;
+  DecisionPayload & { outcome?: (typeof OUTCOMES)[number] };
 const MACROS = 55;
 const FLAGS = MACROS * 2 + 2;
 const TELEMETRY = 52;
@@ -357,8 +358,17 @@ class Cursor {
           roundReset: this.bool(v?.finalObservation?.roundReset),
         }
       : null;
+    // 只有真正结算的比赛带 1 字节结果。截断仍由 truncated 区分，普通步保持定长。
+    if (v && terminated !== (v.outcome !== undefined)) throw Error('Missing or unexpected outcome');
+    let outcome;
+    if (terminated) {
+      if (v) this.bytes.writeUInt8(1 + OUTCOMES.indexOf(v.outcome!), this.offset);
+      outcome = OUTCOMES[this.bytes.readUInt8(this.offset++) - 1];
+      if (!outcome) throw Error('Invalid terminal outcome');
+    }
     return {
       ...decision,
+      ...(outcome ? { outcome } : {}),
       reward,
       durationFrames,
       discount,
@@ -388,7 +398,13 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
             : 4 +
               TELEMETRY +
               packet.transitions.reduce(
-                (n, t) => n + 19 + FLAGS + size + (t.finalObservation ? size + 1 : 0),
+                (n, t) =>
+                  n +
+                  19 +
+                  FLAGS +
+                  size +
+                  (t.finalObservation ? size + 1 : 0) +
+                  Number(t.terminated),
                 0,
               );
   const c = new Cursor(Buffer.alloc(HEADER + payload));

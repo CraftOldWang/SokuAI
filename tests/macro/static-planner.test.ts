@@ -10,8 +10,8 @@ import { genericStaticMask, planGenericStatic } from '../../macro/planner/static
 import { createGenericMacroExecutor } from '../../macro/executor/generic.ts';
 import { DELAY_BUCKETS } from '../../macro/vocabulary.ts';
 
-const rivals = [0, 2, 6, 7, 13];
-const data = await loadMatchData([5, ...rivals]);
+const rivals = Array.from({ length: 20 }, (_, id) => id);
+const data = await loadMatchData(rivals);
 
 test('facts retain only values and allow a round trip through a live adapter', () => {
   const state = startMatch(data, 5, 8, 14, 2),

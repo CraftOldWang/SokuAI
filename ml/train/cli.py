@@ -74,6 +74,9 @@ def main(argv: list[str] | None = None) -> None:
             block_ids=recipe.blockIds,
             basic_hold_cadence=recipe.basicHoldCadence,
             cycle_head=recipe.cycleHead,
+            join_rounds=not recipe.recurrentSemantics["resetOnRound"],
+            macro_mode=recipe.macroMode,
+            char_id=recipe.charId,
         )
         episodes = json.loads((root / "meta.json").read_text(encoding="utf8"))["episodes"]
         train = data.partition(episodes, "train", recipe.seed)

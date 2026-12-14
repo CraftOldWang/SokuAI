@@ -4,7 +4,7 @@
  */
 
 import type { AgentContext, FrameAgent, FrameView } from '../frame-agent.ts';
-import { makeRng, sampleMasked } from '../random.ts';
+import { createMacroRanking, makeRng, sampleMasked } from '../random.ts';
 import {
   MacroController,
   type MacroOptions,
@@ -12,7 +12,7 @@ import {
   type MacroAction,
 } from './macro-controller.ts';
 import type { InferenceBackend, InferenceResult } from './backend.ts';
-import { CYCLE_HAND, permitsParallelCycle } from '../../macro/vocabulary.ts';
+import { CYCLE_HAND, MACRO_COUNT, permitsParallelCycle } from '../../macro/vocabulary.ts';
 
 /** 可分开调节宏和延迟的采样温度，并监听实际选择。 */
 export interface NeuralOptions extends MacroOptions {
@@ -32,6 +32,7 @@ export class NeuralFrameAgent implements FrameAgent {
   #controller?: MacroController;
   #result?: InferenceResult;
   #random!: () => number;
+  #rankGeneric?: () => number[];
   /** 将推理后端与采样配置绑定到同一玩家。 */
   constructor(backend: InferenceBackend, options: NeuralOptions = {}) {
     if (
@@ -47,6 +48,14 @@ export class NeuralFrameAgent implements FrameAgent {
   /** 重建宏控制器，把记忆重置和观测回调接到后端。 */
   reset(context: AgentContext) {
     this.#random = this.#options.rng ?? makeRng(context.seed);
+    if (
+      this.#options.macroMode === 'generic' &&
+      !this.#options.onDecision &&
+      this.#options.opponentPlannerMode !== 'static'
+    ) {
+      const rank = createMacroRanking(MACRO_COUNT, this.#options.temperature ?? 0, this.#random);
+      this.#rankGeneric = () => rank(this.#result!.macroLogits);
+    }
     this.#result = undefined;
     this.#controller = new MacroController(context, this.#options, {
       reset: (semantics) => this.#backend.reset(semantics),
@@ -65,7 +74,7 @@ export class NeuralFrameAgent implements FrameAgent {
     const timer = this.#options.profiler;
     const start = timer ? performance.now() : 0;
     const previous = timer?.p2NnMs ?? 0;
-    const decision = controller.inspect(view);
+    const decision = controller.inspect(view, this.#rankGeneric);
     if (timer) timer.p2MaskMs += Math.max(0, performance.now() - start - (timer.p2NnMs - previous));
     if (!decision) return controller.word();
     const { macroMask, delayMask } = decision.masks;

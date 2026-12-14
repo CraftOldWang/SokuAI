@@ -64,6 +64,50 @@ BC 按监督行数均衡打乱的连续窗口，默认 `bcLanes=64`、`bcWindowS
 
 在线采样把延迟和二元选择编码成 `delayBucket + 6 * cycle`，用于执行和重算动作概率。PPO 的熵与 KL 覆盖全部允许的组合。没有换牌机会时，切卡概率固定为 0。评测与实机比较时用同一模型、卡组、规划器和温度，实机默认温度为 0。
 
+### 滚动对手池
+
+以下命令从本地 TR 和 Web 清单生成分角色训练集。每位陪练有自己的模型。默认仅使用 TR，有独立的三份分区文件后可通过 `--include-web` 同时选用 Web。缺少独立分区时会在读取回放载荷前排除 Web 清单中全部 ID 与文件大小。各 Web 清单按原始分组独立计算保留集后取并集。TR 使用目录和日期分组，按固定散列额外留出约一成组，同组只分给一个角色。清单保留双方牌组和校验摘要。`--paired-only` 复现首轮只选完整成对输入字的语料，省略后也接受有末帧号的回放。
+
+```powershell
+node tools/build-training-manifest.ts --out output/league/manifests --per-character 100 --paired-only
+python -m ml.train.league export --characters 13,1 --quiet
+python -m ml.train.league anchors --characters 13,1 --quiet
+python -m ml.train.league evolve --characters 13,1 --counters 13 --main output/route3/runs/ppo_r3_p1 --quiet
+python -m ml.train.league export --quiet
+python -m ml.train.league anchors --quiet
+python -m ml.train.league evolve --previous output/league/gen-01 --counter-count 2 --quiet
+```
+
+新一代的 `--main` 接收同时包含配方、检查点和 actor 的妖梦 PPO 目录。`--previous` 读取上一代的主策略、冻结历史和克星。指定 `--out` 可把各实验放进不同目录。复用已完成的阶段会核对训练计划与权重摘要。每轮最多自动挑选三个克星，先分别只练对当前妖梦，再冻结并加入对手池。可用 `--counters` 指定角色，或用 `--counters-only` 先检查克星。每名角色的训练特征顺序、身份与 `macroMode` 保存在对应配方中。同一编号的妖梦可以使用专用或通用执行器。
+
+训练数据的健康报告在 `datasets/c编号/health.json`。BC 训练会在 `anchors/c编号/bc_health.json` 保留就绪门槛和验证指标。未通过 BC 就绪门槛的策略若仅用于探索性 PPO，需要显式给出 `--experimental-bc`。这不会把门槛标成通过。导出时的 `--compact` 只保存新训练器使用的列。
+
+每个 BO3 使用固定对手。每代先随机排序所有成员，各派发一次。之后按真人 BC 35%、历史妖梦 20%、克星 30%、变体 15% 分配基础权重，组内均分。变体复用对应 BC 权重，改变温度、延迟温度和训练组中有记录的牌组。PFSP 根据每个对手独立统计的胜率乘以 `0.1 + (1 - p)²` 后整体归一化。p 使用一胜一负先验，平局计半胜，超时只计次数。每次更新后仅改变随后新抽取的对局，已排队的对手保留。固定基础权重对照可加 `--uniform`。
+
+每代的 `pool.json` 列出角色、载入路径、摘要和初始权重。`main/league.json` 持续记录各成员的胜负、平局、超时和下一批采样概率。主策略、克星的网络参数与联盟计分同时写进各自检查点。
+
+默认通用角色使用仿真规划。冻结模型只需依采样排名检查候选宏，选中后补齐该宏所有合法延迟。全量掩码仍用于训练学习方。静态版本可用 `--planner static` 对照。以下审计用随机合法动作覆盖少用招式，宜同时检查逐角色的拒绝与中断数。
+
+```powershell
+node tools/league-static-audit.ts --model output/route3/runs/ppo_r3_p1/actor.json --count 1000 --out output/league/static
+node tools/league-benchmark.ts --model output/league/gen-01/main/actor.json --panel tools/league-panel.json --games 2 --temp 0 --save-replays 1 --out output/league/eval-01
+```
+
+每对比赛共用开局种子并交替席位。对比模型时沿用同一份对手清单、推理温度和种子。脚本错误写进 `invalid`，统计对照时仅使用双方都完成的配对。回放保存在指定目录并逐帧校验。切卡统计区分按键、真实换牌、623C 中换牌、623C 转 602/605 和换牌后转 602/605。可加 `--disable-cycle` 检查同一切卡模型关闭二元头后的表现。
+
+### 跨小局记忆
+
+当 `recurrentSemantics.resetOnRound=false`，BC 会识别相邻的同录像、同视角、连续回合，按整场分配到连续窗口。窗口间带入上段末尾的 GRU 状态，梯度只在当前窗口传播。换比赛或视角时重置，断点记录窗口位置和隐藏状态。控制器会在每小局重建动作执行器和逐帧历史。评测可加 `--clear-memory` 在同一权重上强制清空跨回合记忆。对照时另训一份训练和推理都清空记忆的策略，分开统计首局与后续小局。
+
+同一联盟复现实验时，以下三组分别为原主策略、保留记忆的训练和推理、同一保留权重在评测时清空记忆。每组使用独立输出目录。
+
+```powershell
+python -m ml.train.league refit --previous output/league/gen-01 --out output/league/ab-memory --retain-rounds --quiet
+node tools/league-benchmark.ts --model output/league/gen-01/main/actor.json --panel tools/league-panel.json --games 2 --out output/league/eval-reset
+node tools/league-benchmark.ts --model output/league/ab-memory/main/actor.json --panel tools/league-panel.json --games 2 --out output/league/eval-memory
+node tools/league-benchmark.ts --model output/league/ab-memory/main/actor.json --panel tools/league-panel.json --games 2 --clear-memory --out output/league/eval-clear
+```
+
 ### 静态规划器配置
 
 在线训练配方设置 `"youmuPlannerMode": "static"`，同时启用学习方、妖梦冻结模型及自博弈对手的静态规划。五名 Generic v3.4 对手另设 `"opponentPlannerMode": "static"`。两项默认值均为 `"forecast"`。训练命令可追加 `--override youmuPlannerMode=static --override opponentPlannerMode=static`。评测入口 `ml/eval/benchmarks/eval-bot.ts` 使用 `--youmu-planner-mode static --opponent-planner-mode static`。

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { startMatch, loadMatchData } from '../../battle/engine.ts';
+import { advance, startMatch, loadMatchData } from '../../battle/engine.ts';
+import { context, drawCard } from '../../battle/queries/replay.ts';
+import { createBattleView } from '../../battle/view.ts';
 import { LocalSimulatorRuntime } from '../../battle/runtime.ts';
 import { INPUT_BITS } from '../../battle/constants/common.ts';
 import { MacroController } from '../../agents/neural/macro-controller.ts';
@@ -98,6 +100,41 @@ for (const planner of ['static', 'forecast'] as const) {
     assert.deepEqual(words, [264, 2, 74]);
     assert.equal(view().state.players[0].actionId, 521);
     assert.equal(view().state.players[0].hand.cards[0].id, 202);
+  });
+}
+
+for (const planner of ['static', 'forecast'] as const) {
+  test('cycle twice during 623C, then cancel into the third card — ' + planner, () => {
+    let state = startMatch(data);
+    const p = state.players[0];
+    p.positionX = 600;
+    state.players[1].positionX = 648;
+    p.deck = [101, 108, 202, 12, 12];
+    for (let i = 0; i < 5; i++) assert.ok(drawCard(context(state, data, {}), p));
+    const controller = new MacroController(ctx, {
+      cycleHead: true,
+      youmuPlannerMode: planner,
+      basicHoldCadence: 4,
+    });
+    const presses: number[] = [];
+    for (let frame = 0; frame < 60; frame++) {
+      const d = controller.inspect({ ...createBattleView(state), state });
+      const top = state.players[0].hand.cards[0]?.id;
+      const macroId = frame === 0 ? 46 : top === 202 && d?.masks.macroMask[51] ? 51 : 0;
+      const cycle = !!(d?.masks.macroMask[52] && top !== 202 && macroId === 0);
+      const bits = d?.masks.delayMask[macroId] ?? 1;
+      const word = controller.word(
+        d ? { macroId, cycle, delayBucket: Math.log2(bits & -bits) } : undefined,
+      );
+      if (word & INPUT_BITS.CHANGE_CARD) {
+        assert.equal(state.players[0].actionId, 521);
+        presses.push(frame);
+      }
+      state = advance(state, word, 0, data);
+      if (state.players[0].actionId === 602) break;
+    }
+    assert.deepEqual(presses, [3, 5]);
+    assert.equal(state.players[0].actionId, 602);
   });
 }
 

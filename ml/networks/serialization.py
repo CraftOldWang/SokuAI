@@ -21,6 +21,7 @@ from contracts import (
 
 from .encoder import StateEncoder, create_layout
 from .policy import Policy
+from ml.atomic import publish
 
 
 def fingerprints() -> dict[str, str]:
@@ -39,11 +40,13 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
     options: dict[str, int | bool] = {"basicHoldCadence": cadence} if cadence != 1 else {}
     if model.cycle_head is not None:
         options["cycleHead"] = True
+    if model.macro_mode == "generic":
+        options["charId"] = model.char_id
     identity = compute_contract_fingerprint(
         {
             "arch": "gru_macro",
             "hiddenDim": enc.hidden_dim,
-            "macroMode": "youmu",
+            "macroMode": model.macro_mode,
             **options,
             "layoutFingerprint": enc.layout.fingerprint,
             **contracts,
@@ -58,7 +61,7 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
         "recipe": {
             "blockIds": list(enc.layout.block_ids),
             "layoutFingerprint": enc.layout.fingerprint,
-            "macroMode": "youmu",
+            "macroMode": model.macro_mode,
             **options,
             "recurrentSemantics": enc.semantics,
             "embeddings": [
@@ -88,7 +91,7 @@ def save_checkpoint(model: Policy, path: Path, **training: object) -> None:
         },
         temp,
     )
-    temp.replace(path)
+    publish(temp, path)
 
 
 def load_checkpoint(
@@ -119,6 +122,8 @@ def restore_model(
     ):
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]
+    if recipe.get("macroMode") == "generic" and type(recipe.get("charId")) is not int:
+        raise ValueError("Generic model metadata requires charId")
     if "cycleHead" in recipe and recipe["cycleHead"] is not True:
         raise ValueError("Invalid cycleHead")
     cadence = recipe.get("basicHoldCadence", 1)
@@ -152,6 +157,8 @@ def restore_model(
             ),
             critic_mode=critic_mode,
             cycle_head=recipe.get("cycleHead", False),
+            char_id=recipe.get("charId", 5),
+            macro_mode=recipe["macroMode"],
         )
     if not initialize_critic and model.critic_mode != critic_mode:
         raise ValueError(

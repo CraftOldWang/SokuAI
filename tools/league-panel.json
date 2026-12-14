@@ -1,0 +1,54 @@
+[
+  {
+    "name": "v53",
+    "model": "models/youmu_ppo_macro_v5_3_final.json",
+    "temperature": 0.55
+  },
+  {
+    "name": "v43",
+    "model": "models/youmu_ppo_macro_v4_3_final.json",
+    "temperature": 0.55
+  },
+  {
+    "name": "iku34",
+    "model": "models/iku_ppo_macro_v3_4_normal_final.json",
+    "planner": "static"
+  },
+  {
+    "name": "reimu34",
+    "model": "models/reimu_ppo_macro_v3_4_normal_final.json",
+    "planner": "static"
+  },
+  {
+    "name": "00_reimu_main",
+    "script": "00_reimu_main"
+  },
+  {
+    "name": "01_marisa_main",
+    "script": "01_marisa_main"
+  },
+  {
+    "name": "02_sakuya_main_dc",
+    "script": "02_sakuya_main_dc"
+  },
+  {
+    "name": "04_patchouli_main",
+    "script": "04_patchouli_main"
+  },
+  {
+    "name": "08_yukari_main",
+    "script": "08_yukari_main"
+  },
+  {
+    "name": "12_komachi_main",
+    "script": "12_komachi_main"
+  },
+  {
+    "name": "15_sanae_main",
+    "script": "15_sanae_main"
+  },
+  {
+    "name": "19_suwako_main",
+    "script": "19_suwako_main"
+  }
+]

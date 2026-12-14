@@ -177,7 +177,7 @@ export function encodeReplay(
   return buffer;
 }
 
-function verifyReplay(
+export function verifyReplay(
   bytes: Buffer,
   data: BattleData,
   hashes: readonly string[],

@@ -150,13 +150,21 @@ export class WorkerRuntime implements WorkerEndpoint {
         oppInferMs += timing.p2NnMs;
       }
       if (terminated || truncated) episodesCompleted++;
+      if (terminated && !summary) throw Error('Terminal match missing score');
       if (summary) {
-        wins += Number(summary.score > 0);
-        losses += Number(summary.score < 0);
+        wins += Number(terminated && summary.score > 0);
+        losses += Number(terminated && summary.score < 0);
         dealt += summary.dealt;
         taken += summary.taken;
       }
       transitions[i] = {
+        outcome: terminated
+          ? summary!.score > 0
+            ? 'win'
+            : summary!.score < 0
+              ? 'loss'
+              : 'draw'
+          : undefined,
         envId: action.envId,
         observation: next.observation,
         macroMask: next.masks.macroMask,

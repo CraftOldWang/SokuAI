@@ -161,10 +161,22 @@ class Policy(nn.Module):
         aux_heads: dict[str, nn.Module] | None = None,
         critic_mode: Literal["shared", "separate"] = "shared",
         cycle_head: bool = False,
+        char_id: int = 5,
+        macro_mode: Literal["youmu", "generic"] = "youmu",
     ):
         """用编码器隐藏宽度构造默认输出头，也可单独替换各头并注册具名辅助任务。"""
         super().__init__()
         self.basic_hold_cadence = 1
+        if (
+            type(char_id) is not int
+            or not 0 <= char_id < 20
+            or macro_mode not in ("youmu", "generic")
+        ):
+            raise ValueError("Invalid charId or macroMode")
+        if (macro_mode == "youmu" and char_id != 5) or (macro_mode == "generic" and cycle_head):
+            raise ValueError("Incompatible character, macro mode or cycle head")
+        self.char_id = char_id
+        self.macro_mode = macro_mode
         self.encoder = encoder
         h = encoder.hidden_dim
         self.macro_head = macro_head or MacroActionHead(h)

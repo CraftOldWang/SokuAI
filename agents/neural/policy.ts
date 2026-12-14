@@ -23,7 +23,7 @@ import {
   encodeEgoAction,
   toEgoWord,
 } from '../../features/frame.ts';
-import { sampleMasked } from '../random.ts';
+import { createMacroRanking, sampleMasked } from '../random.ts';
 import { loadPolicy, loadGRUPolicy, readModelSource, sampleDir } from './checkpoint.ts';
 import { decodeMacroModel, type ModelSource } from './loader.ts';
 import { recipeDriver, decisionCounters, type MacroCallbacks } from './recipe-driver.ts';
@@ -63,7 +63,7 @@ export async function decodeModel(model: Record<string, any>) {
     return {
       arch: source.arch,
       source,
-      charId: model.charId ?? 5,
+      charId: backend.options.charId ?? 5,
       version: model.version ?? 'recipe-v1',
       actionRepeat: 1,
       featureVersion: 1,
@@ -160,6 +160,7 @@ export function createAgent(
         temp,
         delayTemp,
         youmuPlannerMode,
+        opponentPlannerMode,
         onMacro,
         onMacroOutcome,
         charId: policy.charId,
@@ -240,32 +241,7 @@ export function createAgent(
   return agent;
 }
 
-// 仅在合法项间采样：温度非正时选最高分，正温度时按温度缩放后的 softmax 抽样。
-/** 按温度生成候选宏的尝试顺序，供策略按排名逐个检查是否合法。 */
-export function createMacroRanking(count: number, temp: number, rng: () => number) {
-  const order = Array.from({ length: count }, (_, i) => i);
-  const scores = new Float64Array(count);
-  const noise = new Float64Array(count);
-  let logits: ArrayLike<number>;
-  const compare = (a: number, b: number) => {
-    if (scores[a] !== scores[b]) return scores[b] - scores[a];
-    // Equal scores can also arise from overflow at very low temperatures.
-    return logits[b] - logits[a] || noise[b] - noise[a] || a - b;
-  };
-  return (values: ArrayLike<number>) => {
-    logits = values;
-    for (let i = 0; i < count; i++) {
-      const logit = logits[i];
-      if (!Number.isFinite(logit)) throw new Error('Non-finite macro policy logits');
-      if (temp > 0) {
-        const u = Math.max(Number.EPSILON, Math.min(1 - Number.EPSILON, rng()));
-        noise[i] = -Math.log(-Math.log(u));
-        scores[i] = logit / temp + noise[i];
-      } else scores[i] = logit;
-    }
-    return order.sort(compare);
-  };
-}
+export { createMacroRanking } from '../random.ts';
 
 /** 按模型配置创建独立执行器，重复询问同一帧时复用按键。 */
 function createMacroAgent(

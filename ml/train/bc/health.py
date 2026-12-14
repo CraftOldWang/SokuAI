@@ -4,13 +4,14 @@ import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
+from ml.atomic import publish
 
 
 def write_report(path: Path, report: Mapping[str, object]) -> None:
     """以临时文件替换报告，避免看板读取到半份内容。"""
     pending = path.with_suffix(".json.tmp")
     pending.write_text(json.dumps(dict(report), allow_nan=False, indent=2) + "\n", "utf8")
-    pending.replace(path)
+    publish(pending, path)
 
 
 def evaluate_health(

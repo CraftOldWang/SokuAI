@@ -44,3 +44,30 @@ export function sampleMasked(
   }
   return best;
 }
+
+// 仅在合法项间采样：温度非正时选最高分，正温度时按温度缩放后的 softmax 抽样。
+/** 按温度生成候选宏的尝试顺序，供策略按排名逐个检查是否合法。 */
+export function createMacroRanking(count: number, temp: number, rng: () => number) {
+  const order = Array.from({ length: count }, (_, i) => i);
+  const scores = new Float64Array(count);
+  const noise = new Float64Array(count);
+  let logits: ArrayLike<number>;
+  const compare = (a: number, b: number) => {
+    if (scores[a] !== scores[b]) return scores[b] - scores[a];
+    // Equal scores can also arise from overflow at very low temperatures.
+    return logits[b] - logits[a] || noise[b] - noise[a] || a - b;
+  };
+  return (values: ArrayLike<number>) => {
+    logits = values;
+    for (let i = 0; i < count; i++) {
+      const logit = logits[i];
+      if (!Number.isFinite(logit)) throw new Error('Non-finite macro policy logits');
+      if (temp > 0) {
+        const u = Math.max(Number.EPSILON, Math.min(1 - Number.EPSILON, rng()));
+        noise[i] = -Math.log(-Math.log(u));
+        scores[i] = logit / temp + noise[i];
+      } else scores[i] = logit;
+    }
+    return order.sort(compare);
+  };
+}

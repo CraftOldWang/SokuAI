@@ -66,6 +66,7 @@ export function decodeMacroModel(source: ModelSource) {
     basicHoldCadence,
     layoutFingerprint,
     macroMode,
+    charId,
     cycleHead,
     recurrentSemantics: s,
     embeddings,
@@ -108,6 +109,7 @@ export function decodeMacroModel(source: ModelSource) {
         arch: source.arch,
         hiddenDim: source.hiddenDim,
         macroMode,
+        ...(charId !== undefined ? { charId } : {}),
         ...(cycleHead ? { cycleHead: true } : {}),
         ...(basicHoldCadence && basicHoldCadence !== 1 ? { basicHoldCadence } : {}),
         layoutFingerprint,
@@ -117,6 +119,14 @@ export function decodeMacroModel(source: ModelSource) {
       source.modelFingerprint,
     );
   }
+  if (
+    macroMode === 'generic'
+      ? charId === undefined || !Number.isInteger(charId) || charId < 0 || charId >= 20
+      : charId !== undefined && charId !== 5
+  )
+    throw Error('Invalid recipe charId');
+  if ('charId' in source && source.charId !== (charId ?? 5))
+    throw Error('Conflicting recipe charId');
   if (source.schemaVersion === 2) checkEmbeddings(source, layout);
   return new JsMacroBackend(source, layout);
 }

@@ -21,6 +21,7 @@ from ml.datasets.demo_windows import DemoSampler
 from ml.networks import Policy, StateEncoder, create_layout, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
+from ml.atomic import publish
 
 from .curricula.balanced import LookaheadState, QuotaCurriculumState
 from .recipes import Recipe, write_snapshot
@@ -179,6 +180,8 @@ class TrainingRun:
             StateEncoder(recipe.blockIds, recipe.hiddenDim, recipe.recurrentSemantics),
             critic_mode=recipe.criticMode,
             cycle_head=recipe.cycleHead,
+            char_id=recipe.charId,
+            macro_mode=recipe.macroMode,
         )
         enc = self.model.encoder
         if (
@@ -187,6 +190,7 @@ class TrainingRun:
             or enc.hidden_dim != recipe.hiddenDim
             or self.model.critic_mode != recipe.criticMode
             or (self.model.cycle_head is not None) != recipe.cycleHead
+            or (self.model.char_id, self.model.macro_mode) != (recipe.charId, recipe.macroMode)
         ):
             raise ValueError("Policy is incompatible with recipe")
         if resume:
@@ -254,6 +258,7 @@ class TrainingRun:
         self.sequence_cursor: tuple[int, int, Tensor] | None = None
         self.lookahead_state: LookaheadState | None = None
         self.quota_state: QuotaCurriculumState | None = None
+        self.league_state: dict[str, Any] | None = None
         self.anchor: Policy | None = None
         self.anchor_hidden: Tensor | None = None
         self.demo_sampler: DemoSampler | None = None
@@ -305,6 +310,9 @@ class TrainingRun:
             if recipe.lookaheadBlockSize:
                 self.lookahead_state = data.get("lookahead")
             self.quota_state = data.get("snapshot_quota")
+            self.league_state = data.get("league_state")
+            if self.league_state is not None and not recipe.leagueMembers:
+                raise ValueError("Expected leagueMembers for league resume")
             if self.quota_state is not None and bool(recipe.lookaheadBlockSize) != bool(
                 data.get("lookahead")
             ):
@@ -522,6 +530,7 @@ class TrainingRun:
             sequence_cursor=self.sequence_cursor,
             **({"lookahead": self.lookahead_state} if self.lookahead_state is not None else {}),
             **({"snapshot_quota": self.quota_state} if self.quota_state is not None else {}),
+            **({"league_state": self.league_state} if self.league_state is not None else {}),
             **({"demo_sampler": self.demo_sampler.state_dict()} if self.demo_sampler else {}),
             algorithm=self.recipe.algorithm,
             opponent_planner_mode=self.recipe.opponentPlannerMode,
@@ -546,7 +555,7 @@ class TrainingRun:
             _publish(selected, folder / "best.pt")
         temp = folder / "actor.json.tmp"
         export_weights(self.model, temp)
-        temp.replace(folder / "actor.json")
+        publish(temp, folder / "actor.json")
         if best:
             _publish(folder / "actor.json", folder / "best_actor.json")
 
@@ -563,4 +572,4 @@ def _publish(source: Path, target: Path) -> None:
     """用完整副本原子替换目标，让已发布的权重独立于后续训练。"""
     temp = target.with_suffix(target.suffix + ".tmp")
     copyfile(source, temp)
-    temp.replace(target)
+    publish(temp, target)
