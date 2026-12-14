@@ -22,13 +22,12 @@ from ml.networks.policy import DELAYS, MACROS
 from ml.sampling import EpisodeSpec
 
 from .actor import ActorInput, ActorOutput, ReadyActor
-from .staging import Staging
+from .staging import Staged, Staging
 from .subprocess_transport import ReadyWorkers
 from .transitions import Observation, Transition, TransitionBatch
 from .transport import Action, Telemetry
-from .workers import Shard as Shard
+from .workers import Shard as Shard  # noqa: PLC0414 - 显式保留 collector.Shard 的类型导出
 from .workers import WorkerClient
-
 
 WORKER_TIMINGS = ("advance_ms", "p1_plan_ms", "opp_plan_ms", "opp_infer_ms")
 type _WorkerReply = tuple[list[Transition], Telemetry | None] | None
@@ -101,6 +100,117 @@ class _RolloutStorage:
         return target
 
 
+class _ReadyStorage:
+    """按就绪顺序暂存输入和输出，在块末一次性恢复各列的物理顺序。"""
+
+    def __init__(self, steps: int, lanes: int, initial: Tensor):
+        self.steps = steps
+        self.lanes = lanes
+        self.data: dict[str, Tensor] = {}
+        # 每组 n 行占 2n 个 long，前半放噪声位置，后半按字节放 forced 和 reset。
+        # 各组独占切片，直到动作回传和轨迹拼接完成都不会覆盖。
+        self.host = torch.zeros(2 * steps * lanes, dtype=torch.long, pin_memory=initial.is_cuda)
+        self.positions = self.host.numpy()
+        self.flags = self.host.view(torch.bool).numpy()
+        self.inputs = (
+            self.host
+            if initial.device.type == "cpu"
+            else torch.empty_like(self.host, device=initial.device)
+        )
+        self.input_flags = self.inputs.view(torch.bool)
+        self.hidden = torch.empty_like(initial)
+        self.rows: dict[str, Tensor] = {}
+
+    def prepare(
+        self,
+        offset: int,
+        observations: list[Observation],
+        ready: list[int],
+        histories: list[_ShardHistory],
+        ranges: list[range],
+        logical: tuple[int, ...],
+        reset_on_round: bool,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """合并本组的索引和标志传输，只有重置行需要清空循环记忆。"""
+        n = len(observations)
+        start = 2 * offset
+        end = start + 2 * n
+        flag_start = (start + n) * self.host.element_size()
+        positions = slice(start, start + n)
+        forced = slice(flag_start, flag_start + n)
+        reset = slice(flag_start + n, flag_start + 2 * n)
+        self.positions[positions] = [
+            len(histories[i].rows) * self.lanes + logical[lane] for i in ready for lane in ranges[i]
+        ]
+        self.flags[forced] = [o.forced for o in observations]
+        resets = [reset for i in ready for reset in histories[i].reset]
+        if reset_on_round:
+            resets = [reset or o.round_start for reset, o in zip(resets, observations)]
+        self.flags[reset] = resets
+        if self.inputs is not self.host:
+            self.inputs[start:end].copy_(self.host[start:end], non_blocking=True)
+        reset_mask = self.input_flags[reset]
+        if len(ready) == 1:
+            hidden = histories[ready[0]].state
+            if any(resets):
+                hidden = hidden.masked_fill(reset_mask[:, None], 0)
+        else:
+            hidden = self.hidden[:n]
+            torch.cat([histories[i].state for i in ready], out=hidden)
+            if any(resets):
+                hidden.masked_fill_(reset_mask[:, None], 0)
+        return self.inputs[positions], self.input_flags[forced], reset_mask, hidden
+
+    def record(
+        self, offset: int, batch: Staged, forced: Tensor, reset: Tensor, out: ActorOutput
+    ) -> Tensor:
+        """动作已提交。借用的观测和图输出在同一流上一次写入本组独占的行。"""
+        columns = {
+            "dense": batch.dense,
+            "tokens": batch.tokens,
+            "forced": forced,
+            "reset": reset,
+            "actions": out.actions,
+            "state": out.state,
+            "log_prob": out.log_prob,
+        }
+        if out.value.numel():
+            columns["value"] = out.value
+        if batch.macro_mask is not None:
+            columns["macro_mask"] = batch.macro_mask
+        if batch.delay_mask is not None:
+            columns["delay_mask"] = batch.delay_mask
+        if not offset:
+            for key in self.rows.keys() - columns.keys():
+                del self.rows[key]
+                self.data.pop(key, None)
+            for key, src in columns.items():
+                shape = (self.steps * self.lanes, *src.shape[1:])
+                if key not in self.rows or self.rows[key].shape != shape:
+                    self.rows[key] = src.new_empty(shape)
+                    self.data.pop(key, None)
+        group = slice(offset, offset + len(forced))
+        # 统一为字节视图，使混合类型的连续列只需一次 CUDA kernel。
+        torch._foreach_copy_(
+            [self.rows[key][group].view(torch.uint8) for key in columns],
+            [src.contiguous().view(torch.uint8) for src in columns.values()],
+        )
+        return self.rows["state"][group]
+
+    def assemble(self, destinations: list[int]) -> None:
+        """每个时间和物理槽位恰好出现一次，无需初始化或逐分片写入。"""
+        index = torch.tensor(destinations, dtype=torch.long, pin_memory=self.inputs.is_cuda)
+        index = index.to(self.inputs.device, non_blocking=True)
+        columns = self.rows.copy()
+        actions = columns.pop("actions")
+        columns["macro"], columns["delay"] = actions.unbind(1)
+        for key, rows in columns.items():
+            target = self.data.get(key)
+            if target is None:
+                target = self.data[key] = rows.new_empty((self.steps, self.lanes, *rows.shape[1:]))
+            target.flatten(0, 1).index_copy_(0, index, rows)
+
+
 @dataclass
 class _CriticRollout:
     """保存逻辑列序下需要额外估值的观测，以及块首的独立循环记忆。"""
@@ -136,7 +246,7 @@ class RolloutCollector:
         lane_order: Sequence[int] | None = None,
         rebalance: Callable[[dict[int, str]], dict[int, int]] | None = None,
     ):
-        """检查分片独占工作进程及客户端布局与循环约定。gamma 是逐帧折扣，micro_batch 限制单次推理行数。"""
+        """检查分片独占工作进程及客户端布局与循环约定。gamma 是逐帧折扣，micro_batch 决定采样噪声及同步推理的分块。"""
         if (
             not shards
             or any(not s.observations for s in shards)
@@ -184,7 +294,7 @@ class RolloutCollector:
         self._staging = Staging(self.hidden.device, size)
         self._readers: ReadyWorkers[_WorkerReply] | None = None
         self._noise: tuple[Tensor, Tensor] | None = None
-        self._physical: _RolloutStorage | None = None
+        self._physical: _ReadyStorage | None = None
         self._closed = False
 
         self.pending_reset = torch.zeros(
@@ -220,7 +330,7 @@ class RolloutCollector:
     ) -> Tensor:
         """只对截断末帧和采集块末尾仍存活的环境补算估值。"""
         device = state.device
-        staged = self._staging.stage(observations, include_masks=False)
+        staged = self._staging.borrow(observations, include_masks=False)
         encoder = self.model.encoder if encoder is None else encoder
         x, _ = encoder(
             staged.dense,
@@ -308,18 +418,20 @@ class RolloutCollector:
             if mask_layout is not None and layout != mask_layout:
                 raise ValueError("Action mask layout changed during rollout")
             mask_layout = layout
-            batch = self._staging.stage(obs)
+            batch = self._staging.borrow(obs)
             indices = torch.tensor(active, device=device) if len(active) < size else None
 
-            def full(x: Tensor, fill: int = 0) -> Tensor:
+            def full(x: Tensor, fill: int = 0, *, lanes: Tensor | None = indices) -> Tensor:
                 """仅为已退出的分支补齐矩形批次，保持原始环境列号。"""
-                if indices is None:
+                if lanes is None:
                     return x
-                return x.new_full((size, *x.shape[1:]), fill).index_copy_(0, indices, x)
+                return x.new_full((size, *x.shape[1:]), fill).index_copy_(0, lanes, x)
 
-            def add(key: str, x: Tensor, fill: int = 0) -> None:
+            def add(
+                key: str, x: Tensor, fill: int = 0, *, step: int = t, lanes: Tensor | None = indices
+            ) -> None:
                 """将当前时间步的数据按原始环境列号写入批次。"""
-                storage.write(key, t, x, slice(None) if indices is None else indices, fill=fill)
+                storage.write(key, step, x, slice(None) if lanes is None else lanes, fill=fill)
 
             reset = self.pending_reset if indices is None else self.pending_reset[indices]
             flags = torch.tensor(
@@ -367,7 +479,9 @@ class RolloutCollector:
             state = outputs.pop("state")
             for name, x in outputs.items():
                 add(name, x)
-            actions = torch.stack((outputs["macro"], outputs["delay"]), -1).tolist()
+            actions = self._ready_actor.read_actions(
+                torch.stack((outputs["macro"], outputs["delay"]), -1)
+            )
             requests: dict[int, list[tuple[int, int, int]]] = {}
             for lane, (macro, bucket) in zip(active, actions):
                 shard, env_id = routes[lane]
@@ -534,9 +648,7 @@ class RolloutCollector:
     ) -> TransitionBatch:
         """每批推进所有已就绪分片，再按原有环境列序拼接独立轨迹。"""
         initial = self.hidden
-        device = initial.device
         size = len(initial)
-        pin = device.type == "cuda"
         stats = _RolloutStats([0.0] * len(self.shards))
         ranges: list[range] = []
         histories: list[_ShardHistory] = []
@@ -550,8 +662,9 @@ class RolloutCollector:
         macro_noise, delay_noise = self._sampling_noise(steps, initial)
         storage = self._physical
         if storage is None or storage.steps != steps:
-            storage = _RolloutStorage(steps, size)
+            storage = _ReadyStorage(steps, size, initial)
         self._physical = None
+        destinations: list[int] = []
         ready = list(range(len(self.shards)))
         remaining = len(ready) * steps
         # 每次换位只影响下一步，已经写入的轨迹沿用当时的物理列号。
@@ -565,65 +678,33 @@ class RolloutCollector:
                     o for index in ready for o in self.shards[index].observations.values()
                 ]
                 layout = (len(observations[0].macro_mask), len(observations[0].delay_mask))
-                if mask_layout is None:
-                    for key, width in zip(("macro_mask", "delay_mask"), layout):
-                        if key in storage.data and storage.data[key].size(-1) != width:
-                            del storage.data[key]
                 if mask_layout is not None and layout != mask_layout:
                     raise ValueError("Action mask layout changed during rollout")
                 mask_layout = layout
-                batch = self._staging.stage(observations)
-                positions = torch.tensor(
-                    [
-                        len(histories[i].rows) * size + self._logical_lanes[lane]
-                        for i in ready
-                        for lane in ranges[i]
-                    ],
-                    dtype=torch.long,
-                    pin_memory=pin,
-                ).to(device, non_blocking=True)
-                flags = torch.tensor(
-                    [
-                        [o.forced for o in observations],
-                        [reset for i in ready for reset in histories[i].reset],
-                        [o.round_start for o in observations],
-                    ],
-                    dtype=torch.bool,
-                    pin_memory=pin,
-                ).to(device, non_blocking=True)
-                reset = (
-                    flags[1] | flags[2]
-                    if self.model.encoder.semantics["resetOnRound"]
-                    else flags[1]
+                batch = self._staging.borrow(observations)
+                positions, forced, reset, hidden = storage.prepare(
+                    len(destinations),
+                    observations,
+                    ready,
+                    histories,
+                    ranges,
+                    self._logical_lanes,
+                    self.model.encoder.semantics["resetOnRound"],
                 )
-                forced = flags[0]
-                hidden = torch.cat([histories[i].state for i in ready]).masked_fill(
-                    reset[:, None], 0
-                )
-                parts: list[ActorOutput] = []
                 with self.timer.record():
-                    for start in range(0, len(observations), self.micro_batch):
-                        sl = slice(start, start + self.micro_batch)
-                        parts.append(
-                            self._ready_actor(
-                                ActorInput(
-                                    batch.dense[sl],
-                                    batch.tokens[sl],
-                                    hidden[sl],
-                                    forced[sl],
-                                    macro_noise.index_select(0, positions[sl]),
-                                    delay_noise.index_select(0, positions[sl]),
-                                    batch.macro_mask[sl] if batch.macro_mask is not None else None,
-                                    batch.delay_mask[sl] if batch.delay_mask is not None else None,
-                                )
-                            )
+                    out = self._ready_actor.replay(
+                        ActorInput(
+                            batch.dense,
+                            batch.tokens,
+                            hidden,
+                            forced,
+                            macro_noise.index_select(0, positions),
+                            delay_noise.index_select(0, positions),
+                            batch.macro_mask,
+                            batch.delay_mask,
                         )
-                action_tensor = (
-                    parts[0].actions
-                    if len(parts) == 1
-                    else torch.cat([out.actions for out in parts])
-                )
-                actions = action_tensor.tolist()
+                    )
+                actions = self._ready_actor.read_actions(out.actions)
                 offset = 0
                 for i in ready:
                     end = offset + len(ranges[i])
@@ -634,40 +715,14 @@ class RolloutCollector:
                     self.shards[i].worker.submit(request)
                     readers.submit(i, partial(self._receive, i, request))
                     offset = end
-                # 直接按分片的独立时间写入整批存储。
-                columns = {
-                    "dense": batch.dense,
-                    "tokens": batch.tokens,
-                    "forced": forced,
-                    "reset": reset,
-                    "macro": action_tensor[:, 0],
-                    "delay": action_tensor[:, 1],
-                    "state": parts[0].state
-                    if len(parts) == 1
-                    else torch.cat([out.state for out in parts]),
-                    "log_prob": parts[0].log_prob
-                    if len(parts) == 1
-                    else torch.cat([out.log_prob for out in parts]),
-                }
-                if self.critic_hidden is None:
-                    columns["value"] = (
-                        parts[0].value
-                        if len(parts) == 1
-                        else torch.cat([out.value for out in parts])
-                    )
-                if batch.macro_mask is not None:
-                    columns["macro_mask"] = batch.macro_mask
-                if batch.delay_mask is not None:
-                    columns["delay_mask"] = batch.delay_mask
+                state = storage.record(len(destinations), batch, forced, reset, out)
                 offset = 0
                 for i in ready:
                     end = offset + len(ranges[i])
                     history = histories[i]
-                    history.state = columns["state"][offset:end]
-                    t = len(history.rows)
-                    destinations = slice(ranges[i].start, ranges[i].stop)
-                    for key, values in columns.items():
-                        storage.write(key, t, values[offset:end], destinations)
+                    history.state = state[offset:end]
+                    first = len(history.rows) * size + ranges[i].start
+                    destinations.extend(range(first, first + len(ranges[i])))
                     offset = end
                 for reading in self.timer.poll_ready():
                     self.sink.observe("rollout.cuda_ms", reading)
@@ -708,11 +763,12 @@ class RolloutCollector:
                         resetting += 1
             ready.sort()
 
+        storage.assemble(destinations)
         return self._assemble_ready(storage, histories, orders, initial, stats, started)
 
     def _assemble_ready(
         self,
-        storage: _RolloutStorage,
+        storage: _ReadyStorage,
         histories: list[_ShardHistory],
         orders: list[tuple[int, ...]],
         initial: Tensor,

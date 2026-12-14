@@ -22,6 +22,7 @@ from .grpo import trainer as grpo
 from .ppo import trainer as ppo
 from .recipes import Recipe
 from .run import TrainingRun
+from .throttle import apply_threads
 
 WORKER_SCRIPT = Path(__file__).with_name("worker_cli.ts")
 
@@ -146,9 +147,13 @@ def online_curriculum(
     return BalancedCurriculum(recipe, rows, characters, block_counts, pool_sha=pool_sha), args
 
 
-def train_online(run: TrainingRun, creationflags: int) -> Policy:
+def train_online(
+    run: TrainingRun, creationflags: int, *, threads_configured: bool = False
+) -> Policy:
     """PPO 保留未结束对局和记忆，GRPO 每批按组复用同一配置。"""
     r = run.recipe
+    if not threads_configured:
+        apply_threads(run.device, r.workers)
     count = r.workers * r.envsPerWorker
     if r.algorithm == "grpo" and count % r.groupSize:
         raise ValueError("workers * envsPerWorker must be divisible by groupSize")

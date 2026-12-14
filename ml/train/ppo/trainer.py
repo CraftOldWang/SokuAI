@@ -79,10 +79,10 @@ def _lanes(batch: TransitionBatch, index: Tensor) -> ObjectiveBatch:
 
 @torch.no_grad()
 def _diagnostics(
-    model: Policy, batch: TransitionBatch, returns: Tensor, clip: float
+    model: Policy, batch: TransitionBatch, returns: Tensor, clip: float, reset_cpu: Tensor
 ) -> dict[str, float]:
     """用最终策略重放已选动作，用采集时的估值衡量回报解释方差。"""
-    features, _ = unroll(model, batch, batch.hidden)
+    features, _ = unroll(model, batch, batch.hidden, reset_cpu=reset_cpu)
     output = model.heads(
         features.flatten(0, 1),
         batch.hidden,
@@ -94,12 +94,13 @@ def _diagnostics(
     log_ratio = (logp - batch.log_prob).clamp(-20, 20)
     change = log_ratio.expm1()
     residual_variance = (returns - batch.value).var(correction=0)
-    return {
-        "approx_kl": float((change - log_ratio).mean()),
-        "clip_fraction": float((change.abs() > clip).float().mean()),
-        "explained_variance": float(1 - residual_variance / (returns.var(correction=0) + 1e-8)),
-        "residual_variance": float(residual_variance),
+    metrics = {
+        "approx_kl": (change - log_ratio).mean(),
+        "clip_fraction": (change.abs() > clip).float().mean(),
+        "explained_variance": 1 - residual_variance / (returns.var(correction=0) + 1e-8),
+        "residual_variance": residual_variance,
     }
+    return dict(zip(metrics, torch.stack(list(metrics.values())).tolist(), strict=True))
 
 
 def optimize(
@@ -113,20 +114,24 @@ def optimize(
     if update_started is None:
         update_started = perf_counter() - batch.metrics.get("rollout_ms", 0.0) / 1000
     r = run.recipe
+    # 参考策略、小批次和最终诊断共用一次回传的重置标记。
+    reset_cpu = batch.reset.cpu()
     advantage, returns = gae(batch, r.gaeLambda, r.gaeMode)
     adv_stats = torch.std_mean(advantage, correction=0)
-    reference = reference_probs(run, batch)
+    reference = reference_probs(run, batch, reset_cpu=reset_cpu)
     steps, envs = advantage.shape
     width = max(1, r.minibatchSize // steps)
 
     def batches() -> Iterator[tuple[int, dict[str, Tensor]]]:
         """按本轮排列逐批计算损失，尾批按实际列数计权。"""
-        order = torch.randperm(envs) if width < envs else None
+        order = torch.randperm(envs, device="cpu") if width < envs else None
+        indices = order.to(advantage.device, non_blocking=True) if order is not None else None
+        resets = reset_cpu.index_select(1, order) if order is not None else reset_cpu
         for start in range(0, envs, width):
             part: TransitionBatch | ObjectiveBatch = batch
             adv, targets, ref = advantage, returns, reference
-            if order is not None:
-                index = order[start : start + width].to(advantage.device)
+            if indices is not None:
+                index = indices[start : start + width]
                 part = _lanes(batch, index)
                 adv = advantage.index_select(1, index)
                 targets = returns.index_select(1, index)
@@ -147,6 +152,7 @@ def optimize(
                 entropy_coef=r.entropyCoef,
                 kl_coef=r.klCoef,
                 diagnostics=False,
+                reset_cpu=resets[:, start : start + width],
             )
             if run.demo_sampler is not None and r.demoCoef > 0:
                 demo = demo_objective(
@@ -164,7 +170,7 @@ def optimize(
         epochs=r.epochs if epochs is None else epochs,
         rollout=batch.metrics,
         update_started=update_started,
-        evaluate=lambda: _diagnostics(run.model, batch, returns, r.clip),
+        evaluate=lambda: _diagnostics(run.model, batch, returns, r.clip, reset_cpu),
     )
 
 

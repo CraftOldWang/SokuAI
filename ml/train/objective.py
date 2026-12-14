@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 from torch.nn.functional import cross_entropy
+from torch.nn.utils.rnn import PackedSequence
 
 from contracts import load_action_contract
-from ml.datasets.demo_windows import DemoBatch, attack_targets
+from ml.datasets.demo_windows import DemoBatch, SampledDemoBatch, attack_targets
 from ml.networks import Policy
-from ml.networks.encoder import sequence_segments
+from ml.networks.encoder import SequenceSegment, _gru_precision, sequence_segments
 from ml.networks.policy import DELAYS, MACROS, JointLogProbs
 from ml.rollout import TransitionBatch
 from ml.train.run import TrainingRun
@@ -42,11 +43,70 @@ class ObjectiveBatch:
     forced: Tensor
 
 
+def _segments(
+    reset: Tensor, skip: Tensor | None, reset_cpu: Tensor | None
+) -> tuple[SequenceSegment, ...]:
+    """Find cuts on the host, keeping reset masks and forced-step indices on device."""
+    if reset_cpu is None:
+        reset_cpu = reset.cpu()
+    segments = sequence_segments(reset_cpu, skip)
+    if reset.device == reset_cpu.device:
+        return segments
+    return tuple(replace(s, reset=reset[s.start, :, None]) for s in segments)
+
+
 def unroll(
-    model: Policy, batch: TransitionBatch | ObjectiveBatch, hidden: Tensor
+    model: Policy,
+    batch: TransitionBatch | ObjectiveBatch,
+    hidden: Tensor,
+    *,
+    reset_cpu: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """块内梯度贯穿连续决策，遇到终局后的首步或指定回合边界时清零。"""
-    return model.encoder.sequence(batch.dense, batch.tokens, hidden, batch.reset, batch.forced)
+    skip = None if model.encoder.semantics["observeForcedSpan"] else batch.forced
+    return model.encoder.sequence(
+        batch.dense,
+        batch.tokens,
+        hidden,
+        batch.reset,
+        batch.forced,
+        segments=_segments(batch.reset, skip, reset_cpu),
+    )
+
+
+def _demo_features(model: Policy, batch: SampledDemoBatch) -> tuple[Tensor, Tensor]:
+    """Project valid prefixes directly in packed order, including differentiable burn-in."""
+    encoder = model.encoder
+    inputs = encoder.project(
+        batch.dense.flatten(0, 1).index_select(0, batch.packed_rows),
+        batch.tokens.flatten(0, 1).index_select(0, batch.packed_rows),
+    )
+    with _gru_precision(inputs.is_cuda):
+        output, state = encoder.gru(PackedSequence(inputs, batch.batch_sizes))
+    features = encoder.out_ln(output.data.index_select(0, batch.supervised_positions))
+    return features, state.squeeze(0)
+
+
+def _demo_rows(batch: DemoBatch) -> tuple[Tensor, Tensor, Tensor]:
+    """Validate targets for standalone batches without sampler metadata."""
+    macro = batch.macro.flatten().long()
+    delay = batch.delay.flatten().long()
+    macro_target = macro.clamp(0, MACROS - 1)
+    delay_target = delay.clamp(0, DELAYS - 1)
+    macro_mask = batch.macro_mask.flatten(0, 1).bool()
+    chosen_delay = batch.delay_mask.flatten(0, 1).gather(1, macro_target[:, None])
+    legal_delays = (chosen_delay & (1 << torch.arange(DELAYS, device=delay.device))) != 0
+    supervised = (
+        (batch.supervise_mask.flatten() > 0)
+        & (macro == macro_target)
+        & (delay == delay_target)
+        & macro_mask.gather(1, macro_target[:, None]).squeeze(1)
+        & legal_delays.gather(1, delay_target[:, None]).squeeze(1)
+    )
+    rows = supervised.nonzero().flatten()
+    macro_rows = (macro_mask.sum(1)[rows] > 1).nonzero().flatten()
+    cancel = (batch.is_cancel_context.flatten() > 0) & (legal_delays.sum(1) > 1)
+    return rows, macro_rows, cancel[rows].nonzero().flatten()
 
 
 def demo_objective(
@@ -56,41 +116,30 @@ def demo_objective(
     macro_class_weights: DemoMacroClassWeights | None = None,
 ) -> dict[str, Tensor]:
     """Unroll actor memory through the demo and score the eligible decisions."""
-    hidden = model.encoder.initial(batch.dense.size(0))
-    reset = torch.zeros_like(batch.supervise_mask.T, dtype=torch.bool)
-    features, state = model.encoder.sequence(
-        batch.dense.transpose(0, 1), batch.tokens.transpose(0, 1), hidden, reset
-    )
-    macro = batch.macro.flatten().long()
-    delay = batch.delay.flatten().long()
-    macro_target = macro.clamp(0, MACROS - 1)
-    delay_target = delay.clamp(0, DELAYS - 1)
-    macro_mask = batch.macro_mask.flatten(0, 1).bool()
-    delay_mask = batch.delay_mask.flatten(0, 1)
-    chosen_delay = delay_mask.gather(1, macro_target[:, None])
-    delay_bits = 1 << torch.arange(DELAYS, device=delay.device)
-    legal_delays = (chosen_delay & delay_bits) != 0
-    supervised = (
-        (batch.supervise_mask.flatten() > 0)
-        & (macro == macro_target)
-        & (delay == delay_target)
-        & macro_mask.gather(1, macro_target[:, None]).squeeze(1)
-        & legal_delays.gather(1, delay_target[:, None]).squeeze(1)
-    )
-    legal_count = macro_mask.sum(1)
-    macro_rows = supervised & (legal_count > 1)
-    delay_rows = supervised & (batch.is_cancel_context.flatten() > 0) & (legal_delays.sum(1) > 1)
-    out = model.heads(
-        features.transpose(0, 1).flatten(0, 1),
-        state,
-        macro_target,
-        macro_mask,
-        delay_mask,
-        critic=False,
-    )
-    macro_logits = out.macro_logits[macro_rows]
-    macro_labels = macro[macro_rows]
-    macro_count, delay_count = macro_rows.sum(), delay_rows.sum()
+    if isinstance(batch, SampledDemoBatch):
+        features, state = _demo_features(model, batch)
+        rows, macro_rows, delay_rows = batch.supervised_rows, batch.macro_rows, batch.delay_rows
+    else:
+        rows, macro_rows, delay_rows = _demo_rows(batch)
+        hidden = model.encoder.initial(batch.dense.size(0))
+        reset = torch.zeros_like(batch.supervise_mask.T, dtype=torch.bool)
+        sequence, state = model.encoder.sequence(
+            batch.dense.transpose(0, 1),
+            batch.tokens.transpose(0, 1),
+            hidden,
+            reset,
+            segments=(SequenceSegment(0, len(reset), reset[0, :, None], None, None),),
+        )
+        features = sequence.transpose(0, 1).flatten(0, 1).index_select(0, rows)
+    macro = batch.macro.flatten().index_select(0, rows).long()
+    delay = batch.delay.flatten().index_select(0, rows).long()
+    macro_mask = batch.macro_mask.flatten(0, 1).index_select(0, rows).bool()
+    delay_mask = batch.delay_mask.flatten(0, 1).index_select(0, rows)
+    out = model.heads(features, state, macro, macro_mask, delay_mask, critic=False)
+    macro_logits = out.macro_logits.index_select(0, macro_rows)
+    macro_labels = macro.index_select(0, macro_rows)
+    macro_count = macro_rows.new_full((), macro_rows.numel())
+    delay_count = delay_rows.new_full((), delay_rows.numel())
     wait = macro_labels == _WAIT
     attack = attack_targets(macro_labels)
     classes = macro_class_weights
@@ -101,13 +150,20 @@ def demo_objective(
         attack_share = attack.sum() / denom
     else:
         # Legal WAIT plus exactly one other macro, regardless of available delays.
-        cycle_only = (macro_mask[:, _CYCLE_HAND] & (legal_count == 2))[macro_rows]
+        cycle_only = (macro_mask[:, _CYCLE_HAND] & (macro_mask.sum(1) == 2)).index_select(
+            0, macro_rows
+        )
         weights = torch.full_like(macro_labels, classes.movement, dtype=torch.float32)
         weights = torch.where(attack, classes.attack_cancel, weights)
         weights = torch.where(wait, classes.wait_other, weights)
         weights = torch.where(wait & cycle_only, classes.wait_cycle_only, weights)
         if batch.finisher_mask is not None:
-            finisher = batch.finisher_mask.flatten()[macro_rows].bool()
+            finisher = (
+                batch.finisher_mask.flatten()
+                .index_select(0, rows)
+                .index_select(0, macro_rows)
+                .bool()
+            )
             weights = torch.where(attack & finisher, classes.finisher, weights)
         total = weights.sum()
         denom = torch.where(total > 0, total, 1.0)
@@ -116,7 +172,9 @@ def demo_objective(
         wait_share = (weights * wait).sum() / denom
         attack_share = (weights * attack).sum() / denom
     delay_ce = cross_entropy(
-        out.delay_logits[delay_rows], delay[delay_rows], reduction="sum"
+        out.delay_logits.index_select(0, delay_rows),
+        delay.index_select(0, delay_rows),
+        reduction="sum",
     ) / delay_count.clamp_min(1)
     macro_acc = (macro_logits.argmax(-1) == macro_labels).sum() / macro_count.clamp_min(1)
     return {
@@ -132,7 +190,9 @@ def demo_objective(
 
 
 @torch.no_grad()
-def reference_probs(run: TrainingRun, batch: TransitionBatch) -> JointLogProbs | None:
+def reference_probs(
+    run: TrainingRun, batch: TransitionBatch, *, reset_cpu: Tensor | None = None
+) -> JointLogProbs | None:
     """冻结策略独立推进记忆，每批只缓存一次所有宏和延迟的对数概率。"""
     anchor = run.anchor
     if anchor is None:
@@ -140,7 +200,7 @@ def reference_probs(run: TrainingRun, batch: TransitionBatch) -> JointLogProbs |
     hidden = run.anchor_hidden
     if hidden is None or run.recipe.algorithm == "grpo":
         hidden = anchor.encoder.initial(batch.reward.size(1))
-    features, state = unroll(anchor, batch, hidden)
+    features, state = unroll(anchor, batch, hidden, reset_cpu=reset_cpu)
     if run.recipe.algorithm == "ppo":
         done = batch.terminated[-1] | batch.truncated[-1]
         run.anchor_hidden = state.masked_fill(done[:, None], 0)
@@ -161,6 +221,7 @@ def clipped_objective(
     entropy_coef: float = 0,
     kl_coef: float = 0,
     diagnostics: bool = True,
+    reset_cpu: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """对有效决策计算联合熵和正向 KL；PPO 记录归一化前的优势统计。"""
 
@@ -169,13 +230,8 @@ def clipped_objective(
         return x.mean() if weights is None else (x * weights).sum() / weights.sum().clamp_min(1e-12)
 
     critic_encoder = model.critic_encoder if returns is not None else None
-    segments = None
     observes_forced = model.encoder.semantics["observeForcedSpan"]
-    if (
-        critic_encoder is not None
-        and observes_forced == critic_encoder.semantics["observeForcedSpan"]
-    ):
-        segments = sequence_segments(batch.reset, None if observes_forced else batch.forced)
+    segments = _segments(batch.reset, None if observes_forced else batch.forced, reset_cpu)
     actor_features, _ = model.encoder.sequence(
         batch.dense, batch.tokens, batch.hidden, batch.reset, batch.forced, segments=segments
     )
@@ -194,6 +250,10 @@ def clipped_objective(
         if critic_encoder is not None:
             if batch.critic_hidden is None:
                 raise ValueError("Separate critic requires initial critic_hidden")
+            if observes_forced != critic_encoder.semantics["observeForcedSpan"]:
+                segments = _segments(
+                    batch.reset, batch.forced if observes_forced else None, reset_cpu
+                )
             critic_features, _ = critic_encoder.sequence(
                 batch.dense,
                 batch.tokens,

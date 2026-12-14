@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
@@ -13,6 +14,7 @@ from typing import Any, NamedTuple, NotRequired, TypedDict
 
 import torch
 from torch import Tensor
+from torch.nn.utils.rnn import pack_padded_sequence
 
 from contracts import action_fingerprint, load_action_contract
 from ml.networks import create_layout
@@ -45,6 +47,47 @@ class DemoBatch:
     finisher_mask: Tensor | None = None
 
 
+@dataclass(kw_only=True)
+class SampledDemoBatch(DemoBatch):
+    """Packed input order and the inverse map back to batch-first supervision."""
+
+    packed_rows: Tensor
+    batch_sizes: Tensor  # PackedSequence requires CPU int64.
+    supervised_positions: Tensor
+    supervised_rows: Tensor
+    macro_rows: Tensor  # Both CE indices are relative to supervised_rows.
+    delay_rows: Tensor
+
+
+def _cache_columns(data: DemoBatch, device: torch.device) -> DemoBatch:
+    """Keep compact dtypes and leave at least 75% of available memory for training."""
+    if device.type != "cuda":
+        return data
+    # Set TH123_DEMO_CACHE_MIB=0 to opt out, e.g. on a shared GPU.
+    limit = int(os.environ.get("TH123_DEMO_CACHE_MIB", "512")) * 1024**2
+    columns = (
+        data.dense,
+        data.tokens,
+        data.macro,
+        data.delay,
+        data.macro_mask,
+        data.delay_mask,
+        data.is_cancel_context,
+        data.supervise_mask,
+    )
+    size = sum(column.nbytes for column in columns)
+    if size > limit:
+        return data
+    free, total = torch.cuda.mem_get_info(device)
+    budget = total * torch.cuda.get_per_process_memory_fraction(device.index)
+    if size * 4 > min(free, budget - torch.cuda.memory_reserved(device)):
+        return data
+    try:
+        return DemoBatch(*(column.to(device) for column in columns))
+    except torch.cuda.OutOfMemoryError:
+        return data
+
+
 class DemoSamplerState(TypedDict):
     dataset_sha: str
     batch_size: int
@@ -70,7 +113,7 @@ def _load_chunks(
     supervise = data.supervise_mask
     attacks = attack_targets(data.macro) & supervise.bool()
     for window in windows:
-        if not isinstance(window, dict):
+        if not isinstance(window, dict) or not window:
             raise ValueError("Invalid demo window")
         start, length, pools = (window.get(key) for key in ("start", "length", "pools"))
         if (
@@ -181,6 +224,8 @@ class DemoSampler:
         )
         raw_windows = (path / "windows.json").read_bytes()
         self._dataset_sha = sha256(raw_meta + raw_windows).hexdigest()
+        self._macro_choices = torch.zeros(rows, dtype=torch.bool)
+        self._delay_choices = torch.zeros(rows, dtype=torch.bool)
         self._validate_targets()
         self._chunks = _load_chunks(
             json.loads(raw_windows), self._columns, chunk_length, burn_in_steps
@@ -205,6 +250,8 @@ class DemoSampler:
         self._weights = {pool: weight / scale for pool, weight in enabled.items()}
         self._pools = tuple(self._weights)
         self._pool_weights = tuple(self._weights.values())
+        self._supervise = self._columns.supervise_mask
+        self._columns = _cache_columns(self._columns, device)
 
     def _validate_targets(self) -> None:
         """Scan compact label columns with bounded temporary memory."""
@@ -220,11 +267,15 @@ class DemoSampler:
             if ((macro >= MACROS) | (delay >= DELAYS)).any():
                 raise ValueError("Demo target outside action contract")
             legal_macro = data.macro_mask[rows, macro] > 0
-            legal_delay = (data.delay_mask[rows, macro] & (1 << delay)) > 0
+            bits = data.delay_mask[rows, macro].long() & ((1 << DELAYS) - 1)
+            legal_delay = (bits & (1 << delay)) > 0
             if (~(legal_macro & legal_delay)).any():
                 raise ValueError("Illegal supervised demo target")
+            self._macro_choices[rows] = data.macro_mask[rows].bool().sum(1) > 1
+            multiple_delays = (bits & (bits - 1)) != 0
+            self._delay_choices[rows] = data.is_cancel_context[rows].bool() & multiple_delays
 
-    def sample(self) -> DemoBatch:
+    def sample(self) -> SampledDemoBatch:
         """Draw with replacement and zero-pad the tail of every short chunk."""
         pools = self._rng.choices(self._pools, self._pool_weights, k=self.batch_size)
         chunks = [self._rng.choice(self._chunks[pool]) for pool in pools]
@@ -232,17 +283,51 @@ class DemoSampler:
         context, starts, ends, finishers = torch.tensor(chunks).T
         indices = context[:, None] + torch.arange(length)
         padding = indices >= ends[:, None]
-        indices.masked_fill_(padding, 0)
+        indices.masked_fill_(padding, -1)
         supervised = (indices >= starts[:, None]) & ~padding
-        supervised &= self._columns.supervise_mask[indices].bool()
+        supervised &= self._supervise[indices].bool()
         finisher = supervised & (indices == finishers[:, None])
+
+        # Pack integer row numbers on CPU. This avoids sorting/scattering wide
+        # projections on the GPU or unpacking the GRU output into padded lanes.
+        flat = torch.arange(indices.numel()).view_as(indices)
+        packed = pack_padded_sequence(flat, ends - context, batch_first=True, enforce_sorted=False)
+        inverse = torch.empty(indices.numel(), dtype=torch.long)
+        inverse[packed.data] = torch.arange(len(packed.data))
+        rows = supervised.flatten().nonzero().flatten()
+        targets = indices.flatten()[rows]
+        macro_rows = self._macro_choices[targets].nonzero().flatten()
+        delay_rows = self._delay_choices[targets].nonzero().flatten()
+
+        data = self._columns
+        # A single asynchronous upload for all row indices and both masks.
+        metadata = (
+            packed.data,
+            inverse[rows],
+            rows,
+            macro_rows,
+            delay_rows,
+            supervised.flatten(),
+            finisher.flatten(),
+            indices.flatten() if data.dense.is_cuda else indices.new_empty(0),
+        )
+        uploaded = torch.cat(metadata).to(self.device, non_blocking=True)
+        packed_rows, positions, rows, macro_rows, delay_rows, supervised, finisher, gather = (
+            torch.split_with_sizes(uploaded, [len(t) for t in metadata])
+        )
+        if data.dense.is_cuda:
+            indices = gather.view_as(indices)
+            padding = indices < 0
 
         def pack(column: Tensor, dtype: torch.dtype | None = None) -> Tensor:
             mask = padding if column.ndim == 1 else padding[..., None]
-            return column[indices].masked_fill_(mask, 0).to(self.device, dtype or column.dtype)
+            return (
+                column[indices]
+                .masked_fill_(mask, 0)
+                .to(self.device, dtype or column.dtype, non_blocking=True)
+            )
 
-        data = self._columns
-        return DemoBatch(
+        return SampledDemoBatch(
             pack(data.dense),
             pack(data.tokens, torch.long),
             pack(data.macro, torch.long),
@@ -250,8 +335,14 @@ class DemoSampler:
             pack(data.macro_mask),
             pack(data.delay_mask),
             pack(data.is_cancel_context, torch.bool),
-            supervised.to(self.device),
-            finisher.to(self.device),
+            supervised.view_as(indices).bool(),
+            finisher.view_as(indices).bool(),
+            packed_rows=packed_rows,
+            batch_sizes=packed.batch_sizes,
+            supervised_positions=positions,
+            supervised_rows=rows,
+            macro_rows=macro_rows,
+            delay_rows=delay_rows,
         )
 
     def state_dict(self) -> DemoSamplerState:

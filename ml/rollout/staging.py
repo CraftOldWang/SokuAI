@@ -27,25 +27,69 @@ class Staged:
 type _Widths = tuple[int, int, int, int]
 
 
+class _HostViews:
+    """同一块缓冲区按实际行数划分，复用写入用的 NumPy 视图。"""
+
+    def __init__(self, data: Tensor, batch: Staged):
+        self.data = data
+        self.batch = batch
+        self.dense = batch.dense.numpy()
+        self.tokens = batch.tokens.numpy()
+        self.macros = batch.macro_mask.numpy() if batch.macro_mask is not None else None
+        self.delays = batch.delay_mask.numpy() if batch.delay_mask is not None else None
+        self.device_view: tuple[Tensor, Staged] | None = None
+
+
 class _HostBatch:
-    """准备到设备的数据。事件完成前，复制流仍拥有这块锁页内存。"""
+    """按列类型打包实际行，事件完成前复制流独占整块锁页内存。"""
 
     def __init__(self, width: _Widths, capacity: int, *, pin: bool):
         self.capacity = capacity
-        self.buffers = tuple(
-            None
-            if i >= 2 and not columns
-            else torch.empty((capacity, columns), dtype=dtype, pin_memory=pin)
-            for i, (columns, dtype) in enumerate(
-                zip(width, (torch.float32, torch.long, torch.bool, torch.long))
-            )
-        )
-        self.arrays = tuple(b.numpy() if b is not None else None for b in self.buffers)
+        self.width = width
+        d, t, m, a = width
+        self.row_bytes = 8 * (t + a) + 4 * d + m
+        self.buffer = torch.empty(capacity * self.row_bytes, dtype=torch.uint8, pin_memory=pin)
+        self._device_buffer: Tensor | None = None
+        self._stream: torch.cuda.Stream | None = None
+        self._views: dict[int, _HostViews] = {}
         self.event = torch.cuda.Event() if pin else None  # type: ignore[no-untyped-call]
 
-    def load(self, observations: Sequence[Observation], device: torch.device) -> Staged:
-        dense, tokens, macros, delays = self.arrays
-        assert dense is not None and tokens is not None
+    def _unpack(self, data: Tensor, count: int) -> Staged:
+        # 先放两个 int64 列组，保证任意行数下起始地址都自然对齐。
+        d, t, m, a = self.width
+        tokens_end = count * t * 8
+        delays_end = tokens_end + count * a * 8
+        dense_end = delays_end + count * d * 4
+        return Staged(
+            data[delays_end:dense_end].view(torch.float32).view(count, d),
+            data[:tokens_end].view(torch.long).view(count, t),
+            data[dense_end:].view(torch.bool).view(count, m) if m else None,
+            data[tokens_end:delays_end].view(torch.long).view(count, a) if a else None,
+        )
+
+    def _borrow(self, host: _HostViews, stream: torch.cuda.Stream) -> Staged:
+        if self._device_buffer is None:
+            self._device_buffer = torch.empty_like(self.buffer, device=stream.device)
+        elif self._stream is not None and self._stream != stream:
+            stream.wait_stream(self._stream)
+            self._device_buffer.record_stream(stream)
+        self._stream = stream
+        if host.device_view is None:
+            data = self._device_buffer[: len(host.data)]
+            host.device_view = data, self._unpack(data, len(host.batch.dense))
+        data, batch = host.device_view
+        data.copy_(host.data, non_blocking=True)
+        return batch
+
+    def load(
+        self, observations: Sequence[Observation], device: torch.device, *, borrow: bool
+    ) -> Staged:
+        count = len(observations)
+        host = self._views.get(count)
+        if host is None:
+            data = self.buffer[: count * self.row_bytes]
+            host = self._views[count] = _HostViews(data, self._unpack(data, count))
+        dense, tokens, macros, delays = host.dense, host.tokens, host.macros, host.delays
         for i, o in enumerate(observations):
             n = len(o.dense)
             dense[i, :n] = _field(o.dense)
@@ -55,18 +99,17 @@ class _HostBatch:
                 macros[i] = _field(o.macro_mask)
             if delays is not None:
                 delays[i] = _field(o.delay_mask)
-        # The event also protects the slot if a later copy fails.
+        if self.event is None:
+            return host.batch if device.type == "cpu" else self._unpack(host.data.to(device), count)
+        stream = torch.cuda.current_stream(device)
         try:
-            results = [
-                b[: len(observations)].to(device, non_blocking=True) if b is not None else None
-                for b in self.buffers
-            ]
+            if borrow:
+                return self._borrow(host, stream)
+            # 设备结果可能被轨迹长期持有。只传有效前缀，所有列共用一次分配和传输。
+            result = host.data.to(device, non_blocking=True)
         finally:
-            if self.event is not None:
-                self.event.record(torch.cuda.current_stream(device))
-        d, t, m, a = results
-        assert d is not None and t is not None
-        return Staged(d, t, m, a)
+            self.event.record(stream)
+        return self._unpack(result, count)
 
 
 def _field[T: (int, float)](
@@ -84,6 +127,16 @@ class Staging:
         self._slots: dict[_Widths, list[_HostBatch]] = {}
 
     def stage(self, observations: Sequence[Observation], *, include_masks: bool = True) -> Staged:
+        """返回可跨批次保存的观测。"""
+        return self._stage(observations, include_masks=include_masks, borrow=False)
+
+    def borrow(self, observations: Sequence[Observation], *, include_masks: bool = True) -> Staged:
+        """复用设备缓冲区，调用方须在下次暂存前把读取操作提交到当前流。"""
+        return self._stage(observations, include_masks=include_masks, borrow=True)
+
+    def _stage(
+        self, observations: Sequence[Observation], *, include_masks: bool, borrow: bool
+    ) -> Staged:
         if not observations:
             raise ValueError("Missing observations")
         first = observations[0]
@@ -102,15 +155,17 @@ class Staging:
         pin = self.device.type == "cuda"
         if not pin:
             # CPU output aliases its host storage and may outlive the current call.
-            return _HostBatch(widths, len(observations), pin=False).load(observations, self.device)
+            return _HostBatch(widths, len(observations), pin=False).load(
+                observations, self.device, borrow=False
+            )
         slots = self._slots.setdefault(widths, [])
         for slot in slots:
             assert slot.event is not None
             if slot.capacity >= len(observations) and slot.event.query():  # type: ignore[no-untyped-call]
-                return slot.load(observations, self.device)
+                return slot.load(observations, self.device, borrow=borrow)
         slot = _HostBatch(widths, max(len(observations), self.capacity), pin=True)
         slots.append(slot)
-        return slot.load(observations, self.device)
+        return slot.load(observations, self.device, borrow=borrow)
 
     def close(self) -> None:
         """释放缓冲区之前，等待所有仍在读取它们的设备流。"""
