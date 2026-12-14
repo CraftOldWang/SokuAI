@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 from torch import Tensor
-from torch.nn.functional import cross_entropy
+from torch.nn.functional import binary_cross_entropy_with_logits, cross_entropy
 
 from contracts import load_action_contract
 from metrics.cuda_timer import CudaEventTimer
@@ -34,16 +34,24 @@ class _Evaluation:
     macro_prediction: Tensor
     delay_prediction: Tensor
     hidden: Tensor
+    cycle_nll: Tensor
+    cycle_count: Tensor
+    cycle_prediction: Tensor | None
 
-    def losses(self, delay_loss_weight: float) -> dict[str, Tensor]:
+    def losses(self, delay_loss_weight: float, cycle_loss_weight: float = 1.0) -> dict[str, Tensor]:
         """分别归一化宏动作与多选延迟，再合并训练目标。"""
         macro_loss = self.macro_nll / self.macro_weight.clamp_min(1e-30)
         delay_loss = self.delay_nll / self.delay_weight.clamp_min(1e-30)
-        return {
+        losses = {
             "loss": macro_loss + delay_loss_weight * delay_loss,
             "policy_loss": macro_loss,
             "multi_delay_loss": delay_loss,
         }
+        if self.cycle_prediction is not None:
+            cycle_loss = self.cycle_nll / self.cycle_count.clamp_min(1)
+            losses["cycle_loss"] = cycle_loss
+            losses["loss"] = losses["loss"] + cycle_loss_weight * cycle_loss
+        return losses
 
 
 def _evaluate(
@@ -84,6 +92,21 @@ def _evaluate(
         cross_entropy(out.delay_logits[multi], batch.delay[valid][multi], reduction="none")
         * weight[multi]
     ).sum()
+    cycle_nll, cycle_count, cycle_pred = weight.new_zeros(()), weight.new_zeros(()), None
+    if out.cycle_logits is not None:
+        if batch.cycle is None:
+            raise ValueError("Missing cycle labels")
+        allowed = ~out.cycle_logits.isneginf()
+        positive = recipe.cyclePositiveWeight if recipe is not None else 1.0
+        # 只对可按下换牌键的决策做二元监督，禁用帧不充当负样本。
+        cycle_nll = binary_cross_entropy_with_logits(
+            out.cycle_logits[allowed],
+            batch.cycle[valid][allowed].float(),
+            pos_weight=weight.new_tensor(positive),
+            reduction="sum",
+        )
+        cycle_count = allowed.sum()
+        cycle_pred = out.cycle_logits > 0
     return _Evaluation(
         macro_nll,
         weight.sum(),
@@ -92,6 +115,9 @@ def _evaluate(
         out.macro_logits.argmax(-1),
         out.delay_logits.argmax(-1),
         state.detach(),
+        cycle_nll,
+        cycle_count,
+        cycle_pred,
     )
 
 
@@ -109,6 +135,8 @@ def _check_dataset(dataset: BCDataset, recipe: Recipe) -> None:
         raise ValueError("Expected youmu BC macroMode")
     if dataset.basic_hold_cadence != recipe.basicHoldCadence:
         raise ValueError("Dataset basicHoldCadence mismatch")
+    if (dataset.cycle is not None) != recipe.cycleHead:
+        raise ValueError("Dataset cycleHead mismatch")
     if dataset.block_ids is not None and dataset.block_ids != recipe.blockIds:
         raise ValueError("Dataset layout mismatch")
     if not dataset.supervised.any():
@@ -181,6 +209,11 @@ def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
         "attack_predicted",
         "nonzero_tp",
         "nonzero_support",
+        "cycle_nll",
+        "cycle_count",
+        "cycle_tp",
+        "cycle_predicted",
+        "cycle_support",
         "proj_attacks",
         "proj_support",
         "noproj_attacks",
@@ -208,7 +241,19 @@ def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
             predicted.sum(),
             (nonzero & (result.delay_prediction != 0)).sum(),
             nonzero.sum(),
+            result.cycle_nll,
+            result.cycle_count,
         ]
+        if result.cycle_prediction is not None:
+            assert batch.cycle is not None
+            truth = batch.cycle[valid]
+            values += [
+                (result.cycle_prediction & truth).sum(),
+                result.cycle_prediction.sum(),
+                truth.sum(),
+            ]
+        else:
+            values += [result.cycle_count] * 3
         projectiles = _enemy_projectiles(run.model, batch, valid)
         if projectiles is not None:
             values += [
@@ -225,7 +270,7 @@ def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
 
     proj_attack_rate = divide(stats["proj_attacks"], stats["proj_support"])
     noproj_attack_rate = divide(stats["noproj_attacks"], stats["noproj_support"])
-    return {
+    metrics = {
         "val_loss": divide(stats["macro_nll"], stats["macro_weight"])
         + run.recipe.delayLossWeight * divide(stats["delay_nll"], stats["delay_weight"]),
         "val_macro_acc": divide(stats["hits"], stats["count"]),
@@ -243,6 +288,18 @@ def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
         "val_proj_support": stats["proj_support"],
         "val_noproj_support": stats["noproj_support"],
     }
+    if run.recipe.cycleHead:
+        loss = divide(stats["cycle_nll"], stats["cycle_count"])
+        metrics["val_loss"] += run.recipe.cycleLossWeight * loss
+        metrics.update(
+            val_cycle_loss=loss,
+            val_cycle_support=stats["cycle_support"],
+            val_cycle_predicted=stats["cycle_predicted"],
+            val_cycle_eligible=stats["cycle_count"],
+            val_cycle_precision=divide(stats["cycle_tp"], stats["cycle_predicted"]),
+            val_cycle_recall=divide(stats["cycle_tp"], stats["cycle_support"]),
+        )
+    return metrics
 
 
 def _select(run: TrainingRun, validation: dict[str, float]) -> bool:
@@ -311,7 +368,7 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
 
             def objective(batch: BCDataset = batch) -> dict[str, Tensor]:
                 return _evaluate(run.model, batch, recipe=run.recipe).losses(
-                    run.recipe.delayLossWeight
+                    run.recipe.delayLossWeight, run.recipe.cycleLossWeight
                 )
 
             def evaluate(count: int = count) -> dict[str, float]:

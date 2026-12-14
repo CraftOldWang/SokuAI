@@ -28,6 +28,7 @@ interface Split {
   valSets: string[];
 }
 interface BCMeta {
+  cycleHead?: boolean;
   basicHoldCadence?: number;
   macroMode: string;
   blockIds: string[];
@@ -206,6 +207,7 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
   const flags = existsSync(file('flags.u8')) ? column('flags.u8', 1) : null;
   const cancel = flags ? null : column('is_cancel.u8', 1);
   const contract = {
+    ...(meta.cycleHead ? { cycleHead: true } : {}),
     blockIds: layout.blockIds,
     layoutFingerprint: layout.fingerprint,
     actionFingerprint,

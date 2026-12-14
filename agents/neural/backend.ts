@@ -19,6 +19,8 @@ import type { MacroOptions } from './macro-controller.ts';
 /** 宏动作分数和延迟分数，后者可在选定宏编号后按需计算。 */
 export interface InferenceResult {
   macroLogits: ArrayLike<number>;
+  /** 第 m 项是给定主动作 m 的换牌 logit。 */
+  cycleLogits?: ArrayLike<number>;
   delayLogits: ArrayLike<number> | ((macroId: number) => ArrayLike<number>);
 }
 /** 控制器负责决定何时观察，后端负责维护跨帧记忆。 */
@@ -36,6 +38,7 @@ export interface MacroRecipe {
   blockIds: readonly string[];
   layoutFingerprint: string;
   macroMode: 'generic' | 'youmu';
+  cycleHead?: boolean;
   holdCadence?: number;
   basicHoldCadence?: number;
   recurrentSemantics: RecurrentSemantics;
@@ -114,6 +117,7 @@ export class JsMacroBackend implements InferenceBackend {
       layout,
       semantics: recipe.recurrentSemantics,
       macroMode: recipe.macroMode,
+      cycleHead: recipe.cycleHead,
       holdCadence: recipe.holdCadence,
       basicHoldCadence: recipe.basicHoldCadence ?? BASIC_HOLD_CADENCE,
     };
@@ -152,7 +156,9 @@ export class JsMacroBackend implements InferenceBackend {
       for (let i = 0; i < n; i++) flat.set(rows[i], i * width);
       const packed = interleaveRows(flat, n);
       const scratch =
-        weight === 'macro_head.weight' || weight === 'delay_head.2.weight'
+        weight === 'macro_head.weight' ||
+        weight === 'delay_head.2.weight' ||
+        weight === 'cycle_head.weight'
           ? undefined
           : new Float32Array(n);
       return (x: Float32Array) => linearInterleaved(x, packed, b, scratch);
@@ -171,6 +177,7 @@ export class JsMacroBackend implements InferenceBackend {
     const ih = linear('gru.weight_ih_l0', 'gru.bias_ih_l0', e, 3 * h);
     const hh = linear('gru.weight_hh_l0', 'gru.bias_hh_l0', h, 3 * h);
     const macros = layer('macro_head', h, MACRO_COUNT);
+    const cycles = recipe.cycleHead ? layer('cycle_head', h, MACRO_COUNT) : undefined;
     const macroEmbedding = matrix(
       w['macro_emb.weight'],
       MACRO_COUNT,
@@ -207,6 +214,7 @@ export class JsMacroBackend implements InferenceBackend {
       const output = outNorm(hidden);
       return {
         macroLogits: macros(output),
+        ...(cycles ? { cycleLogits: cycles(output) } : {}),
         delayLogits: (id: number) => {
           delayInput.set(output);
           delayInput.set(macroEmbedding[id], h);

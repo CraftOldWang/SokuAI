@@ -102,6 +102,11 @@ def _diagnostics(
         "explained_variance": 1 - residual_variance / (returns.var(correction=0) + 1e-8),
         "residual_variance": residual_variance,
     }
+    if output.cycle_logits is not None:
+        eligible = ~output.cycle_logits.isneginf()
+        metrics["cycle_eligible"] = eligible.sum().float()
+        metrics["cycle_presses"] = (batch.delay >= output.delay_logits.size(-1)).sum().float()
+        metrics["cycle_prob"] = output.cycle_logits.sigmoid().sum() / eligible.sum().clamp_min(1)
     return dict(zip(metrics, torch.stack(list(metrics.values())).tolist(), strict=True))
 
 

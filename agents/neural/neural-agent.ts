@@ -12,6 +12,7 @@ import {
   type MacroAction,
 } from './macro-controller.ts';
 import type { InferenceBackend, InferenceResult } from './backend.ts';
+import { CYCLE_HAND, permitsParallelCycle } from '../../macro/vocabulary.ts';
 
 /** 可分开调节宏和延迟的采样温度，并监听实际选择。 */
 export interface NeuralOptions extends MacroOptions {
@@ -69,8 +70,14 @@ export class NeuralFrameAgent implements FrameAgent {
     if (!decision) return controller.word();
     const { macroMask, delayMask } = decision.masks;
     const temp = this.#options.temperature ?? 0;
-    const { macroLogits, delayLogits } = this.#result!;
-    const macroId = sampleMasked(macroLogits, (i) => !!macroMask[i], temp, this.#random);
+    const { macroLogits, delayLogits, cycleLogits } = this.#result!;
+    const conditional = !!this.#options.cycleHead;
+    const macroId = sampleMasked(
+      macroLogits,
+      (i) => !!macroMask[i] && (!conditional || i !== CYCLE_HAND),
+      temp,
+      this.#random,
+    );
     const bits = delayMask[macroId];
     const delayStart = timer && bits !== 1 ? performance.now() : 0;
     const delayBucket =
@@ -83,7 +90,13 @@ export class NeuralFrameAgent implements FrameAgent {
             this.#random,
           );
     if (timer && bits !== 1) timer.p2NnMs += performance.now() - delayStart;
-    this.#options.onDecision?.(decision, { macroId, delayBucket });
-    return controller.word({ macroId, delayBucket });
+    const cycle =
+      conditional &&
+      !!macroMask[CYCLE_HAND] &&
+      permitsParallelCycle(macroId) &&
+      sampleMasked([0, cycleLogits![macroId]], () => true, temp, this.#random) === 1;
+    const action = cycle ? { macroId, delayBucket, cycle } : { macroId, delayBucket };
+    this.#options.onDecision?.(decision, action);
+    return controller.word(action);
   }
 }

@@ -468,7 +468,7 @@ class RolloutCollector:
                         sample=True,
                         critic=inline_value,
                     )
-                    delay = torch.multinomial(out.delay_logits.softmax(-1), 1).squeeze(1)
+                    delay = torch.multinomial(out.conditional.softmax(-1), 1).squeeze(1)
                     parts.setdefault("macro", []).append(out.macro)
                     parts.setdefault("delay", []).append(delay)
                     predictions.append((out, delay))
@@ -588,10 +588,11 @@ class RolloutCollector:
     def _sampling_noise(self, steps: int, initial: Tensor) -> tuple[Tensor, Tensor]:
         """按原时间和微批次顺序生成 multinomial 单样本使用的指数噪声。"""
         size = len(initial)
+        width = DELAYS if self.model.cycle_head is None else 2 * DELAYS
         if self._noise is None or len(self._noise[0]) != steps:
             self._noise = (
                 initial.new_empty((steps, size, MACROS)),
-                initial.new_empty((steps, size, DELAYS)),
+                initial.new_empty((steps, size, width)),
             )
         macro, delay = self._noise
         for t in range(steps):
@@ -599,7 +600,7 @@ class RolloutCollector:
                 sl = slice(start, start + self.micro_batch)
                 macro[t, sl].exponential_()
                 delay[t, sl].exponential_()
-        return macro.view(-1, MACROS), delay.view(-1, DELAYS)
+        return macro.view(-1, MACROS), delay.view(-1, width)
 
     def _specs_for_slots(self, slots: list[int]) -> dict[int, EpisodeSpec]:
         assert self.refill_slots is not None

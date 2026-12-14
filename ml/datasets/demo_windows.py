@@ -162,6 +162,7 @@ class DemoSampler:
         seed: int = 221,
         pool_weights: Mapping[str, float] | None = None,
         basic_hold_cadence: int = 1,
+        cycle_head: bool = False,
         burn_in_steps: int = 10,
     ) -> None:
         if batch_size < 1 or chunk_length < 1:
@@ -176,6 +177,8 @@ class DemoSampler:
 
         raw_meta = (path / "meta.json").read_bytes()
         meta = json.loads(raw_meta)
+        if meta.get("cycleHead", False) is not cycle_head:
+            raise ValueError("Incompatible demo cycleHead")
         cadence = meta.get("basicHoldCadence", 1)
         if type(cadence) is not int or cadence < 1 or cadence != basic_hold_cadence:
             raise ValueError("Incompatible demo basicHoldCadence")
@@ -229,6 +232,8 @@ class DemoSampler:
         raw_windows = (path / "windows.json").read_bytes()
         self._dataset_sha = sha256(raw_meta + raw_windows).hexdigest()
         self._macro_choices = torch.zeros(rows, dtype=torch.bool)
+        if cycle_head and (self._columns.macro == _MACRO_NAMES.index("CYCLE_HAND")).any():
+            raise ValueError("Unexpected standalone cycle in conditional demo")
         self._delay_choices = torch.zeros(rows, dtype=torch.bool)
         self._validate_targets()
         self._chunks = _load_chunks(

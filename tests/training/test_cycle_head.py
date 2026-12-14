@@ -1,0 +1,79 @@
+"""条件切卡在示范、策略、采样和导出之间保持一致。"""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import torch
+
+from ml.datasets import BCDataset
+from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
+from ml.networks.policy import CYCLE_HAND, DELAYS, MACROS
+from ml.train.bc.trainer import bc_loss
+from ml.rollout.transport import step_payload
+
+
+def test_conditional_probability_and_gradients() -> None:
+    net = Policy(StateEncoder(("self", "actions"), 8), cycle_head=True)
+    x = torch.randn(5, 8)
+    macro = torch.tensor([0, 46, 51, 54, 1])
+    mask = torch.ones(5, MACROS, dtype=torch.bool)
+    mask[-1, CYCLE_HAND] = False
+    delays = mask.long() * 3
+    chosen = torch.tensor([DELAYS, 1 + DELAYS, 0, 0, 1])
+    out = net.heads(x, x, macro, mask, delays)
+    joint = net.joint(x, mask, delays)
+    torch.testing.assert_close(joint.selected(macro, chosen), out.log_prob(chosen))
+    assert out.macro_logits[:, CYCLE_HAND].isneginf().all()
+    assert out.cycle_logits is not None and out.cycle_logits[2:].isneginf().all()
+    assert joint.delay[0, 46, DELAYS].isfinite()
+    assert joint.delay[0, 51, DELAYS:].isneginf().all()
+    torch.testing.assert_close(joint.kl(joint), torch.zeros(5))
+    (
+        -joint.selected(macro, chosen).sum() - joint.entropy().mean() + joint.kl(joint).sum()
+    ).backward()
+    assert net.cycle_head is not None
+    grad = net.cycle_head.weight.grad
+    assert grad is not None and grad.isfinite().all() and grad[46].abs().sum() > 0
+    assert not grad[[11, 28, 51, 52, 54]].any()
+    assert all(p.grad is None or p.grad.isfinite().all() for p in net.parameters())
+    with pytest.raises(ValueError):
+        step_payload([(0, 46, DELAYS)])
+    assert len(step_payload([(0, 46, DELAYS)], cycle_head=True)) == 12
+
+
+def test_bc_cycle_and_node_parity(tmp_path: Path) -> None:
+    torch.manual_seed(8)
+    net = Policy(StateEncoder(("self", "actions"), 8), cycle_head=True)
+    mask = torch.ones(4, MACROS, dtype=torch.uint8)
+    batch = BCDataset(
+        torch.randn(4, 29),
+        torch.ones(4, 2, dtype=torch.long),
+        torch.tensor([46, 1, 0, 51]),
+        torch.zeros(4, dtype=torch.long),
+        torch.ones(4),
+        macro_mask=mask,
+        delay_mask=mask,
+        cycle=torch.tensor([True, False, False, False]),
+    )
+    bc_loss(net, batch).backward()
+    assert net.cycle_head is not None and net.cycle_head.bias.grad[46] < 0
+    file = tmp_path / "actor.json"
+    save_checkpoint(net, tmp_path / "model.pt")
+    export_weights(load_checkpoint(tmp_path / "model.pt"), file)
+    with pytest.raises(ValueError, match="metadata"):
+        load_checkpoint(tmp_path / "model.pt", Policy(StateEncoder(("self", "actions"), 8)))
+    js = """
+    import {loadMacroModel} from './agents/neural/loader.ts';
+    const net=await loadMacroModel(process.argv[1]);
+    const logits=net.infer({dense:JSON.parse(process.argv[2]),tokens:[1,1],validityMask:[]});
+    console.log(JSON.stringify(Array.from(logits.cycleLogits)));
+    """
+    raw = subprocess.check_output(
+        ["node", "--input-type=module", "-e", js, str(file), json.dumps(batch.dense[0].tolist())]
+    )
+    features, _ = net.encoder(batch.dense[:1], batch.tokens[:1])
+    torch.testing.assert_close(
+        torch.tensor(json.loads(raw)), net.cycle_head(features)[0], rtol=2e-5, atol=2e-5
+    )

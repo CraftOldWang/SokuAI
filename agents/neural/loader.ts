@@ -66,6 +66,7 @@ export function decodeMacroModel(source: ModelSource) {
     basicHoldCadence,
     layoutFingerprint,
     macroMode,
+    cycleHead,
     recurrentSemantics: s,
     embeddings,
   } = source.recipe;
@@ -75,6 +76,9 @@ export function decodeMacroModel(source: ModelSource) {
     typeof layoutFingerprint !== 'string' ||
     !Array.isArray(embeddings) ||
     !['generic', 'youmu'].includes(macroMode) ||
+    (cycleHead !== undefined && (cycleHead !== true || macroMode !== 'youmu')) ||
+    (!cycleHead &&
+      ('cycle_head.weight' in source.weights || 'cycle_head.bias' in source.weights)) ||
     typeof s?.resetOnRound !== 'boolean' ||
     typeof s.observeForcedSpan !== 'boolean'
   )
@@ -104,6 +108,7 @@ export function decodeMacroModel(source: ModelSource) {
         arch: source.arch,
         hiddenDim: source.hiddenDim,
         macroMode,
+        ...(cycleHead ? { cycleHead: true } : {}),
         ...(basicHoldCadence && basicHoldCadence !== 1 ? { basicHoldCadence } : {}),
         layoutFingerprint,
         actionsFingerprint,

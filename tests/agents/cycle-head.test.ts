@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { startMatch, loadMatchData } from '../../battle/engine.ts';
+import { LocalSimulatorRuntime } from '../../battle/runtime.ts';
+import { INPUT_BITS } from '../../battle/constants/common.ts';
+import { MacroController } from '../../agents/neural/macro-controller.ts';
+import { NeuralFrameAgent } from '../../agents/neural/neural-agent.ts';
+import { CYCLE_HAND, MACRO_COUNT, DELAY_COUNT } from '../../macro/vocabulary.ts';
+import { encodePacket, decodePacket } from '../../env/workers/protocol.ts';
+import { realizedEvent } from '../../ml/datasets/export-macro-dataset.ts';
+
+const data = await loadMatchData();
+const ctx = { data, side: 0 as const, charId: 5, seed: 12 };
+function match() {
+  const s = startMatch(data);
+  s.players[0].hand.cards = [
+    { id: 101, cost: 1 },
+    { id: 202, cost: 2 },
+    { id: 203, cost: 2 },
+  ];
+  const runtime = new LocalSimulatorRuntime(s, data);
+  return { runtime, view: () => ({ ...runtime.getView(), state: runtime.borrowFrameState() }) };
+}
+
+for (const planner of ['static', 'forecast'] as const) {
+  test('cycle and move on one tick, release on the next — ' + planner, () => {
+    const { runtime, view } = match();
+    const c = new MacroController(ctx, {
+      youmuPlannerMode: planner,
+      cycleHead: true,
+      basicHoldCadence: 4,
+    });
+    const d = c.inspect(view())!;
+    assert.ok(d.masks.macroMask[CYCLE_HAND]);
+    for (const macroId of [11, 28, 51, 52, 54]) {
+      assert.throws(() => c.word({ macroId, delayBucket: 0, cycle: true }), /conditional cycle/);
+    }
+    const word = c.word({ macroId: 1, delayBucket: 0, cycle: true });
+    assert.equal(word, INPUT_BITS.FORWARD | INPUT_BITS.CHANGE_CARD);
+    runtime.step(word, 0);
+    assert.deepEqual(
+      view().state.players[0].hand.cards.map((x) => x.id),
+      [202, 203, 101],
+    );
+    assert.equal(c.inspect(view()), undefined);
+    assert.equal(c.word(), INPUT_BITS.FORWARD);
+  });
+}
+
+test('conditional policy suppresses primary 52, and keys the binary score by the chosen macro', () => {
+  for (const cycle of [false, true]) {
+    const { view } = match();
+    const macroLogits = new Float32Array(MACRO_COUNT),
+      cycleLogits = new Float32Array(MACRO_COUNT).fill(10);
+    macroLogits[52] = 100;
+    macroLogits[1] = 20;
+    cycleLogits[1] = cycle ? 1 : -1;
+    const agent = new NeuralFrameAgent(
+      {
+        reset() {},
+        infer: () => ({ macroLogits, cycleLogits, delayLogits: new Float32Array(DELAY_COUNT) }),
+      },
+      { temperature: 0, cycleHead: true, youmuPlannerMode: 'static' },
+    );
+    agent.reset(ctx);
+    assert.equal(agent.step(view()), INPUT_BITS.FORWARD | (cycle ? INPUT_BITS.CHANGE_CARD : 0));
+  }
+});
+
+test('an A press consumed by cycling is never labelled as a successful attack', () => {
+  const { view, runtime } = match();
+  const old = structuredClone(view().state.players[0]);
+  runtime.step(INPUT_BITS.A | INPUT_BITS.CHANGE_CARD, 0);
+  const after = view().state.players[0];
+  assert.equal(realizedEvent(old, after, true, true)?.macro, 52);
+  assert.equal(realizedEvent(old, after, true, true, true), null);
+  const c = new MacroController(ctx, { cycleHead: true, youmuPlannerMode: 'static' });
+  const next = c.inspect(view());
+  assert.ok(!next?.masks.macroMask[CYCLE_HAND]);
+});
+
+for (const planner of ['static', 'forecast'] as const) {
+  test('623C commits through a simultaneous cycle on its direction prefix — ' + planner, () => {
+    const { view, runtime } = match();
+    const c = new MacroController(ctx, {
+      cycleHead: true,
+      youmuPlannerMode: planner,
+      basicHoldCadence: 4,
+    });
+    const words = [];
+    for (let tick = 0; tick < 3; tick++) {
+      const d = c.inspect(view());
+      if (tick === 0) assert.ok(d?.masks.macroMask[46] && d.masks.macroMask[52]);
+      const word = c.word(tick === 0 ? { macroId: 46, delayBucket: 0, cycle: true } : undefined);
+      words.push(word);
+      runtime.step(word, 0);
+    }
+    assert.deepEqual(words, [264, 2, 74]);
+    assert.equal(view().state.players[0].actionId, 521);
+    assert.equal(view().state.players[0].hand.cards[0].id, 202);
+  });
+}
+
+test('wire preserves regular buckets and the cycle flag', () => {
+  const packet = {
+    type: 'step' as const,
+    workerId: 1,
+    requestId: 2,
+    actions: [
+      { envId: 0, macroId: 46, delayBucket: 5, cycle: true },
+      { envId: 1, macroId: 51, delayBucket: 0 },
+    ],
+  };
+  assert.deepEqual(decodePacket(encodePacket(packet)), packet);
+});

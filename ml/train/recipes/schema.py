@@ -107,6 +107,9 @@ class Recipe:
     demoBurnInSteps: int = 10
     basicHoldCadence: int = 1
     damageTakenWeight: float = 1.0
+    cycleHead: bool = False
+    cycleLossWeight: float = 1.0
+    cyclePositiveWeight: float = 1.0
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -146,7 +149,7 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid criticLr")
         if data["criticMode"] != "separate" and (key == "criticLr" or value != 1):
             raise ValueError(f"{key} requires criticMode 'separate'")
-    for key in ("allowFailedBcGate", "snapshotLuaFallback", "resumeWithNewMix"):
+    for key in ("allowFailedBcGate", "snapshotLuaFallback", "resumeWithNewMix", "cycleHead"):
         if type(data[key]) is not bool:
             raise ValueError("Invalid " + key)
     if data["device"] not in ("auto", "cpu", "cuda"):
@@ -237,6 +240,8 @@ def parse_recipe(data: object) -> Recipe:
         "klCoef",
         "weightDecay",
         "delayLossWeight",
+        "cycleLossWeight",
+        "cyclePositiveWeight",
         "demoCoef",
         "demoDelayWeight",
         "waitWeight",
@@ -277,6 +282,8 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + k)
     if data["demoCoef"] > 0 and (data["algorithm"] != "ppo" or not data["demoPath"].strip()):
         raise ValueError("Positive demoCoef requires PPO and demoPath")
+    if data["cyclePositiveWeight"] <= 0:
+        raise ValueError("Expected positive cyclePositiveWeight")
     classes = data["demoMacroClassWeights"]
     if classes is not None:
         if (

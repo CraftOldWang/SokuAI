@@ -178,6 +178,7 @@ class TrainingRun:
         self.model = model or Policy(
             StateEncoder(recipe.blockIds, recipe.hiddenDim, recipe.recurrentSemantics),
             critic_mode=recipe.criticMode,
+            cycle_head=recipe.cycleHead,
         )
         enc = self.model.encoder
         if (
@@ -185,6 +186,7 @@ class TrainingRun:
             or enc.semantics != recipe.recurrentSemantics
             or enc.hidden_dim != recipe.hiddenDim
             or self.model.critic_mode != recipe.criticMode
+            or (self.model.cycle_head is not None) != recipe.cycleHead
         ):
             raise ValueError("Policy is incompatible with recipe")
         if resume:
@@ -265,6 +267,7 @@ class TrainingRun:
                 seed=recipe.demoSeed,
                 pool_weights=recipe.demoPoolWeights,
                 basic_hold_cadence=recipe.basicHoldCadence,
+                cycle_head=recipe.cycleHead,
                 burn_in_steps=recipe.demoBurnInSteps,
             )
             if resume and "demo_sampler" in data:
@@ -378,6 +381,8 @@ class TrainingRun:
             "delay": self.model.delay_head,
             "value": self.model.value_head,
         }
+        if self.model.cycle_head is not None:
+            modules["cycle"] = self.model.cycle_head
         with self.timer.record():
             for _ in range(0 if skip_step else epochs):
                 for count, result in batches():

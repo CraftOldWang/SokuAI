@@ -57,9 +57,12 @@ class WorkerClient:
         transport: BinaryTransport,
         layout: Layout,
         semantics: RecurrentSemantics | None = None,
+        *,
+        cycle_head: bool = False,
     ):
         """握手后，每条决策由协议直接携带合法掩码和回合标志。"""
         self.telemetry: Telemetry | None = None
+        self.cycle_head = cycle_head
         self.size = 4 * (layout.dense_dim + layout.token_dim) + layout.capacity
         self.transport = transport
         self.layout = layout
@@ -87,7 +90,7 @@ class WorkerClient:
         """发送动作并记住环境编号顺序，上一批尚未接收时拒绝再次提交。"""
         if self.pending is not None:
             raise RuntimeError("Previous worker request outstanding")
-        self.transport.send("step", step_payload(actions))
+        self.transport.send("step", step_payload(actions, cycle_head=self.cycle_head))
         self.pending = [a[0] for a in actions]
 
     def receive(self) -> list[Transition]:

@@ -5,7 +5,8 @@
 
 import type { BattleState, BattleData, PlayerState, Side, PlayerHand } from '../../battle/types.ts';
 import type { MacroExecutor, MacroMasks } from '../../contracts/index.ts';
-import { MATCH_PHASE } from '../../battle/constants/common.ts';
+import { INPUT_BITS, MATCH_PHASE } from '../../battle/constants/common.ts';
+import { canLabelCycle } from '../vocabulary.ts';
 import { advance } from '../../battle/forecast/index.ts';
 import { advanceWithEvents, type BattleEvent } from '../../battle/events.ts';
 import { hitHistory } from '../../battle/queries/index.ts';
@@ -215,12 +216,20 @@ export function tapeFor(
     get,
     end,
     input,
+    cyclePulse: false,
     options,
     consume,
     get hitHistory() {
       return history;
     },
   };
+}
+
+/** 分支验证和线上策略一致，只在首帧把换牌键叠加到主动作上。 */
+function withCycle(tape: Tape, word: number, frame: number, macro: number) {
+  return tape.cyclePulse && frame === 0 && canLabelCycle(macro)
+    ? word | INPUT_BITS.CHANGE_CARD
+    : word;
 }
 
 function holdChoices(state: BattleState, side: Side, ownWord: number) {
@@ -265,7 +274,7 @@ function tryCommand(
   for (let i = 0; i < due; i++) {
     const state = tape.get(i)!.state;
     if (probe.needsDecision(state)) return 'timing';
-    const word = probe.nextWord(state);
+    const word = withCycle(tape, probe.nextWord(state), i, event.macro!);
     if (word !== tape.input[side][state.inputIndex]) exact = false;
   }
   const reference = tape.get(due)!.state;
@@ -282,7 +291,7 @@ function tryCommand(
     before = start;
   for (let i = 0; i < due; i++) {
     if (runner.needsDecision(branch) || tape.end(branch)) return 'branch-ended-early';
-    const word = runner.nextWord(branch);
+    const word = withCycle(tape, runner.nextWord(branch), i, event.macro!);
     const index = branch.inputIndex;
     const truth = tape.get(i)!.state;
     const opponent = tape.input[1 - side][index];
@@ -325,7 +334,7 @@ function tryHold(tape: Tape, side: Side, data: BattleData, macro: number, action
     const truth = record!.state;
     if (i && (tape.end(truth) || executor.needsDecision(truth) || !executor.status().active))
       return { dt: i, reason };
-    const word = executor.nextWord(truth);
+    const word = withCycle(tape, executor.nextWord(truth), i, macro);
     if (reason) continue;
     const next = tape.get(i + 1)!;
     if (next.event && !(next.event.macro === 11 && macro === 11)) {

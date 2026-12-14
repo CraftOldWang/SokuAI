@@ -120,6 +120,7 @@ export function createYoumuMacroExecutor({
   side,
   holdCadence = DEFAULT_HOLD_CADENCE,
   basicHoldCadence = BASIC_HOLD_CADENCE,
+  cycleHead = false,
   legacyActiveHold = false,
   data = defaultData,
   v5 = false,
@@ -137,6 +138,7 @@ export function createYoumuMacroExecutor({
   side: Side;
   holdCadence?: number;
   basicHoldCadence?: number;
+  cycleHead?: boolean;
   legacyActiveHold?: boolean;
   exactHold?: boolean;
   plannerMode?: 'static' | 'forecast';
@@ -299,7 +301,15 @@ export function createYoumuMacroExecutor({
         (opp.actionId >= 300 || oldOpponentAction >= 300)
       )
         return finish();
+      // 连段中的等待允许隔帧再换一张，其他宏继续遵守原指令与节拍。
+      const cycleWindow =
+        cycleHead &&
+        plan.macro === 0 &&
+        plan.source >= 300 &&
+        plan.source < 600 &&
+        plan.handSize >= 2;
       if (
+        (cycleWindow && plan.activeTicks >= 2) ||
         plan.activeTicks >= (multiTick ? basicHoldCadence : holdCadence) ||
         p.direction !== old.direction
       )

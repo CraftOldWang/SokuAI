@@ -136,7 +136,7 @@ class ReadyActor:
             critic=self.critic,
             macro_noise=inputs.macro_noise,
         )
-        delay = (out.delay_logits.softmax(-1) / inputs.delay_noise).argmax(-1)
+        delay = (out.conditional.softmax(-1) / inputs.delay_noise).argmax(-1)
         return ActorOutput(
             torch.stack((out.macro, delay), -1), out.log_prob(delay), out.value, out.hidden
         )

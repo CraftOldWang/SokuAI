@@ -13,7 +13,7 @@ from torch import Tensor
 
 from contracts import load_action_contract
 from ml.networks import create_layout, fingerprints
-from ml.networks.policy import DELAYS, MACROS
+from ml.networks.policy import ACTIVATE, CYCLE_HAND, DELAYS, MACROS, UPGRADE, cycle_allowed
 
 from .replay_split import grouped_split
 
@@ -38,6 +38,7 @@ class BCDataset:
     supervision_mask: Tensor | None = None
     forced: Tensor | None = None
     basic_hold_cadence: int = 1
+    cycle: Tensor | None = None
 
     @property
     def supervised(self) -> Tensor:
@@ -70,7 +71,7 @@ class BCDataset:
             or (self.weights < 0).any()
         ):
             raise ValueError("Invalid sample weights")
-        for flag in (self.episode_start, self.supervision_mask, self.forced):
+        for flag in (self.episode_start, self.supervision_mask, self.forced, self.cycle):
             if flag is not None and (flag.dtype != torch.bool or flag.shape != self.macro.shape):
                 raise ValueError("Expected boolean sequence flags")
         for col in (self.round_index, self.frame_index):
@@ -102,6 +103,7 @@ class BCDataset:
             optional(self.supervision_mask),
             optional(self.forced),
             self.basic_hold_cadence,
+            optional(self.cycle),
         )
 
     def sequence_bounds(self, reset_round: bool) -> tuple[BCDataset, Tensor, Tensor]:
@@ -182,6 +184,7 @@ class BCDataset:
         *,
         macro_mode: Literal["youmu", "generic"] = "youmu",
         basic_hold_cadence: int = 1,
+        cycle_head: bool = False,
         repeat_weight: float = 1.0,
         demo_weight: float = 1.0,
         block_ids: Sequence[str] | None = None,
@@ -192,6 +195,10 @@ class BCDataset:
         meta = json.loads((path / "meta.json").read_text(encoding="utf8"))
         if macro_mode not in ("generic", "youmu") or meta.get("macroMode") != macro_mode:
             raise ValueError(f"Expected {macro_mode} BC macroMode")
+        if meta.get("cycleHead", False) is not cycle_head or (
+            cycle_head and meta.get("cycleFlag") != 16
+        ):
+            raise ValueError("Incompatible BC cycleHead")
         if meta.get("actionsFingerprint") != fingerprints()["actionsFingerprint"]:
             raise ValueError("Incompatible BC actionsFingerprint")
         actions = load_action_contract()
@@ -275,6 +282,24 @@ class BCDataset:
         buckets = delay_mask.gather(1, chosen).flatten()
         if (valid & (~legal | ((buckets & (1 << delay)) == 0))).any():
             raise ValueError("Illegal BC label")
+        cycle = (flags & 16).bool() if cycle_head else None
+        if cycle is not None and (
+            (macro == CYCLE_HAND).any()
+            or (
+                cycle
+                & (
+                    ~valid
+                    | ((flags & 8) != 0)
+                    | ~macro_mask[:, CYCLE_HAND].bool()
+                    | (macro == ACTIVATE)
+                    | (macro == UPGRADE)
+                )
+            ).any()
+        ):
+            raise ValueError("Illegal BC cycle label")
+        if cycle is not None:
+            # 回放可能有持续飞行、蓄力等共帧组合，只监督执行器能复现的换牌。
+            cycle &= cycle_allowed(macro, macro_mask)
         dataset = cls(
             dense,
             tokens.long(),
@@ -291,6 +316,7 @@ class BCDataset:
             valid,
             (flags & 8).bool() if meta.get("forcedFlag") == 8 else ~valid,
             cadence,
+            cycle,
         )
         return dataset.partition(meta["episodes"], split, seed)
 
@@ -314,7 +340,13 @@ class BCDataset:
 def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = None) -> BCDataset:
     if (
         not sources
-        or len({(s.block_ids, s.macro_mode, s.basic_hold_cadence) for s in sources}) != 1
+        or len(
+            {
+                (s.block_ids, s.macro_mode, s.basic_hold_cadence, s.cycle is not None)
+                for s in sources
+            }
+        )
+        != 1
     ):
         raise ValueError("Expected compatible BC sources")
     scales = [1.0] * len(sources) if weights is None else weights
@@ -379,4 +411,5 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         merged["supervision_mask"],
         merged["forced"],
         sources[0].basic_hold_cadence,
+        merged["cycle"],
     )

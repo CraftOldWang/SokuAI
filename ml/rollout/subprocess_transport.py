@@ -147,7 +147,10 @@ class SubprocessWorkerPool:
                 )
                 for i in range(workers)
             ]
-            self.clients = [WorkerClient(t, layout, semantics) for t in self.transports]
+            self.clients = [
+                WorkerClient(t, layout, semantics, cycle_head="--cycle-head" in worker_args)
+                for t in self.transports
+            ]
             self._stack = stack.pop_all()
 
     def reset(self, episodes: Sequence[EpisodeSpec]) -> list[Shard]:

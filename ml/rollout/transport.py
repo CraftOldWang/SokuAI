@@ -48,9 +48,10 @@ def hello_payload(layout: Layout, semantics: RecurrentSemantics) -> bytes:
     )
 
 
-def step_payload(actions: Sequence[Action]) -> bytes:
+def step_payload(actions: Sequence[Action], *, cycle_head: bool = False) -> bytes:
     """检查宏动作和延迟编号范围，先写动作数，再逐条写入环境编号、宏动作和延迟档位。"""
-    if any(not 0 <= macro < MACROS or not 0 <= delay < DELAYS for _, macro, delay in actions):
+    limit = 2 * DELAYS if cycle_head else DELAYS
+    if any(not 0 <= macro < MACROS or not 0 <= delay < limit for _, macro, delay in actions):
         raise ValueError("Invalid action")
     return pack("<I", len(actions)) + b"".join(pack("<IHH", *a) for a in actions)
 

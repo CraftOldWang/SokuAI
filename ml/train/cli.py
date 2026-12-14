@@ -70,7 +70,10 @@ def main(argv: list[str] | None = None) -> None:
     if recipe.algorithm == "bc":
         root = Path(recipe.datasetPath)
         data = BCDataset.load(
-            root, block_ids=recipe.blockIds, basic_hold_cadence=recipe.basicHoldCadence
+            root,
+            block_ids=recipe.blockIds,
+            basic_hold_cadence=recipe.basicHoldCadence,
+            cycle_head=recipe.cycleHead,
         )
         episodes = json.loads((root / "meta.json").read_text(encoding="utf8"))["episodes"]
         train = data.partition(episodes, "train", recipe.seed)

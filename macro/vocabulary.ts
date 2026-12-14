@@ -18,6 +18,14 @@ if (
 }
 export const MACRO_NAMES = Object.freeze(actions.macroNames);
 export const MACRO_COUNT = MACRO_NAMES.length;
+/** 保留旧契约的下标。回放记录实际发生的切卡，推理只允许不会吞掉主动作的组合。 */
+export const CYCLE_HAND = MACRO_NAMES.indexOf('CYCLE_HAND');
+export function canLabelCycle(macroId: number) {
+  return macroId !== CYCLE_HAND && macroId !== 51 && macroId !== 54;
+}
+export function permitsParallelCycle(macroId: number) {
+  return (macroId >= 0 && macroId <= 7) || (macroId >= 43 && macroId <= 50);
+}
 export const MACRO_OUTCOME = Object.freeze(actions.outcomeCodes) as typeof outcomes;
 /** 下标对应掩码位，数组中的值才是执行器接收的有效帧延迟。 */
 export const DELAY_BUCKETS = Object.freeze(actions.delayBuckets) as readonly DelayBucket[];

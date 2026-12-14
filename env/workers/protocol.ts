@@ -19,6 +19,7 @@ import {
   type FeatureBuffers,
 } from '../../features/index.ts';
 import type { MacroAction } from '../../agents/neural/macro-controller.ts';
+import { DELAY_COUNT } from '../../macro/vocabulary.ts';
 
 const protocol = loadWorkerProtocolContract();
 const HEADER = 16;
@@ -405,7 +406,8 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
       for (const a of packet.actions) {
         c.u32(a.envId);
         c.u16(a.macroId);
-        c.u16(a.delayBucket);
+        if (a.delayBucket >= DELAY_COUNT) throw RangeError('Invalid delay bucket');
+        c.u16(a.delayBucket + (a.cycle ? DELAY_COUNT : 0));
       }
       break;
     case 'reset':
@@ -442,11 +444,18 @@ export function decodePacket(bytes: Buffer, layout: FeatureLayout = createLayout
     packet = {
       ...route,
       type: 'step',
-      actions: Array.from({ length: count }, () => ({
-        envId: c.u32(),
-        macroId: c.u16(),
-        delayBucket: c.u16(),
-      })),
+      actions: Array.from({ length: count }, () => {
+        const envId = c.u32(),
+          macroId = c.u16(),
+          packed = c.u16();
+        if (packed >= 2 * DELAY_COUNT) throw RangeError('Invalid conditional delay bucket');
+        return {
+          envId,
+          macroId,
+          delayBucket: packed % DELAY_COUNT,
+          ...(packed >= DELAY_COUNT ? { cycle: true } : {}),
+        };
+      }),
     };
   } else if (type === protocol.packets.reset.id) {
     const count = c.u32();

@@ -111,6 +111,8 @@ def online_curriculum(
         "--damage-taken-weight",
         str(recipe.damageTakenWeight),
     ]
+    if recipe.cycleHead:
+        args.append("--cycle-head")
     rows: list[dict[str, str]] = []
     characters: dict[str, int] = {}
     block_counts: dict[str, int] = {}

@@ -36,7 +36,9 @@ def metadata(model: Policy) -> dict[str, Any]:
 def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
     enc = model.encoder
     cadence = model.basic_hold_cadence
-    options = {"basicHoldCadence": cadence} if cadence != 1 else {}
+    options: dict[str, int | bool] = {"basicHoldCadence": cadence} if cadence != 1 else {}
+    if model.cycle_head is not None:
+        options["cycleHead"] = True
     identity = compute_contract_fingerprint(
         {
             "arch": "gru_macro",
@@ -117,6 +119,8 @@ def restore_model(
     ):
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]
+    if "cycleHead" in recipe and recipe["cycleHead"] is not True:
+        raise ValueError("Invalid cycleHead")
     cadence = recipe.get("basicHoldCadence", 1)
     if type(cadence) is not int or cadence < 1:
         raise ValueError("Invalid basicHoldCadence")
@@ -147,6 +151,7 @@ def restore_model(
                 recipe["recurrentSemantics"],
             ),
             critic_mode=critic_mode,
+            cycle_head=recipe.get("cycleHead", False),
         )
     if not initialize_critic and model.critic_mode != critic_mode:
         raise ValueError(
@@ -226,9 +231,9 @@ def export_weights(model: Policy, path: Path) -> None:
     """按 JsMacroBackend 的命名导出 JSON，省去价值头和辅助头。"""
     weights = {}
     for key, tensor in model.state_dict().items():
-        if not key.startswith(("encoder.", "macro_head.", "delay_head.")) or key.startswith(
-            "encoder.dense"
-        ):
+        if not key.startswith(
+            ("encoder.", "macro_head.", "delay_head.", "cycle_head.")
+        ) or key.startswith("encoder.dense"):
             continue
         name = (
             key.removeprefix("encoder.")

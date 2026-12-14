@@ -54,7 +54,17 @@ BC 按监督行数均衡打乱的连续窗口，默认 `bcLanes=64`、`bcWindowS
 
 `--init-weights` 加载相同网络结构的权重，`klCoef` 大于零时在线训练以起始策略为冻结参考。每隔 `saveEvery` 次更新及结束时写入 `checkpoint.pt` 和 `actor.json`。`--resume` 恢复相同算法的权重、AdamW 或 SGD 状态、更新编号和冻结参考，重新开局。看板读取 `updates.jsonl` 和 `metrics.jsonl`。胜率按已决出胜负的比赛计算，尚无结果时显示 0，可同时查看 wins 和 losses。
 
-### 妖梦静态规划
+### 条件二元切卡头
+
+使用妖梦 V5 导出器时加 `--cycle-head`，在 BC 和 PPO 配方中设置 `"cycleHead": true`。权重通过模型指纹区分。旧模型仍按原先的 55 个互斥动作选招。
+
+启用后主头屏蔽 52。槽 52 保留为换牌可用位。主动作 m 选定后，从一个线性层的第 m 行取得换牌 logit。切卡只叠加在决策首帧，允许等待、方向移动、普通跳跃和必杀的方向前缀。即刻按下攻击键时，引擎会优先处理切卡并吞掉攻击。检测到能立即发动的必杀时，控制器也会关闭该步切卡。攻击期间持有两张以上手牌时，WAIT 最多保持两个有效帧，以便松键后再次切卡。
+
+回放保留主动作，`flags.u8` 的位 4 记录同帧换牌回执。BC 只在执行器支持的组合上训练，`cyclePositiveWeight` 是正样本权重，`cycleLossWeight` 是这一项损失的系数。两项默认均为 1。验证报告给出可选行数、正样本数、预测次数、精确率和召回率。示范窗口继续监督主动作和延迟，须从相同切卡配置的数据重新提取。
+
+在线采样把延迟和二元选择编码成 `delayBucket + 6 * cycle`，用于执行和重算动作概率。PPO 的熵与 KL 覆盖全部允许的组合。没有换牌机会时，切卡概率固定为 0。评测与实机比较时用同一模型、卡组、规划器和温度，实机默认温度为 0。
+
+### 静态规划器配置
 
 在线训练配方设置 `"youmuPlannerMode": "static"`，同时启用学习方、妖梦冻结模型及自博弈对手的静态规划。五名 Generic v3.4 对手另设 `"opponentPlannerMode": "static"`。两项默认值均为 `"forecast"`。训练命令可追加 `--override youmuPlannerMode=static --override opponentPlannerMode=static`。评测入口 `ml/eval/benchmarks/eval-bot.ts` 使用 `--youmu-planner-mode static --opponent-planner-mode static`。
 

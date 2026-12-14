@@ -21,6 +21,26 @@ from .encoder import StateEncoder
 _actions = load_action_contract()
 MACROS = len(_actions.macroNames)
 DELAYS = len(_actions.delayBuckets)
+CYCLE_HAND = _actions.macroNames.index("CYCLE_HAND")
+ACTIVATE = _actions.macroNames.index("ACTIVATE_TOP_CARD")
+UPGRADE = _actions.macroNames.index("UPGRADE_TOP_SKILL")
+
+
+def cycle_allowed(macro: Tensor, mask: Tensor | None) -> Tensor:
+    """并行换牌可用位沿用旧动作槽，不能和用卡、改卡共帧。"""
+    # 同帧切卡会吞掉攻击和冲刺键。只允许方向、等待和必杀输入的方向前缀。
+    legal = (macro <= 7) | ((macro >= 43) & (macro <= 50))
+    if mask is None:
+        return legal
+    available = mask[..., CYCLE_HAND].bool()
+    return legal & (available.unsqueeze(-1) if macro.ndim == mask.ndim else available)
+
+
+def conditional_logits(delay: Tensor, cycle: Tensor | None) -> Tensor:
+    """P(d,c | m) = P(d | m) P(c | m)。采样、重算和 KL 共用 d + 6*c。"""
+    if cycle is None:
+        return delay
+    return torch.cat((delay, delay + cycle.unsqueeze(-1)), dim=-1)
 
 
 class MacroActionHead(nn.Linear):
@@ -112,6 +132,11 @@ class PolicyOutput:
     hidden: Tensor
     aux: dict[str, Tensor]
     critic_hidden: Tensor | None = None
+    cycle_logits: Tensor | None = None
+
+    @property
+    def conditional(self) -> Tensor:
+        return conditional_logits(self.delay_logits, self.cycle_logits)
 
     def log_prob(self, delay: Tensor) -> Tensor:
         """将宏动作与其条件延迟的对数概率相加，得到每行实际动作组合的联合对数概率。"""
@@ -120,7 +145,7 @@ class PolicyOutput:
             """按行提取指定编号的对数概率，去掉索引产生的单列维度。"""
             return logits.log_softmax(-1).gather(1, ids[:, None]).squeeze(1)
 
-        return selected(self.macro_logits, self.macro) + selected(self.delay_logits, delay)
+        return selected(self.macro_logits, self.macro) + selected(self.conditional, delay)
 
 
 class Policy(nn.Module):
@@ -135,6 +160,7 @@ class Policy(nn.Module):
         value_head: nn.Module | None = None,
         aux_heads: dict[str, nn.Module] | None = None,
         critic_mode: Literal["shared", "separate"] = "shared",
+        cycle_head: bool = False,
     ):
         """用编码器隐藏宽度构造默认输出头，也可单独替换各头并注册具名辅助任务。"""
         super().__init__()
@@ -144,6 +170,10 @@ class Policy(nn.Module):
         self.macro_head = macro_head or MacroActionHead(h)
         self.delay_head = delay_head or DelayHead(h)
         self.value_head = value_head or ValueHead(h)
+        # 第 m 行是给定主动作 m 的二元分类器，共用本步的归一化 GRU 输出。
+        self.cycle_head = nn.Linear(h, MACROS) if cycle_head else None
+        if self.cycle_head is not None:
+            nn.init.constant_(self.cycle_head.bias, -4.0)
         self.aux_heads = nn.ModuleDict(aux_heads or {})
         if critic_mode not in ("shared", "separate"):
             raise ValueError(f"Unknown critic mode: {critic_mode}")
@@ -160,6 +190,7 @@ class Policy(nn.Module):
             self.encoder.parameters(),
             self.macro_head.parameters(),
             self.delay_head.parameters(),
+            self.cycle_head.parameters() if self.cycle_head is not None else (),
             self.aux_heads.parameters(),
         )
 
@@ -168,6 +199,14 @@ class Policy(nn.Module):
         if self.critic_encoder is None:
             return self.value_head.parameters()
         return chain(self.critic_encoder.parameters(), self.value_head.parameters())
+
+    def _macro_logits(self, x: Tensor, mask: Tensor | None) -> Tensor:
+        logits: Tensor = self.macro_head(x)
+        if mask is not None:
+            logits = logits.masked_fill(~mask.bool(), -torch.inf)
+        if self.cycle_head is not None:
+            logits[..., CYCLE_HAND] = -torch.inf
+        return logits
 
     def forward(
         self,
@@ -227,9 +266,7 @@ class Policy(nn.Module):
         critic_features: Tensor | None = None,
     ) -> PolicyOutput:
         """采样和示范学习只计算选中宏的延迟分布。"""
-        logits: Tensor = self.macro_head(x)
-        if macro_mask is not None:
-            logits = logits.masked_fill(~macro_mask.bool(), -torch.inf)
+        logits = self._macro_logits(x, macro_mask)
         if macro is None:
             if macro_noise is not None:
                 macro = (logits.softmax(-1) / macro_noise).argmax(-1)
@@ -253,21 +290,26 @@ class Policy(nn.Module):
             if critic
             else x.new_empty(0)
         )
-        return PolicyOutput(logits, delay, macro, value, h, aux)
+        cycle = None
+        if self.cycle_head is not None:
+            selected = self.cycle_head(x).gather(-1, macro.unsqueeze(-1)).squeeze(-1)
+            cycle = selected.masked_fill(~cycle_allowed(macro, macro_mask), -torch.inf)
+        return PolicyOutput(logits, delay, macro, value, h, aux, cycle_logits=cycle)
 
     def joint(
         self, x: Tensor, macro_mask: Tensor | None, delay_mask: Tensor | None
     ) -> JointLogProbs:
         """沿宏维批量计算全部合法延迟分布，支持任意前导批次维度。"""
-        logits: Tensor = self.macro_head(x)
-        if macro_mask is not None:
-            logits = logits.masked_fill(~macro_mask.bool(), -torch.inf)
+        logits = self._macro_logits(x, macro_mask)
         ids = torch.arange(logits.size(-1), device=x.device).expand_as(logits)
         delay: Tensor = self.delay_head(x.unsqueeze(-2).expand(*ids.shape, x.size(-1)), ids)
         if delay_mask is not None:
             bits = 1 << torch.arange(delay.size(-1), device=x.device)
             delay = delay.masked_fill((delay_mask[..., None] & bits) == 0, -torch.inf)
         delay = delay.masked_fill(logits.isneginf()[..., None], -torch.inf)
+        if self.cycle_head is not None:
+            cycle = self.cycle_head(x).masked_fill(~cycle_allowed(ids, macro_mask), -torch.inf)
+            delay = conditional_logits(delay, cycle)
         return JointLogProbs(masked_log_probs(logits), masked_log_probs(delay))
 
     @torch.no_grad()

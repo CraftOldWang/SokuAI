@@ -10,6 +10,7 @@ import {
   type MacroState,
 } from '../../contracts/index.ts';
 import type { BattleState } from '../../battle/types.ts';
+import { INPUT_BITS } from '../../battle/constants/common.ts';
 import {
   FeatureWriter,
   createLayout,
@@ -27,6 +28,9 @@ import {
   hasGenericMacroDecision,
   hasYoumuMacroDecision,
   DELAY_BUCKETS,
+  CYCLE_HAND,
+  permitsParallelCycle,
+  restrictCyclePulse,
   type MacroExecutor,
 } from '../../macro/index.ts';
 import type { AgentContext, FrameView } from '../frame-agent.ts';
@@ -40,6 +44,7 @@ export interface MacroAction {
   /** Index in DELAY_BUCKETS, as on the wire. */
   /** 协议传输的是 DELAY_BUCKETS 的下标，执行前查表换成有效帧数。 */
   readonly delayBucket: number;
+  readonly cycle?: boolean;
 }
 /** 让特征布局、记忆规则和执行节奏匹配训练时的配置。 */
 export interface MacroOptions {
@@ -51,6 +56,7 @@ export interface MacroOptions {
   /** 其他持续动作的节奏。基础动作和续按前冲每帧结束。 */
   holdCadence?: number;
   basicHoldCadence?: number;
+  cycleHead?: boolean;
 }
 /** 同一决策点的观测和合法掩码，resetRecurrent 标记此前发生过记忆重置。 */
 export interface Decision {
@@ -97,6 +103,7 @@ export class MacroController {
     this.#generic =
       (options.macroMode ?? (context.charId === 5 ? 'youmu' : 'generic')) === 'generic';
     if (!this.#generic && context.charId !== 5) throw Error('Youmu executor requires character 5');
+    if (options.cycleHead && this.#generic) throw Error('Conditional cycling requires Youmu');
     const plannerMode = this.#generic ? 'forecast' : (options.youmuPlannerMode ?? 'forecast');
     if (plannerMode !== 'forecast' && plannerMode !== 'static')
       throw RangeError('Invalid Youmu planner mode');
@@ -112,6 +119,7 @@ export class MacroController {
         this.#generic || plannerMode === 'static' ? undefined : createYoumuDecisionPlans(),
       holdCadence: options.holdCadence,
       basicHoldCadence: options.basicHoldCadence,
+      cycleHead: options.cycleHead ?? false,
       actionable: true,
       exactHold: true,
       v3: true,
@@ -165,6 +173,7 @@ export class MacroController {
         : settings.plannerMode === 'static'
           ? planYoumuStaticFromState(state, side, settings.data, settings)
           : extractYoumuMacroMasks(state, side, settings);
+      if (settings.cycleHead) restrictCyclePulse(state, side, masks, settings.decisionPlans);
       if ((this.#generic ? hasGenericMacroDecision : hasYoumuMacroDecision)(state, side, masks)) {
         const observation = this.observation(view);
         this.#decision = {
@@ -206,8 +215,14 @@ export class MacroController {
     const { state } = this.#view;
     if (this.#decision) {
       if (!action) throw Error('Expected a macro decision');
-      const { macroId, delayBucket } = action;
+      const { macroId, delayBucket, cycle } = action;
       const { macroMask, delayMask, plans } = this.#decision.masks;
+      if (
+        (this.#settings.cycleHead && macroId === CYCLE_HAND) ||
+        (cycle &&
+          (!this.#settings.cycleHead || !macroMask[CYCLE_HAND] || !permitsParallelCycle(macroId)))
+      )
+        throw RangeError('Illegal conditional cycle');
       if (
         !Number.isInteger(macroId) ||
         !macroMask[macroId] ||
@@ -219,6 +234,8 @@ export class MacroController {
       this.#executor.startMacro(state, macroId, DELAY_BUCKETS[delayBucket], plans);
       this.#decision = undefined;
     } else if (action) throw Error('Forced frame does not accept actions');
-    return isFighting(state) ? this.#executor.nextWord(state) : 0;
+    if (!isFighting(state)) return 0;
+    const word = this.#executor.nextWord(state);
+    return action?.cycle ? word | INPUT_BITS.CHANGE_CARD : word;
   }
 }

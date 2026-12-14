@@ -4,6 +4,8 @@
  */
 
 import type { BattleState, PlayerState, Side } from '../../battle/types.ts';
+import type { MacroMasks } from '../../contracts/index.ts';
+import { CYCLE_HAND } from '../vocabulary.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
 import { readActorInt16, getTimeStopFrames } from '../../battle/queries/index.ts';
 
@@ -37,4 +39,30 @@ export function canCycleCardNow(state: BattleState, side: Side) {
     !getTimeStopFrames(state.players[1 - side]) &&
     !player.inputManager?.changeCard
   );
+}
+
+/** 条件头只在决策首帧按一次。沿用槽 52 表示该帧可换牌，不能提前预约换牌。 */
+export function restrictCyclePulse(
+  state: BattleState,
+  side: Side,
+  masks: MacroMasks,
+  forecast?: { rows: readonly { accepted: Int16Array }[] },
+) {
+  if (!masks.macroMask[CYCLE_HAND]) return masks;
+  // 复用已缓冲指令时必杀可能首帧直接按 B/C。此时关闭本步换牌，防止按键被吞。
+  let immediate = false;
+  for (let m = 43; m <= 50; m++) {
+    if (!(masks.delayMask[m] & 1)) continue;
+    const plan = masks.plans?.[m]?.[0];
+    if ((plan && !plan.hold && plan.elapsed === 1) || forecast?.rows[m]?.accepted[0] === 0) {
+      immediate = true;
+      break;
+    }
+  }
+  if (immediate || !canCycleCardNow(state, side)) {
+    masks.macroMask[CYCLE_HAND] = masks.delayMask[CYCLE_HAND] = 0;
+    masks.legalMacroCount--;
+    masks.comboCardDecision = false;
+  }
+  return masks;
 }

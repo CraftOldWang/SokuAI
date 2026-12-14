@@ -3,6 +3,8 @@ import type { PlayerState, Side, BattleState } from '../../battle/types.ts';
 import type { LabelOptions } from '../../macro/replay/labeler.ts';
 import type { ReplayArgs, Selection } from './replay-io.ts';
 import { inputPath } from '../../scenarios/snapshots/provenance.ts';
+import { restrictCyclePulse } from '../../macro/mechanics/cards.ts';
+import { CYCLE_HAND, canLabelCycle } from '../../macro/vocabulary.ts';
 type EpisodeRow = {
   start: number;
   length: number;
@@ -177,14 +179,20 @@ ENTRY.set(572, 49);
 ENTRY.set(573, 50);
 const REENTRY = new Set([303, 305, 330, 540]);
 
-export function realizedEvent(old: PlayerState, p: PlayerState, actionable = false, v4 = false) {
+export function realizedEvent(
+  old: PlayerState,
+  p: PlayerState,
+  actionable = false,
+  v4 = false,
+  cycleHead = false,
+) {
   const id = p.actionId;
   const cycled = v4
     ? didCycleHand(old, p)
     : p.inputData.keyInput.changeCard === 4 &&
       old.inputData.keyInput.changeCard !== 3 &&
       old.hand.cards.length > 1;
-  if (cycled) return { macro: 52, id, kind: 'cycle' };
+  if (cycled && !cycleHead) return { macro: CYCLE_HAND, id, kind: 'cycle' };
   if (v4) {
     const kind = generic.cardEvent(old, p);
     if (kind) return { macro: kind === 'upgrade' ? 54 : 51, id, kind };
@@ -229,6 +237,9 @@ function stats() {
     forcedSteps: 0,
     forcedFrames: 0,
     splitHolds: 0,
+    cycleEligible: 0,
+    cyclePositive: 0,
+    cycleWithAction: 0,
     reachability: { attacks: 0, missed: 0, afterBasic: 0, missedAfterBasic: 0 },
     missedPairs: {} as Record<string, number>,
     failures: {} as Record<string, number>,
@@ -376,6 +387,7 @@ async function worker(
   myonDeliveryGate: boolean,
   blocks = defaultBlocks,
   basicHoldCadence: number = BASIC_HOLD_CADENCE,
+  cycleHead = false,
 ) {
   const obsLayout = createLayout(blocks.split(','));
   const genericMode = schema.startsWith('generic-');
@@ -391,7 +403,7 @@ async function worker(
     actionable = schema !== 'v1';
   if (hasCardTokens && endianness() !== 'LE')
     throw new Error('Macro card export requires little-endian typed arrays');
-  const masksFor = genericMode ? generic.extractMacroMasks : extractMacroMasks;
+  const extract = genericMode ? generic.extractMacroMasks : extractMacroMasks;
   const featuresFor = genericMode ? generic.extractMacroExtraFeatures : extractMacroExtraFeatures;
   const items: ExportSelection[] = JSON.parse(await readFile(inputPath(manifestPath), 'utf8'));
   const summary = stats(),
@@ -416,6 +428,7 @@ async function worker(
     v4,
     v5,
     exactHold: v3 || basicHoldCadence > 1,
+    cycleHead,
     basicHoldCadence,
     myonDeliveryGate,
     macroMask: new Uint8Array(MACRO_COUNT),
@@ -431,8 +444,12 @@ async function worker(
     executor: genericMode ? generic.createMacroExecutor : createMacroExecutor,
     labelEvent: genericMode
       ? (old, p) => generic.labelGenericEvent(old, p, common)
-      : (old, p) => realizedEvent(old, p, actionable, v4),
+      : (old, p) => realizedEvent(old, p, actionable, v4, cycleHead),
   };
+  function masksFor(s: BattleState, side: Side, options: typeof maskOptions) {
+    const masks = extract(s, side, options);
+    return cycleHead ? restrictCyclePulse(s, side, masks) : masks;
+  }
   const scanOptions = {
     ...maskOptions,
     macroMask: new Uint8Array(MACRO_COUNT),
@@ -479,6 +496,10 @@ async function worker(
           if (v3) maskOptions.cancelContactAge = clock(state, side);
           const masks = masksFor(state, side, maskOptions);
           const p = state.players[side];
+          tape.cyclePulse =
+            cycleHead &&
+            !!masks.macroMask[CYCLE_HAND] &&
+            didCycleHand(p, tape.get(1)!.state.players[side]);
           const forced =
             actionable &&
             !hasMacroDecision(state, side, masks) &&
@@ -487,6 +508,16 @@ async function worker(
             ? { macro: 0, bucket: 0, command: false, ...forcedSpan(tape, side, hasChoice) }
             : inverse(tape, side, data, masks, actionable);
           const { valid, cancel, multiple, flags, target } = encodeMacroStep(label, masks);
+          const eligible =
+            cycleHead &&
+            valid &&
+            !forced &&
+            !!masks.macroMask[CYCLE_HAND] &&
+            canLabelCycle(label.macro);
+          const cycle = eligible && tape.cyclePulse;
+          summary.cycleEligible += Number(eligible);
+          summary.cyclePositive += Number(cycle);
+          summary.cycleWithAction += Number(cycle && label.macro !== 0);
           reachability?.inspect(tape, label);
           const before = rawNonfiniteCount();
           self.set(extractSelfFeaturesV2(state, side, data));
@@ -513,7 +544,7 @@ async function worker(
             masks.macroMask,
             masks.delayMask,
             target,
-            flags | (Number(forced) << 3),
+            flags | (Number(forced) << 3) | (Number(cycle) << 4),
             label.dt,
             dense,
             obs.tokens,
@@ -585,6 +616,7 @@ function startWorker(
   gate: boolean,
   blocks: string,
   basicHoldCadence: number,
+  cycleHead: boolean,
 ) {
   return new Promise<void>((resolveWorker, reject) => {
     const processWorker = spawn(
@@ -598,6 +630,7 @@ function startWorker(
         String(gate),
         blocks,
         String(basicHoldCadence),
+        String(cycleHead),
       ],
       { stdio: 'inherit', windowsHide: true },
     );
@@ -661,7 +694,10 @@ export async function main(argv: string[]) {
       argv[4] === 'true',
       argv[5],
       Number(argv[6] ?? BASIC_HOLD_CADENCE),
+      argv[7] === 'true',
     );
+  const cycleHead = argv.includes('--cycle-head');
+  argv = argv.filter((v) => v !== '--cycle-head');
   const cadenceArg = argv.indexOf('--basic-hold-cadence');
   const basicHoldCadence =
     cadenceArg < 0 ? BASIC_HOLD_CADENCE : Number(argv.splice(cadenceArg, 2)[1]);
@@ -774,6 +810,7 @@ export async function main(argv: string[]) {
     v4 = args.schema === 'v4' || v5,
     v3 = args.schema === 'v3';
   const layout = youmuLayout(args.schema);
+  if (cycleHead && (!v5 || genericMode)) throw Error('--cycle-head requires Youmu V5');
   const featureVersion = layout?.featureVersion ?? (genericV3 ? 3 : 2);
   if (!['v1', 'v2', 'v3', 'v4', 'v5'].includes(args.schema))
     throw new Error('Unsupported macro schema');
@@ -883,6 +920,7 @@ export async function main(argv: string[]) {
             myonDeliveryGate,
             blocks,
             basicHoldCadence,
+            cycleHead,
           );
         return folder;
       }),
@@ -923,6 +961,7 @@ export async function main(argv: string[]) {
     const meta = {
       blockIds: obsLayout.blockIds,
       macroMode: genericMode ? 'generic' : 'youmu',
+      ...(cycleHead ? { cycleHead: true, cycleFlag: 16 } : {}),
       actionsFingerprint: modelFingerprints().actionsFingerprint,
       layoutFingerprint: obsLayout.fingerprint,
       coordinates: { roundIndex: 'round_index.u32', frameIndex: 'frame_index.u32' },
