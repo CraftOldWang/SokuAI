@@ -32,6 +32,7 @@ export class LiveStateAdapter {
     const last = this.#prior?.tick;
     const reset =
       !last ||
+      last.frame.matchState >= MATCH_PHASE.MATCH_END ||
       (last.seq + 1) >>> 0 !== tick.seq ||
       last.frame.round !== tick.frame.round ||
       last.frame.players.some((p, i) => p.character !== tick.frame.players[i].character);
@@ -162,8 +163,14 @@ export class LiveRunner {
   }
 
   step(tick: WireTick) {
-    if (tick.frame.players[this.#side].character !== 5)
+    const { matchState, players } = tick.frame;
+    if (matchState === MATCH_PHASE.FIGHTING && players[this.#side].character !== 5)
       throw Error('Controlled side must be Youmu');
+    // Exit frames can carry stale character and object data. Reset on the next valid view.
+    if (matchState >= 4 || players[this.#side].character !== 5) {
+      this.reset();
+      return { view: undefined, reset: false, word: 0, action: undefined, input: bridgeInput(0) };
+    }
     const view = this.#adapter.adapt(tick);
     if (view.reset) this.#reset();
     const word = this.#decide(view);

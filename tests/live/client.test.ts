@@ -15,7 +15,7 @@ import {
   encodeTick,
 } from '../../battle/live/wire.ts';
 import { nearestCoverShot } from '../../macro/mechanics/myon.ts';
-import { bridgeInput, LiveRunner, LiveStateAdapter } from '../../agents/neural/live.ts';
+import { bridgeInput, LiveRunner, LiveStateAdapter, neutralTick } from '../../agents/neural/live.ts';
 import { loadModel } from '../../agents/neural/policy.ts';
 import { replayTick } from './replay.ts';
 
@@ -126,6 +126,49 @@ test(
     }
   },
 );
+
+test('live projection normalizes stalls and exits and clears history after match end', async () => {
+  const adapter = new LiveStateAdapter(await loadMatchData());
+  for (const [seq, phase] of [0, 1, 2, 3, 4, 5, 6, 7, 2].entries()) {
+    const tick = neutralTick();
+    tick.seq = seq;
+    tick.frame.matchState = phase;
+    const view = adapter.adapt(decodeTick(encodeTick(tick)));
+    assert.equal(view.state.matchState, phase === 4 ? 3 : Math.min(phase, 5));
+    if (seq === 8) assert.equal(view.reset, true);
+  }
+});
+
+test('continuous live matches resume after exit with a new opponent or a rematch', async () => {
+  const data = await loadMatchData([0, 5]);
+  const policy = await loadModel('models/youmu_ppo_macro_v5_3_final.json');
+  const runner = new LiveRunner(policy, data, 1);
+  let seq = 0;
+  function frame(phase: number, opponent: number, controlled = 5) {
+    const tick = neutralTick();
+    tick.seq = seq++;
+    tick.frame.matchState = phase;
+    tick.frame.players[0].character = opponent;
+    tick.frame.players[1].character = controlled;
+    return tick;
+  }
+  assert.equal(runner.step(frame(2, 5)).reset, true);
+  for (const opponent of [5, 0]) {
+    for (const phase of [5, 6]) {
+      const result = runner.step(frame(phase, 5, phase === 6 && opponent === 0 ? 255 : 5));
+      assert.deepEqual(result.input, { x: 0, y: 0, buttons: 0 });
+      assert.equal(result.action, undefined);
+    }
+    const tick = frame(2, opponent);
+    const next = runner.step(tick);
+    assert.equal(next.reset, true);
+    assert.equal(next.view?.state.phaseFrame, 0);
+    assert.deepEqual(next.input, new LiveRunner(policy, data, 1).step(tick).input);
+    assert.equal(runner.step(frame(2, opponent)).reset, false);
+  }
+  assert.deepEqual(runner.step(frame(4, 0)).input, { x: 0, y: 0, buttons: 0 });
+  assert.throws(() => runner.step(frame(2, 5, 0)), /Controlled side must be Youmu/);
+});
 
 test('causal hit history distinguishes counter openers, unknown followups and late counters', async () => {
   const adapter = new LiveStateAdapter(await loadMatchData());

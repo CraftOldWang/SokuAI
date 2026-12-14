@@ -221,7 +221,6 @@ function readHeader(bytes: Uint8Array) {
 
 /** One decoder per TCP connection. Discard on error or disconnect. */
 export class WireDecoder {
-  private first = true;
   private pending?: { seq: number; frame: Frame; ext?: Ext };
   private partial = new Uint8Array(prefix);
   private used = 0;
@@ -230,7 +229,8 @@ export class WireDecoder {
     const b = view(bytes);
     const { kind, seq } = L.header.read(b, 0);
     const previous = this.pending;
-    if (kind === 1 && this.first) {
+    // A new match may reannounce the controlled seat between complete ticks.
+    if (kind === 1 && !previous) {
       const hello = L.hello.read(b, prefix);
       validHello(hello);
       emit(hello);
@@ -246,7 +246,6 @@ export class WireDecoder {
       this.pending = undefined;
       emit(tick);
     } else throw new Error('Invalid soku_bridge v4 packet order');
-    this.first = false;
   }
 
   push(chunk: Uint8Array): (Hello | WireTick)[];

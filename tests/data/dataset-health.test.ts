@@ -98,6 +98,35 @@ test('gate checks every column, raw and stored values, and the exact reachabilit
   assert.equal(invalid.invalid_token_count, 7);
 });
 
+test('only modern dense values are bounded, but every float file must be finite', async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), 'th123-legacy-health-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const layout = createLayout(track2BlockIds);
+  const width = layout.denseDim + layout.entityCapacity;
+  const dense = new Float32Array(2 * width);
+  dense.fill(1, width);
+  dense[width] = -10;
+  await writeFile(join(folder, 'tokens.i32'), Buffer.alloc(layout.tokenDim * 2 * 4));
+  async function check(self = 42, env = -7158295) {
+    await writeFile(join(folder, 'dense.f32'), dense);
+    await writeFile(join(folder, 'self.f32'), new Float32Array([0, self]));
+    await writeFile(join(folder, 'env.f32'), new Float32Array([0, env]));
+    return writeDatasetHealth(folder, layout, 2, sample, { self: 1, env: 1 });
+  }
+  const pass = await check();
+  assert.equal(pass.passed, true);
+  assert.equal(pass.max_abs_dense, 10);
+  assert.equal(pass.checks.max_abs_dense.value, 10);
+  for (const report of [await check(NaN), await check(42, Infinity)]) {
+    assert.equal(report.passed, false);
+    assert.equal(report.nonfinite_dense, 1);
+  }
+  dense[width] = 11;
+  assert.equal((await check()).checks.max_abs_dense.passed, false);
+  dense[width] = -Infinity;
+  assert.equal((await check()).checks.nonfinite_dense.passed, false);
+});
+
 test('Youmu exemptions require zero, the right roster and the complete audited corpus', async (t) => {
   const folder = await mkdtemp(join(tmpdir(), 'th123-youmu-health-'));
   t.after(() => rm(folder, { recursive: true, force: true }));

@@ -249,9 +249,9 @@ export async function writeDatasetHealth(
         scanDense(resolve(folder, 'env.f32'), legacyWidths.env, rows),
       ])
     : [];
-  const maxAbs = Math.max(observations.maxAbs, ...legacy.map((scan) => scan.maxAbs));
+  // Legacy exports retain unclamped coordinates for v4.3/v5.3 compatibility.
+  const { columns, maxAbs } = observations;
   const nonfinite = [observations, ...legacy].reduce((total, scan) => total + scan.nonfinite, 0);
-  const { columns } = observations;
   const constant = columns.filter((c) => c.is_constant);
   const empty = new Set(constant.filter((c) => c.min === 0).map((c) => c.name));
   const expected = constant

@@ -299,6 +299,13 @@ test('bytewise fragmentation and coalesced triples at sequence wrap', () => {
   assert.deepEqual(new WireDecoder().push(bytes), expected);
 });
 
+test('a repeated Hello is allowed only between ticks', () => {
+  const hello = encodeHello({ control: 0x81, side: 1, cap: 128 });
+  const tick = fixture();
+  assert.equal(new WireDecoder().push(Buffer.concat([hello, tick, hello, tick])).length, 4);
+  assert.throws(() => new WireDecoder().push(Buffer.concat([tick.subarray(0, fSize), hello])), /order/);
+});
+
 test('callback delivers valid messages before parsing a later malformed header', () => {
   const decoder = new WireDecoder();
   const events: number[] = [];

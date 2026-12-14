@@ -141,6 +141,7 @@ test('Wire v4 replay parity with static Route 2, from packet bytes to Input byte
         return { result, packet };
       });
       const { view } = result;
+      assert.ok(view);
       for (const { version, runner, actions, agent } of extra) {
         const check = spy.watch(() => runner.step(decodeTick(bytes)));
         assert.equal(

@@ -240,7 +240,9 @@ function objects(tick: WireTick, data: BattleData, side: Side): ObjectManager {
 }
 
 function phase(value: number): MatchState {
-  if (value === 0 || value === 1 || value === 2 || value === 3 || value === 5) return value;
+  if (value === 0 || value === 1 || value === 2 || value === 3) return value;
+  if (value === 4) return 3; // Giuroll stall is non-fighting but not match end.
+  if (value >= 5) return 5; // Includes exit to character select.
   throw new Error('Unsupported battle phase ' + value);
 }
 
