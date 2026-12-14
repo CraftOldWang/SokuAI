@@ -11,7 +11,12 @@ import { boundFeature, finiteOr } from './range.ts';
 const STAGE_MIN_X = 40;
 const STAGE_MAX_X = 1240;
 /** 把单个角色的连续状态写进调用方提供的浮点数组。 */
-export function writeSelfFeatures(self: PlayerState, out: Float32Array, airborne: boolean) {
+export function writeSelfFeatures(
+  self: PlayerState,
+  out: Float32Array,
+  airborne: boolean,
+  range: 'recipe' | 'legacy' = 'recipe',
+) {
   const dir = self.direction === -1 ? -1 : 1;
   const distFrontWall = dir === 1 ? STAGE_MAX_X - self.positionX : self.positionX - STAGE_MIN_X;
   const distBackWall = dir === 1 ? self.positionX - STAGE_MIN_X : STAGE_MAX_X - self.positionX;
@@ -24,13 +29,14 @@ export function writeSelfFeatures(self: PlayerState, out: Float32Array, airborne
   out[5] = distBackWall / 1280;
   out[6] = self.hp / 10000;
   out[7] = self.spirit / 1000;
-  out[8] = boundFeature(self.maxSpirit / 1000) || 1;
+  out[8] =
+    range === 'legacy' ? (self.maxSpirit || 1000) / 1000 : boundFeature(self.maxSpirit / 1000) || 1;
   out[9] = self.hitstop / 20;
   out[10] = self.airDashCount / 3;
   out[11] = self.groundDashCount / 3;
   out[12] = self.comboCount / 20;
   out[13] = self.comboLimit / 100;
-  out[14] = boundFeature(self.untech / 60, 0, 2);
+  out[14] = range === 'legacy' ? self.untech / 60 : boundFeature(self.untech / 60, 0, 2);
   out[15] = self.poseFrame / 30;
   out[16] = self.currentFrame / 60;
 }

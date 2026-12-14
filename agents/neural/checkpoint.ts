@@ -507,7 +507,16 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
   return {
     ...result,
     arch: 'gru_macro',
-    ...(isLegacyMacro(modelJson) ? { legacyAirborneZero: true, basicHoldCadence: 4 } : {}),
+    ...(isLegacyMacro(modelJson)
+      ? {
+          legacyAirborneZero: true,
+          basicHoldCadence: 4,
+          ...(!genericSchema && {
+            legacyActiveHold: true,
+            defensePlanVersion: modelJson.defensePlanVersion ?? (featureVersion <= 4 ? 1 : 2),
+          }),
+        }
+      : {}),
     selfDim,
     envDim,
     v3,

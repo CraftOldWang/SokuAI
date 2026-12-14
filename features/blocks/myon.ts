@@ -34,17 +34,19 @@ export function writeMyonFeatures(
   data: BattleData,
   cancelContactAge: number,
   mode: 'forecast' | 'static' = 'forecast',
+  range: 'recipe' | 'legacy' = 'recipe',
 ) {
   const p = state.players[side],
     q = state.players[1 - side],
     m = persistentMyon(state, side);
+  const scale = range === 'legacy' ? (value: number) => value : boundFeature;
   const relative = (obj: BattleObject, ref: PlayerState) => [
-    boundFeature(((obj.positionX - ref.positionX) * p.direction) / 1280),
-    boundFeature((obj.positionY - ref.positionY) / 600),
+    scale(((obj.positionX - ref.positionX) * p.direction) / 1280),
+    scale((obj.positionY - ref.positionY) / 600),
   ];
   const velocity = (obj: BattleObject) => [
-    boundFeature((obj.speedX * obj.direction * p.direction) / 20),
-    boundFeature(obj.speedY / 20),
+    scale((obj.speedX * obj.direction * p.direction) / 20),
+    scale(obj.speedY / 20),
   ];
   if (m) {
     const s = m.sequenceId;
@@ -61,8 +63,8 @@ export function writeMyonFeatures(
         +(s === 5),
         +[8, 9, 10].includes(s),
         +(s === 6),
-        boundFeature(m.currentFrame / 90, 0, 2),
-        boundFeature(busy(state, side, data, m) / 90, 0, 2),
+        scale(m.currentFrame / 90, 0, 2),
+        scale(busy(state, side, data, m) / 90, 0, 2),
       ],
       at,
     );
@@ -70,9 +72,9 @@ export function writeMyonFeatures(
   out[at + 15] = +hasMyonFlag(p);
   out[at + 16] = +hasMyonTimer(p);
   const { count, nearest } = nearestCoverShot(state, side);
-  out[at + 17] = boundFeature(count / 4, 0);
+  out[at + 17] = scale(count / 4, 0);
   if (nearest) out.set([...relative(nearest, q), ...velocity(nearest)], at + 18);
-  out[at + 22] = boundFeature(cancelContactAge / 30, 0);
+  out[at + 22] = scale(cancelContactAge / 30, 0);
 }
 
 /** 从 offset 起写分身是否开启、剩余时间和相关标志。 */

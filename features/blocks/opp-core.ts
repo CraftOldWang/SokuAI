@@ -14,6 +14,7 @@ export function writeOpponent(
   side: Side,
   out: Float32Array,
   data?: BattleData,
+  range: 'recipe' | 'legacy' = 'recipe',
 ) {
   const self = state.players[side];
   const opp = state.players[1 - side];
@@ -30,7 +31,7 @@ export function writeOpponent(
   out[7] = opp.spirit / 1000;
   out[8] = opp.hitstop / 20;
   out[9] = opp.comboCount / 20;
-  out[10] = boundFeature(opp.untech / 60, 0, 2);
+  out[10] = range === 'legacy' ? opp.untech / 60 : boundFeature(opp.untech / 60, 0, 2);
   out[11] = opp.poseFrame / 30;
   out[12] = opp.currentFrame / 60;
 

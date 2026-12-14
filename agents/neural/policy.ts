@@ -109,6 +109,7 @@ interface AgentOptions extends MacroCallbacks {
   advanceOptions?: object;
   profiler?: { p2MaskMs: number; p2NnMs: number };
   lazyMask?: boolean;
+  defensePlanVersion?: number;
   opponentPlannerMode?: OpponentPlannerMode;
   youmuPlannerMode?: PlannerMode;
 }
@@ -128,6 +129,7 @@ export function createAgent(
     advanceOptions,
     profiler,
     lazyMask = false,
+    defensePlanVersion = policy.defensePlanVersion,
     opponentPlannerMode = 'forecast',
     youmuPlannerMode = 'forecast',
     onMacro,
@@ -170,6 +172,7 @@ export function createAgent(
       advanceOptions,
       profiler,
       lazyMask,
+      defensePlanVersion,
       staticGeneric:
         opponentPlannerMode === 'static' &&
         policy.macroMode === 'generic' &&
@@ -275,6 +278,7 @@ function createMacroAgent(
     advanceOptions,
     profiler,
     lazyMask,
+    defensePlanVersion,
     staticGeneric,
     staticYoumu,
     onMacro,
@@ -297,6 +301,7 @@ function createMacroAgent(
   const v4 = !!(policy.v4 || policy.v5);
   const v3 = policy.v3 || v4;
   const options = {
+    defensePlanVersion,
     decisionPlans: staticYoumu ? undefined : policy.macroRuntime.createYoumuDecisionPlans?.(),
     youmuPlannerMode: staticYoumu ? 'static' : 'forecast',
     cancelContactAge: 0,
@@ -321,6 +326,7 @@ function createMacroAgent(
     exactHold: v3,
     holdCadence: policy.holdCadence,
     basicHoldCadence: policy.basicHoldCadence,
+    legacyActiveHold: policy.legacyActiveHold,
     plannerMode: staticGeneric || staticYoumu ? 'static' : 'forecast',
     onOutcome: reportOutcome,
   };
