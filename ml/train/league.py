@@ -7,6 +7,8 @@ import hashlib
 import json
 import subprocess
 import sys
+from tempfile import mkdtemp
+from shutil import copyfile
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -63,12 +65,55 @@ def select_counters(previous: dict[str, Any], eligible: list[int], n: int) -> li
     return sorted(eligible, key=lambda c: (wins[c] + 1) / (wins[c] + losses[c] + 2))[:n]
 
 
+def align_stage_log(out: Path, step: int) -> None:
+    """停机时日志可能比检查点多几步。先备份，再只保留已存档的完整更新。"""
+    path = out / "updates.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    if len(lines) < step or any(
+        json.loads(row)["step"] != i + 1 for i, row in enumerate(lines[:step])
+    ):
+        raise ValueError("Training log lacks the checkpoint prefix")
+    if (
+        step
+        and len(lines) == step
+        and (out / "report.json").exists()
+        and read(out / "report.json")["step"] == step
+    ):
+        return
+    backup = Path(mkdtemp(dir=out, prefix="before-resume-"))
+    for name in (
+        "updates.jsonl",
+        "metrics.jsonl",
+        "report.json",
+        "league.json",
+        "recipe.snapshot.json",
+    ):
+        if (out / name).is_file():
+            copyfile(out / name, backup / name)
+
+    def restore(name: str, content: bytes) -> None:
+        temp = out / (name + ".restoring")
+        temp.write_bytes(content)
+        publish(temp, out / name)
+
+    restore("updates.jsonl", b"".join(lines[:step]))
+    if step:
+        restore("report.json", lines[step - 1])
+    if (backup / "metrics.jsonl").exists():
+        samples = (backup / "metrics.jsonl").read_bytes().splitlines(keepends=True)
+        stops = [i + 1 for i, line in enumerate(samples) if b'"train.updates"' in line]
+        end = stops[step - 1] if step and len(stops) >= step else (len(samples) if step else 0)
+        restore("metrics.jsonl", b"".join(samples[:end]))
+
+
 def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     """每阶段独立存档。已完成且方案和权重一致才复用，损坏的输出不覆盖。"""
     out.mkdir(parents=True, exist_ok=True)
     config = out / "plan.json"
     marker = out / "frozen.json"
     actor = out / "actor.json"
+    if not config.exists() and (out / "updates.jsonl").exists():
+        raise ValueError(f"Existing run has no league plan: {out}")
     if config.exists() and load_recipe(config) != plan:
         raise ValueError(f"New plan requires a new stage directory: {out}")
     if marker.exists():
@@ -85,15 +130,19 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     checkpoint = out / ("last.pt" if plan.algorithm == "bc" else "checkpoint.pt")
     remaining = plan.updates
     if (out / "updates.jsonl").exists():
-        if not checkpoint.exists():
-            raise ValueError(f"Unfinished stage without checkpoint: {out}")
         import torch
 
-        step = int(torch.load(checkpoint, map_location="cpu", weights_only=True)["step"])
-        if step > plan.updates or read(out / "report.json")["step"] != step:
-            raise ValueError(f"Report and checkpoint disagree: {out}")
+        step = (
+            int(torch.load(checkpoint, map_location="cpu", weights_only=True)["step"])
+            if checkpoint.exists()
+            else 0
+        )
+        if not 0 <= step <= plan.updates:
+            raise ValueError(f"Invalid checkpoint step: {out}")
+        align_stage_log(out, step)
         remaining -= step
-        command.extend(["--resume", str(checkpoint), "--override", f"updates={remaining}"])
+        if step:
+            command.extend(["--resume", str(checkpoint), "--override", f"updates={remaining}"])
     if remaining:
         print(f"Training {out} ({remaining} updates)", flush=True)
         subprocess.run(command, check=True)
@@ -174,7 +223,7 @@ def export_anchors(args: argparse.Namespace) -> None:
         manifest = manifests / info["file"]
         if digest(manifest) != info["sha256"]:
             raise ValueError(f"Manifest changed: {manifest}")
-        if not dest.exists():
+        if not (dest / "health.json").is_file():
             dest.parent.mkdir(parents=True, exist_ok=True)
             command = [
                 "node",
@@ -190,6 +239,7 @@ def export_anchors(args: argparse.Namespace) -> None:
                 "0",
                 "--allow-unrated",
                 "--compact",
+                "--resume-shards",
                 "--basic-hold-cadence",
                 "4",
                 "--workers",
@@ -257,7 +307,7 @@ def online(
         batchSize=32,
         epochs=2,
         updates=n,
-        saveEvery=max(1, n // 4),
+        saveEvery=min(5, max(1, n // 4)),
         learningRate=0.00005 if main else 0.00015,
         horizonFrames=65000,
         gaeMode="frame",

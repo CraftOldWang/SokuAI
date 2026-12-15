@@ -7,9 +7,23 @@ import torch
 from ml.networks import StateEncoder, Policy, export_weights
 from ml.sampling.league import League, LeagueMember, Results
 from ml.train.cli import main
-from ml.train.league import role_weights, select_counters
+from ml.train.league import role_weights, select_counters, align_stage_log
 from ml.train.curricula import BalancedCurriculum
 from ml.train.recipes import starter, write_snapshot, load_recipe
+
+
+@pytest.mark.parametrize("step", [0, 2])
+def test_interrupted_stage_retains_full_log_and_restores_only_saved_steps(tmp_path, step):
+    raw = b'{"step":1}\n{"step":2}\n{"step":3}\n{"step":'
+    (tmp_path / "updates.jsonl").write_bytes(raw)
+    metric = b'{"kind":"increment","name":"train.updates","value":1}\n'
+    (tmp_path / "metrics.jsonl").write_bytes(metric * 3)
+    align_stage_log(tmp_path, step)
+    assert next(tmp_path.glob("before-resume-*/updates.jsonl")).read_bytes() == raw
+    assert len((tmp_path / "updates.jsonl").read_bytes().splitlines()) == step
+    assert (tmp_path / "metrics.jsonl").read_bytes() == metric * step
+    if step:
+        assert json.loads((tmp_path / "report.json").read_bytes())["step"] == step
 
 
 def test_population_weights_and_selection():

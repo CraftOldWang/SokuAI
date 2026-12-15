@@ -45,7 +45,8 @@ import * as generic from '../../features/generic.ts';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { createReadStream, createWriteStream, closeSync, openSync, writeSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { endianness } from 'node:os';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -711,6 +712,8 @@ export async function main(argv: string[]) {
       argv[8] === 'true',
     );
   const cycleHead = argv.includes('--cycle-head');
+  const resumable = argv.includes('--resume-shards');
+  argv = argv.filter((v) => v !== '--resume-shards');
   const compact = argv.includes('--compact');
   argv = argv.filter((v) => v !== '--cycle-head' && v !== '--compact');
   const cadenceArg = argv.indexOf('--basic-hold-cadence');
@@ -890,6 +893,8 @@ export async function main(argv: string[]) {
     excludePinnedBeforeRead: genericV3,
   });
   const count = Math.min(args.concurrency, selected.length);
+  if (resumable && (!genericV3 || count !== 1 || !compact || !args.verifiedManifest))
+    throw Error('Resumable shards require a verified single-worker compact generic export');
   const hasCardTokens = v4 || genericV3;
   const names = Object.keys(columns(obsLayout, hasCardTokens, compact));
   const workerSchema = genericMode
@@ -919,45 +924,97 @@ export async function main(argv: string[]) {
         })),
       );
     });
-    const shards = await Promise.allSettled(
-      groups.map(async (entries, i) => {
-        const folder = resolve(temporary, `shard-${i}`);
-        const manifest = resolve(folder, 'manifest.json');
-        await mkdir(folder);
-        await writeFile(manifest, JSON.stringify(entries));
-        if (genericMode && count === 1)
-          await worker(
-            manifest,
-            folder,
+    // 每十个视角单独提交。已完成分片按清单、版本和特征布局寻址，重启只重做未提交的一片。
+    const exportPart = async (entries: ExportSelection[], i: number) => {
+      const serialized = JSON.stringify(entries);
+      const key = createHash('sha256')
+        .update(
+          JSON.stringify([
+            'league-v1',
+            args.verifiedManifest,
             workerSchema,
-            myonDeliveryGate,
-            blocks,
+            obsLayout.fingerprint,
+            modelFingerprints().actionsFingerprint,
             basicHoldCadence,
-            cycleHead,
-            compact,
-          );
-        else
-          await startWorker(
-            manifest,
-            folder,
-            workerSchema,
             myonDeliveryGate,
-            blocks,
-            basicHoldCadence,
-            cycleHead,
-            compact,
-          );
-        return folder;
-      }),
-    );
-    const failed = shards.find((result) => result.status === 'rejected');
-    if (failed) throw failed.reason;
+            serialized,
+          ]),
+        )
+        .digest('hex')
+        .slice(0, 24);
+      const cache = resolve(outDir, '.part-' + key);
+      if (
+        resumable &&
+        (await stat(cache).catch((e) => {
+          if (e.code !== 'ENOENT') throw e;
+          return null;
+        }))
+      ) {
+        if (
+          (await realpath(cache)) !== cache ||
+          (await readFile(resolve(cache, 'manifest.json'), 'utf8')) !== serialized
+        )
+          throw Error('Incompatible export shard ' + key);
+        const prior = JSON.parse(await readFile(resolve(cache, 'summary.json'), 'utf8'));
+        if (!Number.isSafeInteger(prior.summary.steps) || prior.summary.steps <= 0)
+          throw Error('Invalid export shard');
+        for (const [name, [dtype, width]] of Object.entries(
+          columns(obsLayout, hasCardTokens, compact),
+        )) {
+          if (
+            (await stat(resolve(cache, name))).size !==
+            prior.summary.steps * width * new dtype(0).BYTES_PER_ELEMENT
+          )
+            throw Error('Incomplete export shard ' + key + '/' + name);
+        }
+        console.log('Reusing verified shard ' + i);
+        return cache;
+      }
+      const folder = resolve(temporary, `shard-${i}`);
+      const manifest = resolve(folder, 'manifest.json');
+      await mkdir(folder);
+      await writeFile(manifest, serialized);
+      if (genericMode && count === 1)
+        await worker(
+          manifest,
+          folder,
+          workerSchema,
+          myonDeliveryGate,
+          blocks,
+          basicHoldCadence,
+          cycleHead,
+          compact,
+        );
+      else
+        await startWorker(
+          manifest,
+          folder,
+          workerSchema,
+          myonDeliveryGate,
+          blocks,
+          basicHoldCadence,
+          cycleHead,
+          compact,
+        );
+      if (!resumable) return folder;
+      await rename(folder, cache);
+      return cache;
+    };
+    const folders: string[] = [];
+    if (resumable) {
+      for (let j = 0; j < groups[0].length; j += 10)
+        folders.push(await exportPart(groups[0].slice(j, j + 10), j / 10));
+    } else {
+      const shards = await Promise.allSettled(groups.map(exportPart));
+      for (const shard of shards) {
+        if (shard.status === 'rejected') throw shard.reason;
+        folders.push(shard.value);
+      }
+    }
     const total = stats(),
       episodes: EpisodeRow[] = [];
     for (const name of names) await writeFile(resolve(outDir, name), '');
-    for (const shard of shards) {
-      if (shard.status === 'rejected') throw shard.reason;
-      const folder = shard.value;
+    for (const folder of folders) {
       const { summary, episodes: rows }: { summary: Stats; episodes: EpisodeRow[] } = JSON.parse(
         await readFile(resolve(folder, 'summary.json'), 'utf8'),
       );
