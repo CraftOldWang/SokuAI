@@ -28,9 +28,14 @@ def complete(report: dict[str, Any]) -> Jobs:
         for row in job["rounds"]:
             a, b = score
             score = row["score"]
-            if not row["ko"] or max(a, b) >= 2 or score not in ([a + 1, b], [a, b + 1]):
+            if (
+                not row["ko"]
+                or max(a, b) >= 2
+                or score not in ([a + 1, b], [a, b + 1], [a + 1, b + 1])
+            ):
                 raise ValueError("Invalid round progression")
-        if max(score) != 2 or job["outcome"] != ("win" if score[0] == 2 else "loss"):
+        expected = "draw" if score[0] == score[1] else "win" if score[0] > score[1] else "loss"
+        if max(score) != 2 or job["outcome"] != expected:
             raise ValueError("Inconsistent match outcome")
         jobs[key] = job
     return jobs
@@ -49,14 +54,21 @@ def summarize(jobs: Jobs, keys: list[Key], reference: Jobs) -> dict[str, Any]:
         group.update({"games": 1, "wins": int(win)})
         counts.update(row["stats"])
         counts.update({"games": 1, "wins": int(win)})
-        previous = 0
+        if row["outcome"] == "draw":
+            counts["draws"] += 1
+            group["draws"] += 1
+        previous = [0, 0]
         for i, r in enumerate(row["rounds"]):
             stage = "late" if i else "first"
             counts[stage + "Rounds"] += 1
-            counts[stage + "Wins"] += r["score"][0] - previous
+            # 双方同时倒地时双方可能各得一分，不能把这小局记为主策略获胜。
+            if all(a > b for a, b in zip(r["score"], previous, strict=True)):
+                counts[stage + "Draws"] += 1
+            else:
+                counts[stage + "Wins"] += r["score"][0] - previous[0]
             counts["net"] += r["net"]
             counts["frames"] += r["frames"]
-            previous = r["score"][0]
+            previous = r["score"]
         if row["rounds"][0]["score"] == [0, 1]:
             counts["firstLoss"] += 1
             counts["comeback"] += int(win)
@@ -106,8 +118,8 @@ if __name__ == "__main__":
     for path, summary in result.items():
         c = summary["counts"]
         print(
-            f"{path} {c['wins']}/{c['games']} | first {c['firstWins']}/{c['firstRounds']} "
-            f"| later {c['lateWins']}/{c['lateRounds']} | comeback {c.get('comeback', 0)}/{c.get('firstLoss', 0)} "
+            f"{path} {c['wins']}/{c['games']} | first {c.get('firstWins', 0)}/{c['firstRounds']} "
+            f"| later {c.get('lateWins', 0)}/{c['lateRounds']} | comeback {c.get('comeback', 0)}/{c.get('firstLoss', 0)} "
             f"| gained {len(summary['gains'])}, lost {len(summary['regressions'])} "
             f"| invalid {len(summary['invalid'])}, cutoff {summary['cutoffs']}, unpaired {summary['omittedComplete']}"
         )

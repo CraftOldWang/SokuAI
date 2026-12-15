@@ -3,7 +3,29 @@ import json
 
 import pytest
 
-from tools.compare_league import compare
+from tools.compare_league import compare, complete, summarize
+
+
+def test_double_knockout_advances_both_scores_but_is_not_a_round_win():
+    game = {
+        "settings": {},
+        "rival": "v43",
+        "charId": 5,
+        "actorSha": "a",
+        "randomSeed": 307001,
+        "side": 1,
+        "outcome": "loss",
+        "stop": "match-complete",
+        "stats": {},
+        "rounds": [
+            {"ko": True, "score": [0, 1], "net": -6521, "frames": 3829},
+            {"ko": True, "score": [1, 2], "net": 0, "frames": 4400},
+        ],
+    }
+    jobs = complete({"settings": {}, "jobs": [game]})
+    result = summarize(jobs, list(jobs), jobs)["counts"]
+    assert result["wins"] == 0
+    assert result["lateDraws"] == 1 and result.get("lateWins", 0) == 0
 
 
 def test_only_scores_shared_completed_seat_pairs(tmp_path):

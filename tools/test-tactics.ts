@@ -236,7 +236,14 @@ for (const tactic of candidates) {
     for (const [key, n] of Object.entries(bot.counts)) add(choices, key, n);
     const score = [view.players[side].roundsWon, view.players[foe].roundsWon];
     // BO3 有两胜才计分，未决出胜负的拖延局不算赢。
-    const outcome = score[0] >= 2 ? 'win' : score[1] >= 2 ? 'loss' : 'cutoff';
+    const outcome =
+      score[0] === 2 && score[1] === 2
+        ? 'draw'
+        : score[0] >= 2
+          ? 'win'
+          : score[1] >= 2
+            ? 'loss'
+            : 'cutoff';
     writeFileSync(
       join(v.out, tactic.name + '-' + j + '.rep'),
       encodeReplay(replay, inputs, view.frame),
@@ -271,6 +278,7 @@ for (const tactic of candidates) {
     charId: tactic.charId,
     hash: sha(JSON.stringify(tactic)),
     wins: rows.filter((r) => r.outcome === 'win').length,
+    draws: rows.filter((r) => r.outcome === 'draw').length,
     losses: rows.filter((r) => r.outcome === 'loss').length,
     cutoffs: rows.filter((r) => r.outcome === 'cutoff').length,
     netPerK:
@@ -302,6 +310,7 @@ for (const tactic of candidates) {
     parent: tactic.parent,
     charId: tactic.charId,
     wins: result.wins,
+    draws: result.draws,
     losses: result.losses,
     cutoffs: result.cutoffs,
     netPerK: Math.round(result.netPerK),

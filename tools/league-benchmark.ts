@@ -256,9 +256,11 @@ for (const [i, rival] of panel.entries()) {
     const outcome =
       result.stop !== 'match-complete'
         ? 'truncated'
-        : rounds.at(-1)!.score[0] >= 2
-          ? 'win'
-          : 'loss';
+        : rounds.at(-1)!.score[0] === rounds.at(-1)!.score[1]
+          ? 'draw'
+          : rounds.at(-1)!.score[0] >= 2
+            ? 'win'
+            : 'loss';
     let verified;
     if (hashes) {
       const bytes = encodeReplay(replay, result.inputPairs, result.finalFrame);
@@ -291,6 +293,7 @@ const summary = {
   invalid,
   total: jobs.length,
   wins: jobs.filter((g) => g.outcome === 'win').length,
+  draws: jobs.filter((g) => g.outcome === 'draw').length,
   losses: jobs.filter((g) => g.outcome === 'loss').length,
   timeouts: jobs.filter((g) => g.outcome === 'truncated').length,
   stats: Object.fromEntries(
