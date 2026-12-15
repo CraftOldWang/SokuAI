@@ -379,7 +379,12 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
             )
             run.sequence_cursor = (cycle, index + 1, torch.empty(0))
 
-            def objective(batch: BCDataset = batch) -> dict[str, Tensor]:
+            def objective(
+                batch: BCDataset = batch,
+                initial: Tensor | None = initial,
+                cycle: int = cycle,
+                index: int = index,
+            ) -> dict[str, Tensor]:
                 nonlocal carry
                 result = _evaluate(run.model, batch, initial, recipe=run.recipe)
                 if stateful:

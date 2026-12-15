@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from random import Random
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
+from random import Random
 from typing import Literal
 
 import torch

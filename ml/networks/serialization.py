@@ -18,10 +18,10 @@ from contracts import (
     action_fingerprint,
     compute_contract_fingerprint,
 )
+from ml.atomic import publish
 
 from .encoder import StateEncoder, create_layout
 from .policy import Policy
-from ml.atomic import publish
 
 
 def fingerprints() -> dict[str, str]:

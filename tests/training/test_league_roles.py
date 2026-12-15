@@ -1,19 +1,19 @@
 import json
 import subprocess
+from dataclasses import asdict, replace
 from pathlib import Path
-from dataclasses import replace, asdict
 
-import torch
 import pytest
+import torch
 
-from ml.networks import Policy, StateEncoder, load_checkpoint, export_weights
-from ml.train.online import online_curriculum, WORKER_SCRIPT
-from ml.train.recipes import starter, parse_recipe
+from ml.datasets import BCDataset
+from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint
+from ml.networks.policy import MACROS
 from ml.rollout import SubprocessWorkerPool
 from ml.sampling import EpisodeSpec
-from ml.datasets import BCDataset
 from ml.train.bc.trainer import train
-from ml.networks.policy import MACROS
+from ml.train.online import WORKER_SCRIPT, online_curriculum
+from ml.train.recipes import parse_recipe, starter
 
 
 @pytest.mark.parametrize("hold", [1, 4])
@@ -82,11 +82,11 @@ def test_generic_bc_checkpoint_identity_and_js_logits(tmp_path: Path, hold: int)
 def test_invalid_role_combinations():
     raw = json.loads(json.dumps(asdict(starter("bc"))))
     for keys in [
-        dict(charId=True),
-        dict(charId=1),
-        dict(charId=20, macroMode="generic"),
-        dict(macroMode="generic", cycleHead=True),
-        dict(macroMode="unknown"),
+        {"charId": True},
+        {"charId": 1},
+        {"charId": 20, "macroMode": "generic"},
+        {"macroMode": "generic", "cycleHead": True},
+        {"macroMode": "unknown"},
     ]:
         with pytest.raises(ValueError):
             parse_recipe({**raw, **keys})

@@ -10,8 +10,8 @@ import torch
 from ml.datasets import BCDataset
 from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
 from ml.networks.policy import CYCLE_HAND, DELAYS, MACROS
-from ml.train.bc.trainer import bc_loss
 from ml.rollout.transport import step_payload
+from ml.train.bc.trainer import bc_loss
 
 
 def test_conditional_probability_and_gradients() -> None:

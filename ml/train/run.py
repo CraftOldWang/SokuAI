@@ -17,11 +17,11 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
+from ml.atomic import publish
 from ml.datasets.demo_windows import DemoSampler
 from ml.networks import Policy, StateEncoder, create_layout, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
 from ml.reporting import ReportWriter
-from ml.atomic import publish
 
 from .curricula.balanced import LookaheadState, QuotaCurriculumState
 from .recipes import Recipe, write_snapshot

@@ -178,7 +178,7 @@ class DemoSampler:
         raw_meta = (path / "meta.json").read_bytes()
         meta = json.loads(raw_meta)
         if not isinstance(meta, dict):
-            raise ValueError("Invalid demo metadata")
+            raise TypeError("Invalid demo metadata")
         if meta.get("cycleHead", False) is not cycle_head:
             raise ValueError("Incompatible demo cycleHead")
         cadence = meta.get("basicHoldCadence", 1)
