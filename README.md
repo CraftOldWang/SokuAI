@@ -9,6 +9,7 @@
 | 从哪里看 | 负责什么 |
 | --- | --- |
 | [训练指南](docs/TRAINING.md) | 环境、外部依赖、录像导出、BC、PPO、回放和正式训练配方 |
+| [训练模块分工](docs/TRAINING.md#modules) | 联盟、单项实验、训练器和模拟器各负责什么，协议升级时检查哪些地方 |
 | [实验记录](docs/EXPERIMENTS.md) | 切卡、联盟、反击脚本、性能和掩码的做法、结果与重试条件 |
 | [战斗接口](env/headless.ts) | 推进一帧、读取观察、保存和恢复局面 |
 | [实机推理](docs/live-soku.md) | 连接 soku_bridge Wire v4，运行妖梦模型或本地 TCP 自检 |

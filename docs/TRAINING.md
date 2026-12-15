@@ -4,6 +4,25 @@
 
 选择试验方向前先看[实验记录](EXPERIMENTS.md)，其中列出了已跑的对照、失败原因和重试条件。
 
+<a id="modules"></a>
+
+## 训练模块怎么分工
+
+启动一代联盟时，`ml.train.league` 决定训练谁、和谁打，`ml.train.stages` 负责启动、续跑和冻结，`ml.train.cli` 按配方调用训练器。单独做切卡、掩码或速度实验也可以直接使用同一个 `train_stage`。
+
+| 要改的行为 | 从哪里开始 | 怎么验 |
+| --- | --- | --- |
+| 谁进入联盟、如何继承历史 | [联盟入口](../ml/train/league.py) | 核对每代 `pool.json` 的角色、权重和对手摘要 |
+| 已有对手抽到多少次 | [对手采样](../ml/sampling/league.py) | 看 `league.json` 的实际胜负与下轮概率，超时另计 |
+| 续训、计时、存档校验 | [共用训练流程](../ml/train/stages.py) | 对齐 `plan.json`、`updates.jsonl` 和 `frozen.json` |
+| 主动作、延迟和切牌概率 | [Python 策略](../ml/networks/policy.py)与 [Node 推理](../agents/neural/neural-agent.ts) | [跨语言对照](../tests/training/test_cycle_head.py)覆盖 55 个主动作的切牌许可和 12 种延迟与切牌编码 |
+| 能否出招、每帧按什么 | [宏动作](../macro/index.ts)和[控制器](../agents/neural/macro-controller.ts) | [模拟器测试](../tests/agents/cycle-head.test.ts)核对按键与实际出招 |
+| 新的针对打法或评分 | [脚本规则](../tools/tactics/)和[固定对手评测](../tools/league-benchmark.ts) | 冻结模型，固定脚本版本和种子，交换席位 |
+
+**兼容性**　[训练进程协议](../contracts/worker-protocol.json)从 v6 升到 v7，增加切卡标志和每场比赛的胜负回传。Python 采集端和 Node 工作端需要配套更新。两端从[动作定义](../contracts/actions.json)读取动作数和延迟档数。旧妖梦策略仍可使用独立切卡动作。换成条件切卡头时，使用与该头对应的数据和权重。
+
+[架构测试](../tests/architecture/)检查跨层引用和战斗核心隔离。[回归指南](../tests/README.md)给出完整命令。
+
 ## 准备环境
 
 ```sh
