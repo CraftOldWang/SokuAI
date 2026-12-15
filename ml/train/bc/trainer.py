@@ -13,6 +13,7 @@ from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import MetricSink
 from ml.datasets import BCDataset
 from ml.networks import Policy, load_checkpoint
+from ml.networks.policy import allow_primary_attempts
 from ml.train.recipes import Recipe
 from ml.train.run import TrainingRun
 
@@ -59,6 +60,7 @@ def _evaluate(
     batch: BCDataset,
     hidden: Tensor | None = None,
     recipe: Recipe | None = None,
+    unmask_primary: bool = False,
 ) -> _Evaluation:
     """展开循环网络，只在监督行计算标签损失。"""
     if hidden is None:
@@ -73,11 +75,14 @@ def _evaluate(
     )
     valid = batch.supervised
     macro = batch.macro[valid]
+    macro_mask = batch.macro_mask[valid] if batch.macro_mask is not None else None
+    if macro_mask is not None and (unmask_primary or (recipe and recipe.unmaskPrimary)):
+        macro_mask = allow_primary_attempts(macro_mask)
     out = model.heads(
         features.transpose(0, 1)[valid],
         state,
         macro,
-        batch.macro_mask[valid] if batch.macro_mask is not None else None,
+        macro_mask,
         batch.delay_mask[valid] if batch.delay_mask is not None else None,
     )
     weight = batch.weights[valid]
@@ -226,7 +231,9 @@ def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
     totals = torch.zeros(len(keys), dtype=torch.float64, device=run.device)
     state = None
     for batch, first in _validation_windows(dataset, run):
-        result = _evaluate(run.model, batch, None if first else state)
+        result = _evaluate(
+            run.model, batch, None if first else state, unmask_primary=run.recipe.unmaskPrimary
+        )
         state = result.hidden
         valid = batch.supervised
         macro = batch.macro[valid]

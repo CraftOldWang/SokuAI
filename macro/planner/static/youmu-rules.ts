@@ -113,6 +113,34 @@ const MOTION = [
   [2, 5, 2],
 ];
 const SPECIAL_PRIORITY = [1, 2, 0, 3];
+
+/** 仅供主动作掩码消融。没有可用计划时也发出标准指令，是否生效由游戏决定。 */
+export function attemptedWords(
+  m: number,
+  facing: number,
+  ground: boolean,
+  previous: number,
+): number[] {
+  let words: number[];
+  if (m <= 4) words = [[0], [FORWARD], [BACK], [DOWN], [DOWN | BACK]][m];
+  else if (m <= 10) words = [JUMP[(m - 5) % 3] | (m >= 8 ? D : 0)];
+  else if (m <= 12) {
+    const dir = m === 11 ? FORWARD : BACK;
+    words = ground ? [dir | D] : [0, dir, 0, dir];
+  } else if (isFlight(m)) words = [D | FLY[m - 13]];
+  else if (m <= 24) words = [D, 0, D | BE_WORD[m - 21]];
+  else if (m <= 27) words = [m === 27 ? 0 : A | (m === 25 ? FORWARD : BACK)];
+  else if (m <= 39) words = [NORMAL_WORD[m - 28]];
+  else if (isDashAttack(m)) words = [D | FORWARD, FORWARD | (A << (m - 40))];
+  else if (isSpecial(m)) {
+    const [a, b, c] = MOTION[(m - 43) >> 1];
+    words = [PAD[a], PAD[b], PAD[c] | ((m - 43) & 1 ? C : B)];
+  } else if (m === 51 || m === 54) words = [BC | (m === 54 ? DOWN : 0)];
+  else if (m === 53) words = [previous & (A | B | C)];
+  else throw Error('Invalid primary attempt');
+  if (words.length === 1 && m !== 53 && words[0] & previous & (A | B | C | BC)) words.unshift(0);
+  return words.map((word) => world(word, facing));
+}
 const SPELL: Record<number, number> = {
   200: 600,
   201: 601,

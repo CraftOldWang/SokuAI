@@ -36,6 +36,13 @@ def cycle_allowed(macro: Tensor, mask: Tensor | None) -> Tensor:
     return legal & (available.unsqueeze(-1) if macro.ndim == mask.ndim else available)
 
 
+def allow_primary_attempts(mask: Tensor) -> Tensor:
+    """消融实验仅放开主宏的选择。槽 52 仍指示当前能否切牌。"""
+    result = torch.ones_like(mask)
+    result[..., CYCLE_HAND] = mask[..., CYCLE_HAND]
+    return result
+
+
 def conditional_logits(delay: Tensor, cycle: Tensor | None) -> Tensor:
     """P(d,c | m) = P(d | m) P(c | m)。采样、重算和 KL 共用 d + 6*c。"""
     if cycle is None:

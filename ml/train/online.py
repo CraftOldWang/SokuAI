@@ -136,6 +136,8 @@ def online_curriculum(
     ]
     if recipe.cycleHead:
         args.append("--cycle-head")
+    if recipe.unmaskPrimary:
+        args.append("--unmask-primary")
     if recipe.leagueMembers:
         profiles = {k: asdict(v) for k, v in recipe.leagueMembers.items()}
         if recipe.leagueBothSides:

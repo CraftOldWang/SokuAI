@@ -117,6 +117,7 @@ class Recipe:
     leagueMembers: dict[str, LeagueMember] | None = None
     pfsp: bool = False
     leagueBothSides: bool = False
+    unmaskPrimary: bool = False
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -165,6 +166,15 @@ def parse_recipe(data: object) -> Recipe:
     for key in ("allowFailedBcGate", "snapshotLuaFallback", "resumeWithNewMix", "cycleHead"):
         if type(data[key]) is not bool:
             raise ValueError("Invalid " + key)
+    if type(data["unmaskPrimary"]) is not bool or (
+        data["unmaskPrimary"]
+        and (
+            not data["cycleHead"]
+            or data["algorithm"] not in ("bc", "ppo")
+            or (data["algorithm"] == "ppo" and data["youmuPlannerMode"] != "static")
+        )
+    ):
+        raise ValueError("unmaskPrimary requires conditional Youmu BC or static PPO")
     if data["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("Invalid device")
     if data["deckPolicy"] not in ("default", "mainstream", "modern", "god"):

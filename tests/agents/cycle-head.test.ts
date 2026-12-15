@@ -69,6 +69,44 @@ test('conditional policy suppresses primary 52, and keys the binary score by the
   }
 });
 
+test('primary-choice ablation emits a real key for an unavailable move without suppressing its attempt', () => {
+  const { view } = match();
+  const opt = { cycleHead: true, youmuPlannerMode: 'static' as const };
+  const original = new MacroController(ctx, opt);
+  const experiment = new MacroController(ctx, { ...opt, unmaskPrimary: true });
+  const frame = view();
+  const old = original.inspect(frame)!;
+  const d = experiment.inspect(frame)!;
+  assert.equal(old.masks.macroMask[33], 0); // ground j.8A
+  assert.deepEqual(d.plannedMask, old.masks.macroMask);
+  assert.equal(d.masks.macroMask[33], 1);
+  assert.equal(d.masks.delayMask[33], 1);
+  assert.equal(d.masks.macroMask[52], old.masks.macroMask[52]);
+  assert.throws(() => original.word({ macroId: 33, delayBucket: 0 }), /Illegal macro/);
+  assert.equal(experiment.word({ macroId: 33, delayBucket: 0 }), INPUT_BITS.A | INPUT_BITS.UP);
+  assert.throws(() => new MacroController(ctx, { unmaskPrimary: true }), /static conditional/);
+});
+
+test('unavailable 623C still sends the direction prefix and C on separate frames', () => {
+  const { runtime, view } = match();
+  const frame = view();
+  frame.state.players[0].spirit = 0;
+  const c = new MacroController(ctx, {
+    cycleHead: true,
+    youmuPlannerMode: 'static',
+    unmaskPrimary: true,
+  });
+  const d = c.inspect(frame)!;
+  assert.equal(d.plannedMask![46], 0);
+  const words = [c.word({ macroId: 46, delayBucket: 0, cycle: true })];
+  for (let i = 0; i < 2; i++) {
+    runtime.step(words.at(-1)!, 0);
+    assert.equal(c.inspect(view()), undefined);
+    words.push(c.word());
+  }
+  assert.deepEqual(words, [264, 2, 74]);
+});
+
 test('an A press consumed by cycling is never labelled as a successful attack', () => {
   const { view, runtime } = match();
   const old = structuredClone(view().state.players[0]);

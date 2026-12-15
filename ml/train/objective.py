@@ -114,6 +114,7 @@ def demo_objective(
     batch: DemoBatch,
     delay_weight: float = 1.0,
     macro_class_weights: DemoMacroClassWeights | None = None,
+    unmask_primary: bool = False,
 ) -> dict[str, Tensor]:
     """Unroll actor memory through the demo and score the eligible decisions."""
     if isinstance(batch, SampledDemoBatch):
@@ -135,7 +136,14 @@ def demo_objective(
     delay = batch.delay.flatten().index_select(0, rows).long()
     macro_mask = batch.macro_mask.flatten(0, 1).index_select(0, rows).bool()
     delay_mask = batch.delay_mask.flatten(0, 1).index_select(0, rows)
-    out = model.heads(features, state, macro, macro_mask, delay_mask, critic=False)
+    if unmask_primary:
+        from ml.networks.policy import allow_primary_attempts
+
+        choice = allow_primary_attempts(macro_mask)
+        macro_rows = torch.arange(len(macro), device=macro.device)
+    else:
+        choice = macro_mask
+    out = model.heads(features, state, macro, choice, delay_mask, critic=False)
     macro_logits = out.macro_logits.index_select(0, macro_rows)
     macro_labels = macro.index_select(0, macro_rows)
     macro_count = macro_rows.new_full((), macro_rows.numel())

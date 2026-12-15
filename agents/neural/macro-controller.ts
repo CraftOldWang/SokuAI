@@ -39,6 +39,7 @@ import {
 import type { AgentContext, FrameView } from '../frame-agent.ts';
 import { isFighting } from '../../battle/queries/index.ts';
 import { genericStaticMask } from '../../macro/planner/static/generic.ts';
+import { attemptedWords } from '../../macro/planner/static/youmu-rules.ts';
 
 export const defaultSemantics = Object.freeze(loadWorkerProtocolContract().recurrentSemantics);
 export type PlannerMode = 'forecast' | 'static';
@@ -63,11 +64,14 @@ export interface MacroOptions {
   holdCadence?: number;
   basicHoldCadence?: number;
   cycleHead?: boolean;
+  /** 实验开关。保留决策时机和延迟选择，让策略也能尝试原掩码外的主动作。 */
+  unmaskPrimary?: boolean;
 }
 /** 同一决策点的观测和合法掩码，resetRecurrent 标记此前发生过记忆重置。 */
 export interface Decision {
   readonly observation: FeatureBuffers;
   readonly masks: MacroMasks;
+  readonly plannedMask?: Uint8Array;
   readonly frame: number;
   readonly round: number;
   /** 为真时，消费这次决策前应按约定重置循环记忆。 */
@@ -100,6 +104,7 @@ export class MacroController {
   #roundChanged = true;
   #view?: FrameView;
   #decision?: Decision;
+  #attempt: number[] = [];
   /** 绑定本方和特征布局，并通知观察器开始新的一局。 */
   constructor(context: AgentContext, options: MacroOptions = {}, observer?: RecurrentObserver) {
     this.#context = context;
@@ -116,6 +121,8 @@ export class MacroController {
       (this.#generic ? options.opponentPlannerMode : options.youmuPlannerMode) ?? 'forecast';
     if (plannerMode !== 'forecast' && plannerMode !== 'static')
       throw RangeError('Invalid Youmu planner mode');
+    if (options.unmaskPrimary && (!options.cycleHead || plannerMode !== 'static'))
+      throw Error('Primary attempts require a static conditional Youmu policy');
     this.#observer = observer;
     this.#observer?.reset(this.semantics);
     this.#settings = {
@@ -129,6 +136,7 @@ export class MacroController {
       holdCadence: options.holdCadence,
       basicHoldCadence: options.basicHoldCadence,
       cycleHead: options.cycleHead ?? false,
+      unmaskPrimary: !!options.unmaskPrimary,
       actionable: true,
       exactHold: true,
       v3: true,
@@ -172,12 +180,14 @@ export class MacroController {
       }
       this.#roundChanged = true;
       this.#round = currentRound;
+      this.#attempt.length = 0;
       this.#executor = this.#generic
         ? createGenericMacroExecutor(settings)
         : createYoumuMacroExecutor(settings);
     }
     this.#clock(state, side);
-    if (this.#executor.needsDecision(state)) {
+    if (this.#attempt.length && !isFighting(state)) this.#attempt.length = 0;
+    if (!this.#attempt.length && this.#executor.needsDecision(state)) {
       let observation: FeatureBuffers | undefined;
       let masks: MacroMasks | undefined;
       if (this.#generic && settings.plannerMode === 'forecast' && rankGeneric) {
@@ -214,9 +224,25 @@ export class MacroController {
           observation = this.observation(view);
           this.#observer?.observe(observation, false);
         }
+        let plannedMask: Uint8Array | undefined;
+        if (settings.unmaskPrimary) {
+          plannedMask = masks.macroMask;
+          const macroMask = new Uint8Array(MACRO_COUNT).fill(1);
+          macroMask[CYCLE_HAND] = plannedMask[CYCLE_HAND];
+          const delayMask = masks.delayMask.slice();
+          for (let m = 0; m < MACRO_COUNT; m++)
+            if (!plannedMask[m] && m !== CYCLE_HAND) delayMask[m] = 1;
+          masks = {
+            ...masks,
+            macroMask,
+            delayMask,
+            legalMacroCount: MACRO_COUNT - 1 + macroMask[CYCLE_HAND],
+          };
+        }
         this.#decision = {
           observation,
           masks,
+          ...(plannedMask ? { plannedMask } : {}),
           frame,
           round: currentRound,
           resetRecurrent: this.#pendingReset,
@@ -268,11 +294,14 @@ export class MacroController {
         !(delayMask[macroId] & (1 << delayBucket))
       )
         throw RangeError('Illegal macro or delay bucket');
-      this.#executor.startMacro(state, macroId, DELAY_BUCKETS[delayBucket], plans);
+      if (this.#decision.plannedMask && !this.#decision.plannedMask[macroId]) {
+        const p = state.players[this.#settings.side];
+        this.#attempt = attemptedWords(macroId, p.direction, !p.airborne, p.prevWord);
+      } else this.#executor.startMacro(state, macroId, DELAY_BUCKETS[delayBucket], plans);
       this.#decision = undefined;
     } else if (action) throw Error('Forced frame does not accept actions');
     if (!isFighting(state)) return 0;
-    const word = this.#executor.nextWord(state);
+    const word = this.#attempt.length ? this.#attempt.shift()! : this.#executor.nextWord(state);
     return action?.cycle ? word | INPUT_BITS.CHANGE_CARD : word;
   }
 }

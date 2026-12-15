@@ -17,6 +17,7 @@ export type FrozenTactic = {
   hash: string;
   targetHash: string;
   targetTemperature: number;
+  unmaskPrimary?: boolean;
   base: { path: string; hash: string } | null;
   development: TacticScore;
   validation: TacticScore;

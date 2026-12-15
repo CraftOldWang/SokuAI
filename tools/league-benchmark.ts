@@ -36,6 +36,7 @@ const { values: v } = parseArgs({
     temp: { type: 'string', default: '0' },
     'clear-memory': { type: 'boolean' },
     'disable-cycle': { type: 'boolean' },
+    'unmask-primary': { type: 'boolean' },
     'save-replays': { type: 'string', default: '0' },
   },
 });
@@ -69,6 +70,7 @@ const settings = {
   temp,
   clearMemory: !!v['clear-memory'],
   disableCycle: !!v['disable-cycle'],
+  ...(v['unmask-primary'] ? { unmaskPrimary: true } : {}),
   limit,
 };
 mkdirSync(v.out, { recursive: true });
@@ -117,6 +119,7 @@ for (const [i, rival] of panel.entries()) {
       cycleToClone: 0,
       spells: 0,
       attacks: 0,
+      unplanned: 0,
       decisions: 0,
     };
     const examples: { frame: number; round: number; top: number; after: number; action: number }[] =
@@ -139,12 +142,14 @@ for (const [i, rival] of panel.entries()) {
         : backend,
       {
         temperature: temp,
+        unmaskPrimary: v['unmask-primary'],
         youmuPlannerMode: 'static',
         semantics: v['clear-memory']
           ? { ...model.options.semantics!, resetOnRound: true }
           : model.options.semantics,
-        onDecision({ masks }, action) {
+        onDecision({ masks, plannedMask }, action) {
           stats.decisions++;
+          if (plannedMask && !plannedMask[action.macroId]) stats.unplanned++;
           macro = action.macroId;
           dpPrefix = false;
           if (macro >= 28 && macro <= 51) stats.attacks++;

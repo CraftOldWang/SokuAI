@@ -212,6 +212,46 @@ node tools/league-benchmark.ts --model output/league/ab-memory/main/actor.json -
 
 ### 采集性能
 
+#### 模拟器与推理分开计时
+
+`SOKU_WASM_SIMD=1` 让新配方和冻结的旧 JSON 模型用 WebAssembly SIMD 计算适用的矩阵层。默认使用原 JS 内核。旧版热更新或共享权重、双精度权重以及输出行数不适合分组的层沿用 JS。每个向量同时累加两行，每行按原始列顺序做双精度乘加，写回时转为 float32。字节码随源码提交，可用 WABT 1.0.37 的 `wat2wasm agents/neural/linear.wat -o agents/neural/linear.wasm` 重建。
+
+```powershell
+node tools/bench-simulation.ts --model output/cycle/ppo/actor.json --rival output/league/ab-script/main/actor.json --rival output/league/anchors/c0/actor.json --frames 3000 --rounds 4 --out output/league/bench-sim.json
+```
+
+该命令在同一进程交替运行 JS、SIMD 和固定输入重放，默认用静态规划。每轮核对完整双人输入与终态指纹。结果为含过场的模拟帧吞吐，完整训练另看 `updates.jsonl` 中的 `train.total_fps`。计时机上还运行其他任务时，宜交替复测。固定形状的神经矩阵适合这条加速路径。纯录像推进没有模型推理。
+
+#### 是否需要过滤主动作
+
+训练配方可选 `"unmaskPrimary": true`。这个对照只对带条件切卡头的妖梦开放，PPO 使用静态规划。BC 的交叉熵包含表外主动作，PPO 对同一动作集合采样和重算概率。学习方若选择表外招式，执行器发送标准按键序列，模拟器决定按键后果。PPO 按原选择记账。原决策时机、合法招式的延迟和切卡条件仍由规划器提供，表外招式从零延迟开始。表外尝试次数不等于游戏拒绝次数。
+
+冻结陪练可以在出招前按得分顺序试查可行候选。学习方需要对当前动作分布计分。例如三个动作的原概率分别为 60%、30%、10%，屏蔽第一项后，后两项的采样和 PPO 重算概率都是 75%、25%。放开主动作时，第一次选中第一项就尝试该动作，保留原来的 60%。
+
+在 BC 和 PPO 两步都使用 `--override unmaskPrimary=true`，实战评测加 `--unmask-primary`。评测省略该选项可测同一个模型加回主动作掩码后的表现。默认配置继续筛选主动作。为比较训练对掩码的依赖，先按相同录像组、种子和预算从头训练两组。
+
+```powershell
+python -m tools.mask_pair bc --recipe output/cycle/bc/recipe.snapshot.json --root output/perf/mask-pair --updates 450 --quiet
+python -m tools.mask_pair ppo --recipe output/cycle/ppo/recipe.snapshot.json --root output/perf/mask-pair --workers 2 --envs 24 --updates 80 --seed 301 --quiet
+python -m tools.action_mask_audit --dataset output/cycle/bc_data --out output/perf/audit-bc.json output/perf/mask-pair/open/bc/checkpoint.pt output/perf/mask-pair/legal/bc/checkpoint.pt
+node tools/league-benchmark.ts --model output/perf/mask-pair/open/ppo-301/actor.json --unmask-primary --panel tools/league-panel.json --games 2 --temp 0.55 --out output/perf/open-test
+node tools/league-benchmark.ts --model output/perf/mask-pair/legal/ppo-301/actor.json --panel tools/league-panel.json --games 2 --temp 0.55 --out output/perf/legal-test
+```
+
+配对命令会依次运行 `open` 和 `legal`，并确保各自使用对应的 BC 检查点。BC 未通过就绪检查时，探索性 PPO 实验可加 `--experimental-bc`。脚本对战命令同样接受 `--unmask-primary`。
+
+验证脚本按完整小局重建隐藏状态。报告同时给出未过滤首选落在表外的占比、两个采样温度下的表外概率质量、重新过滤前后的准确率。三项都以可监督的回放决策为样本。实战评测另报 `unplanned`，并保留超时计数。只要宏执行仍需规划器，这项实验就只回答筛选对训练的影响。
+
+#### 完整训练用时
+
+选取已冻结的单工作进程联盟，保留该轮全部对手、牌组、起始策略与随机种子，交替运行 JS 与 SIMD、预测与静态规划。可通过 `--alternate-node` 另传一份可执行文件路径。运行时只为该子进程选择对应版本。
+
+```powershell
+python -m tools.bench_league --generation output/league/gen-02 --out output/perf/league-throughput --rounds 2 --warm 2 --steps 6 --quiet
+```
+
+报告使用预热后的完整更新耗时计算 FPS 和每秒决策数，另列包含启动、预热、冷却、存档的总秒数。比较同一规划器时核对最终策略摘要。切换规划器会改变部分动作和战局长度，需同时看每秒决策数和实际执行率。
+
 在线 PPO 会先推进已返回结果的进程。每个环境仍采满同样的决策步数，补局按原步号和环境编号抽样。首次分配和同一步有多个空位时，优先均分通用角色。GRPO 按存活分支压缩批次，逐步同步以保留原采样顺序。
 
 看板按更新展示以下指标。比较两次运行时，固定配方、起始权重和种子，跳过预热更新，用总帧数除以对应的累计秒数。

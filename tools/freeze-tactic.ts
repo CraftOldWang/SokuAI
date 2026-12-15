@@ -20,6 +20,7 @@ type Report = {
     scripts: string;
     scriptHash: string;
     only?: string;
+    unmaskPrimary?: boolean;
     characters?: string;
     games: number;
     seed: number;
@@ -101,6 +102,7 @@ export function qualify(dev: Report, validation: Report, name: string): FrozenTa
     cfg = dev.cfg;
   if (
     a.candidate.hash !== b.candidate.hash ||
+    !!cfg.unmaskPrimary !== !!validation.cfg.unmaskPrimary ||
     (['hash', 'baseHash', 'temp', 'cap'] as const).some((k) => cfg[k] !== validation.cfg[k]) ||
     !!cfg.base !== !!validation.cfg.base ||
     !!cfg.base !== !!cfg.baseHash
@@ -114,6 +116,7 @@ export function qualify(dev: Report, validation: Report, name: string): FrozenTa
     hash: a.candidate.hash,
     targetHash: cfg.hash,
     targetTemperature: cfg.temp,
+    ...(cfg.unmaskPrimary ? { unmaskPrimary: true } : {}),
     base: cfg.base ? { path: cfg.base, hash: cfg.baseHash! } : null,
     development: a.summary,
     validation: b.summary,

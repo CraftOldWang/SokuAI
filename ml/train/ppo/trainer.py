@@ -160,6 +160,7 @@ def optimize(
                 run.demo_sampler.sample(),
                 r.demoDelayWeight,
                 macro_class_weights=r.demoMacroClassWeights,
+                unmask_primary=r.unmaskPrimary,
             )
             losses["loss"] = losses["loss"] + r.demoCoef * demo["demo_loss"]
             losses.update(demo)

@@ -22,6 +22,7 @@ const { values: v } = parseArgs({
     scripts: { type: 'string' },
     only: { type: 'string' },
     characters: { type: 'string' },
+    'unmask-primary': { type: 'boolean' },
     out: { type: 'string' },
     games: { type: 'string', default: '2' },
     seed: { type: 'string', default: '71231' },
@@ -73,6 +74,7 @@ const cfg = {
   scriptHash: sha(scriptBytes),
   only: v.only,
   characters: v.characters,
+  unmaskPrimary: !!v['unmask-primary'],
   games,
   seed,
   temp,
@@ -123,10 +125,15 @@ for (const tactic of candidates) {
       round = -1,
       previousDamage = -100,
       previousHit = -100;
+    let targetDecisions = 0,
+      unplanned = 0;
     const target = new NeuralFrameAgent(model.fork(), {
       temperature: temp,
       youmuPlannerMode: 'static',
-      onDecision: (_, a) => {
+      unmaskPrimary: v['unmask-primary'],
+      onDecision: (d, a) => {
+        targetDecisions++;
+        if (d.plannedMask && !d.plannedMask[a.macroId]) unplanned++;
         primary = MACRO_NAMES[a.macroId];
         if (a.macroId >= 28 && a.macroId <= 51) lastAttack = primary;
       },
@@ -249,6 +256,8 @@ for (const tactic of candidates) {
       crushed,
       crushes,
       maxFramesWithoutDamage: longest,
+      targetDecisions,
+      unplanned,
       lastFrameWithoutDamage: endOfStreak,
       openings,
     });

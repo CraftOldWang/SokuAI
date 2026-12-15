@@ -9,7 +9,7 @@ import torch
 
 from ml.datasets import BCDataset
 from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
-from ml.networks.policy import CYCLE_HAND, DELAYS, MACROS
+from ml.networks.policy import CYCLE_HAND, DELAYS, MACROS, allow_primary_attempts
 from ml.rollout.transport import step_payload
 from ml.train.bc.trainer import bc_loss
 
@@ -41,6 +41,46 @@ def test_conditional_probability_and_gradients() -> None:
     with pytest.raises(ValueError):
         step_payload([(0, 46, DELAYS)])
     assert len(step_payload([(0, 46, DELAYS)], cycle_head=True)) == 12
+
+
+def test_primary_ablation_preserves_cycle_and_penalizes_unavailable_alternatives():
+    net = Policy(StateEncoder(("self", "actions"), 8), cycle_head=True)
+    mask = torch.zeros((2, MACROS), dtype=torch.bool)
+    mask[:, 0] = True
+    mask[1, CYCLE_HAND] = True
+    inputs = torch.randn(2, 8)
+    action = torch.zeros(2, dtype=torch.long)
+    result = net.heads(
+        inputs,
+        inputs,
+        action,
+        allow_primary_attempts(mask),
+        torch.ones_like(mask, dtype=torch.long),
+    )
+    assert (result.macro_logits.isfinite().sum(1) == MACROS - 1).all()
+    assert result.cycle_logits.isfinite().tolist() == [False, True]
+    assert not mask[:, 28].any()
+    (-result.log_prob(action).mean()).backward()
+    assert net.macro_head.bias.grad[28] > 0
+    assert net.macro_head.bias.grad[CYCLE_HAND] == 0
+
+
+@torch.no_grad()
+def test_sampling_and_ppo_use_the_same_probability_with_and_without_mask():
+    net = Policy(StateEncoder(("self", "actions"), 8), cycle_head=True)
+    x = torch.zeros(1, 8)
+    allowed = torch.zeros(1, MACROS, dtype=torch.bool)
+    allowed[:, [1, 2]] = True
+    net.macro_head.bias.fill_(-1000)
+    net.macro_head.bias[:3] = torch.log(torch.tensor([0.6, 0.3, 0.1]))
+    delay = torch.zeros(1, dtype=torch.long)
+    for mask, chosen, expected in [(allowed, 1, 0.75), (allow_primary_attempts(allowed), 0, 0.6)]:
+        bits = mask.long()
+        action = torch.tensor([chosen])
+        actor = net.heads(x, x, action, mask, bits)
+        ppo = net.joint(x, mask, bits)
+        torch.testing.assert_close(actor.log_prob(delay), ppo.selected(action, delay))
+        assert float(actor.log_prob(delay).exp()) == pytest.approx(expected)
 
 
 def test_bc_cycle_and_node_parity(tmp_path: Path) -> None:
