@@ -252,7 +252,7 @@ def online(
         rewardTerms=("winLoss", "damage"),
         opponentMix=role_weights(members) if main else {name: 1.0 for name in members},
         leagueMembers=members,
-        pfsp=main and not args.uniform,
+        pfsp=main and args.pfsp,
         leagueBothSides=args.both_sides,
     )
 
@@ -397,7 +397,7 @@ def retain_rounds(plan: Recipe, folder: Path) -> Recipe:
 
 
 def refit(args: argparse.Namespace) -> None:
-    """复用同一轮的起始策略、种子及预算，可插入已复测的脚本，无需重训旧对手。"""
+    """复用原起点和预算，默认继承抽样方式和种子，无需重训旧对手。"""
     if not args.previous or not args.out or args.previous.resolve() == args.out.resolve():
         raise ValueError("refit requires --previous and a separate --out")
     plan = load_recipe(args.previous / "main" / "plan.json")
@@ -412,8 +412,10 @@ def refit(args: argparse.Namespace) -> None:
         for path in args.tactic:
             add_tactic(members, path)
         plan = replace(plan, leagueMembers=members, opponentMix=role_weights(members))
-    if args.uniform:
-        plan = replace(plan, pfsp=False)
+    if args.pfsp is not None:
+        plan = replace(plan, pfsp=args.pfsp)
+    if args.seed is not None:
+        plan = replace(plan, seed=args.seed)
     if args.both_sides:
         plan = replace(plan, leagueBothSides=True)
     if args.retain_rounds:
@@ -515,7 +517,12 @@ def main() -> None:
         action="store_true",
         help="Allow exploratory PPO from BC that missed an existing gate",
     )
-    p.add_argument("--uniform", action="store_true", help="Use fixed role weights without PFSP")
+    sampling = p.add_mutually_exclusive_group()
+    sampling.add_argument(
+        "--uniform", dest="pfsp", action="store_false", help="Use fixed role weights"
+    )
+    sampling.add_argument("--pfsp", action="store_true", help="Prioritize opponents by win rate")
+    p.set_defaults(pfsp=None)
     p.add_argument("--both-sides", action="store_true", help="Randomize the learner seat per match")
     p.add_argument(
         "--retain-rounds",
@@ -524,7 +531,9 @@ def main() -> None:
     )
     p.add_argument("--device", choices=("cuda", "cpu", "auto"), default="auto")
     p.add_argument("--planner", choices=("forecast", "static"), default="forecast")
-    p.add_argument("--seed", type=int, default=7)
+    p.add_argument(
+        "--seed", type=int, help="Base seed (default 7). On refit, override the main seed directly"
+    )
     p.add_argument("--bc-updates", type=int, default=400)
     p.add_argument("--main-updates", type=int, default=80)
     p.add_argument("--counter-updates", type=int, default=80)
@@ -532,6 +541,13 @@ def main() -> None:
     p.add_argument("--envs", type=int, default=8)
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args()
+    if args.seed is not None and args.seed < 0:
+        p.error("--seed must be nonnegative")
+    if args.phase != "refit":
+        if args.seed is None:
+            args.seed = 7
+        if args.pfsp is None:
+            args.pfsp = True
     if min(args.bc_updates, args.main_updates, args.counter_updates, args.workers, args.envs) < 1:
         p.error("Expected positive budgets")
     if args.quiet:

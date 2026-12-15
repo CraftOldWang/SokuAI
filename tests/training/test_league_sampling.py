@@ -88,6 +88,58 @@ def test_automatic_counters_check_readiness_and_allow_a_script_round(tmp_path: P
     assert select_counters({}, [13], 0) == []
 
 
+@pytest.mark.parametrize(
+    "original, flags, expected, seed",
+    [
+        (False, [], False, 537),
+        (True, [], True, 537),
+        (False, ["--pfsp"], True, 537),
+        (True, ["--uniform", "--seed", "0"], False, 0),
+        (False, ["--seed", "538"], False, 538),
+        (False, ["--seed", "538", "--pfsp"], True, 538),
+    ],
+)
+def test_refit_reuses_opponents_and_changes_only_requested_fields(
+    tmp_path: Path, monkeypatch, original, flags, expected, seed
+):
+    source, dest = tmp_path / "source", tmp_path / "refit"
+    (source / "main").mkdir(parents=True)
+    checkpoint = source / "start.pt"
+    checkpoint.write_bytes(b"starting weights")
+    actor = source / "actor.json"
+    actor.write_text("{}")
+    members = {"anchor-5": LeagueMember(str(actor), 5, "anchor")}
+    plan = replace(
+        starter("ppo"),
+        initWeights=str(checkpoint),
+        leagueMembers=members,
+        opponentMix={"anchor-5": 1.0},
+        pfsp=original,
+        seed=537,
+    )
+    league.write(source / "main/plan.json", asdict(plan))
+    pool = {
+        "members": asdict(plan)["leagueMembers"],
+        "weights": plan.opponentMix,
+        "digests": {"anchor-5": league.digest(actor)},
+    }
+    league.write(source / "pool.json", pool)
+    runs = []
+    monkeypatch.setattr(league, "train_stage", lambda *args: runs.append(args))
+    cli = ["league", "refit", "--previous", str(source), "--out", str(dest)]
+    monkeypatch.setattr(sys, "argv", cli + flags)
+    league.main()
+    assert runs == [(replace(plan, seed=seed, pfsp=expected), dest / "main", False)]
+    assert league.read(dest / "pool.json") == pool
+
+
+@pytest.mark.parametrize("flags", [["--uniform", "--pfsp"], ["--seed", "-1"]])
+def test_refit_rejects_invalid_sampling_arguments(monkeypatch, flags):
+    monkeypatch.setattr(sys, "argv", ["league", "refit", *flags])
+    with pytest.raises(SystemExit, match="2"):
+        league.main()
+
+
 def test_two_generations_carry_frozen_scripts_and_verify_restarts(tmp_path: Path, monkeypatch):
     initial = tmp_path / "seed"
     anchor = tmp_path / "anchors/c5"
@@ -177,7 +229,9 @@ def test_two_generations_carry_frozen_scripts_and_verify_restarts(tmp_path: Path
     key = "exploiter-script-safe-check"
     assert old["digests"][key] == new["digests"][key]
     assert new["digests"]["history-02"] == league.digest(first / "main/actor.json")
-    assert load_recipe(second / "main/plan.json").initWeights == str(first / "main/checkpoint.pt")
+    second_plan = load_recipe(second / "main/plan.json")
+    assert second_plan.initWeights == str(first / "main/checkpoint.pt")
+    assert second_plan.seed == 237 and second_plan.pfsp
     frozen = league.read(second / "main/frozen.json")
     assert frozen["cost"]["decisions"] == 4 * 128
     assert frozen["cost"]["elapsedSeconds"] >= frozen["cost"]["updateSeconds"] > 0
