@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from shutil import copyfile
 from tempfile import mkdtemp
+from time import perf_counter
 from typing import Any
 
 from ml.atomic import publish
@@ -129,6 +130,39 @@ def verify_frozen(folder: Path) -> None:
         raise ValueError(f"Frozen model changed: {folder}")
 
 
+def stage_cost(folder: Path, start: int, end: int, elapsed: float) -> dict[str, int | float]:
+    """只统计本次实际运行的更新。总耗时含子进程启动、验证、存档和静音间隔。"""
+    frames = decisions = supervised = 0
+    update_ms = 0.0
+    count = 0
+    with (folder / "updates.jsonl").open(encoding="utf8") as stream:
+        for i, line in enumerate(stream, 1):
+            if i <= start:
+                continue
+            row = json.loads(line)
+            if row["step"] != i or i > end:
+                raise ValueError("Unexpected stage log sequence")
+            metrics = row["metrics"]
+            frames += int(metrics.get("frames", 0))
+            decisions += int(metrics.get("decisions", 0))
+            supervised += int(metrics.get("batch_supervised_rows", 0))
+            update_ms += (
+                metrics["train_ms"] if row.get("algorithm") == "bc" else metrics["update_wall_ms"]
+            )
+            count += 1
+    if count != end - start:
+        raise ValueError("Missing stage log entries")
+    return {
+        "fromStep": start,
+        "updates": count,
+        "elapsedSeconds": elapsed,
+        "updateSeconds": update_ms / 1000,
+        "frames": frames,
+        "decisions": decisions,
+        "supervisedRows": supervised,
+    }
+
+
 def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     """每阶段独立存档。已完成且方案和权重一致才复用，损坏的输出不覆盖。"""
     out.mkdir(parents=True, exist_ok=True)
@@ -162,9 +196,22 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
         remaining -= step
         if step:
             command.extend(["--resume", str(checkpoint), "--override", f"updates={remaining}"])
+    cost = None
     if remaining:
         print(f"Training {out} ({remaining} updates)", flush=True)
+        start = perf_counter()
         subprocess.run(command, check=True)
+        cost = stage_cost(out, plan.updates - remaining, plan.updates, perf_counter() - start)
+        volume = (
+            f"{cost['supervisedRows']} supervised rows"
+            if plan.algorithm == "bc"
+            else f"{cost['decisions']} rollout decisions"
+        )
+        print(
+            f"{out}: {cost['elapsedSeconds']:.1f}s elapsed, "
+            f"{cost['updateSeconds']:.1f}s updating, {volume}",
+            flush=True,
+        )
     if read(out / "report.json")["step"] != plan.updates:
         raise ValueError("Incomplete stage")
     write(
@@ -173,6 +220,7 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
             "actor": digest(actor),
             "checkpoint": digest(out / "checkpoint.pt"),
             "steps": plan.updates,
+            "cost": cost,
         },
     )
 

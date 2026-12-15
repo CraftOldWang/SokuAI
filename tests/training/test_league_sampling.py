@@ -18,6 +18,7 @@ from ml.train.league import (
     eligible_counters,
     role_weights,
     select_counters,
+    stage_cost,
 )
 from ml.train.recipes import load_recipe, starter, write_snapshot
 
@@ -34,6 +35,28 @@ def test_interrupted_stage_retains_full_log_and_restores_only_saved_steps(tmp_pa
     assert (tmp_path / "metrics.jsonl").read_bytes() == metric * step
     if step:
         assert json.loads((tmp_path / "report.json").read_bytes())["step"] == step
+
+
+def test_resumed_cost_counts_only_new_updates(tmp_path):
+    metrics = {"frames": 321, "decisions": 80, "update_wall_ms": 250}
+    log = tmp_path / "updates.jsonl"
+    log.write_text("".join(json.dumps({"step": i, "metrics": metrics}) + "\n" for i in range(1, 4)))
+    assert stage_cost(tmp_path, 1, 3, 2.5) == {
+        "fromStep": 1,
+        "updates": 2,
+        "elapsedSeconds": 2.5,
+        "updateSeconds": 0.5,
+        "frames": 642,
+        "decisions": 160,
+        "supervisedRows": 0,
+    }
+    with pytest.raises(ValueError, match="Missing"):
+        stage_cost(tmp_path, 1, 4, 2.5)
+    log.write_text(
+        '{"algorithm":"bc","step":1,"metrics":{"train_ms":90,"batch_supervised_rows":45}}\n'
+    )
+    cost = stage_cost(tmp_path, 0, 1, 1.25)
+    assert cost["updateSeconds"] == 0.09 and cost["supervisedRows"] == 45
 
 
 def test_population_weights_and_selection():
@@ -162,6 +185,8 @@ def test_two_generations_carry_frozen_scripts_and_verify_restarts(tmp_path: Path
     assert new["digests"]["history-02"] == league.digest(first / "main/actor.json")
     assert load_recipe(second / "main/plan.json").initWeights == str(first / "main/checkpoint.pt")
     frozen = league.read(second / "main/frozen.json")
+    assert frozen["cost"]["decisions"] == 4 * 128
+    assert frozen["cost"]["elapsedSeconds"] >= frozen["cost"]["updateSeconds"] > 0
     league.main()
     assert league.read(second / "main/frozen.json") == frozen
     (first / "main/actor.json").write_bytes(b"changed")
