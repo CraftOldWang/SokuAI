@@ -121,6 +121,15 @@ python -m ml.train.league evolve --previous output/league/ab-script --out output
 
 每个 BO3 使用固定对手。每代先随机排序所有成员，各派发一次。之后按真人 BC 35%、历史妖梦 20%、克星 30%、变体 15% 分配基础权重，组内均分。变体复用对应 BC 权重，改变温度、延迟温度和训练组中有记录的牌组。PFSP 根据每个对手独立统计的胜率乘以 `0.1 + (1 - p)²` 后整体归一化。p 使用一胜一负先验，平局计半胜，超时只计次数。每次更新后仅改变随后新抽取的对局，已排队的对手保留。固定基础权重对照可加 `--uniform`。
 
+在同一批对手上比较抽样方式时，用 `refit` 读取原来的起点、对手和预算。默认继承主策略种子和抽样方式。`--uniform` 固定各组比例，`--pfsp` 动态抽样，两项互斥。`refit --seed` 直接指定主策略种子，`evolve --seed` 指定生成本代各阶段种子的基数，默认 7。
+
+```powershell
+python -m ml.train.league refit --previous output/league/gen-05 --out output/league/check-fixed --uniform --seed 538
+python -m ml.train.league refit --previous output/league/gen-05 --out output/league/check-pfsp --pfsp --seed 538
+```
+
+两组的 `pool.json` 应相同，`main/plan.json` 只有 `pfsp` 不同。若保持同一批克星只换训练种子，两次都从同一个 `--previous` 复训。见[第五代对照](EXPERIMENTS.md#gen5)。
+
 每代的 `pool.json` 列出角色、载入路径、摘要和初始权重。`main/league.json` 持续记录各成员的胜负、平局、超时和下一批采样概率。主策略、克星的网络参数与联盟计分同时写进各自检查点。
 
 新训练阶段的 `frozen.json` 还记录 `cost`。其中 `elapsedSeconds` 是本次训练子进程的实际用时，包含启动、验证、静音冷却和写盘。`updateSeconds` 累加在线采样与更新用时，BC 时只累计优化用时。比较等预算 PPO 优先看 `decisions / elapsedSeconds`，另看帧数和完整比赛数。断点续训时从 `fromStep` 后的更新开始统计，旧结果直接复用时保留原记录。
