@@ -20,6 +20,7 @@ type Report = {
     scripts: string;
     scriptHash: string;
     only?: string;
+    characters?: string;
     games: number;
     seed: number;
     temp: number;
@@ -40,6 +41,7 @@ function assess(report: Report, name: string, validation: boolean) {
     JSON.parse(verified(cfg.scripts, cfg.scriptHash).toString('utf8')),
     cfg.only,
     !!cfg.base,
+    cfg.characters,
   );
   if (
     !Number.isSafeInteger(cfg.games) ||

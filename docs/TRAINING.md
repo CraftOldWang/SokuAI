@@ -149,6 +149,13 @@ node tools/test-tactics.ts --model output/league/ab-script/main/actor.json --scr
 node tools/test-tactics.ts --model output/league/ab-script/main/actor.json --scripts tools/tactics/response-pair.json --seed 5026309 --games 20 --cap 32000 --temp 0.55 --out output/tactics/pair-script55
 ```
 
+单个纯规则模板可以用 `--characters all` 在 20 名角色上试打，或指定逗号分隔的角色编号。每个实例使用单独的名称和指纹。例如 `guard-c1` 是魔理沙，`guard-c11` 是射命丸文。模板沿用对手动作编号，换的是脚本方角色。已复测的魔理沙对手可用 `--tactic tools/tactics/guard-c1.tactic.json` 加入，文的脚本可留作跨角色测试。
+
+```powershell
+node tools/test-tactics.ts --model output/league/ab-script/main/actor.json --scripts tools/tactics/guard.json --characters all --seed 1530021 --games 2 --cap 32000 --out output/tactics/character-screen
+node tools/test-tactics.ts --model output/league/ab-script/main/actor.json --scripts tools/tactics/guard.json --characters 1,11 --only guard-c1 --seed 11429371 --games 20 --cap 32000 --out output/tactics/marisa-check
+```
+
 ### 对齐不同模型的成绩
 
 固定组使用 `tools/league-panel.json`。另有 `tools/league-transfer-panel.json`，使用前一组未纳入的 12 个角色脚本。每一组内对比时保持对手、开局、温度一致。以下命令只计入所有模型在相同种子下两边都打完的比赛，同时给出因错误、超时和配对不全而排除的数量。

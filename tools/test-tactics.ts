@@ -21,6 +21,7 @@ const { values: v } = parseArgs({
     base: { type: 'string' },
     scripts: { type: 'string' },
     only: { type: 'string' },
+    characters: { type: 'string' },
     out: { type: 'string' },
     games: { type: 'string', default: '2' },
     seed: { type: 'string', default: '71231' },
@@ -57,7 +58,12 @@ const base = v.base ? load(v.base) : undefined;
 if (model.options.charId !== 5 || model.options.macroMode !== 'youmu')
   throw Error('Expected a Youmu target');
 const scriptBytes = readFileSync(inputPath(v.scripts));
-const candidates = selectTactics(JSON.parse(scriptBytes.toString('utf8')), v.only, !!base);
+const candidates = selectTactics(
+  JSON.parse(scriptBytes.toString('utf8')),
+  v.only,
+  !!base,
+  v.characters,
+);
 const cfg = {
   target: v.model,
   hash,
@@ -66,6 +72,7 @@ const cfg = {
   scripts: v.scripts,
   scriptHash: sha(scriptBytes),
   only: v.only,
+  characters: v.characters,
   games,
   seed,
   temp,

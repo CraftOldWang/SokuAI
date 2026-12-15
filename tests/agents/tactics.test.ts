@@ -19,6 +19,21 @@ const rule = { name: 'poke', when: { distance: [0, 500] }, actions: ['WALK_FORWA
 const tactic = readTactic({ name: 'close-in', charId: 5, rules: [rule] });
 const control = readTactic({ name: 'control', charId: 5, rules: [] });
 
+test('transfer one ruleset across characters and reproduce the frozen Marisa response', async () => {
+  const template = JSON.parse(readFileSync('tools/tactics/guard.json', 'utf8'));
+  const roster = selectTactics(template, undefined, false, 'all');
+  assert.equal(roster.length, 20);
+  const single = selectTactics(template, 'guard-c1', false, '1,11');
+  assert.equal(single.length, 1);
+  const frozen = await loadFrozenTactic('tools/tactics/guard-c1.tactic.json');
+  assert.deepEqual(single[0], frozen().opponent.spec);
+  assert.deepEqual(roster[1], single[0]);
+  assert.throws(() => selectTactics(template, undefined, true, '1'));
+  assert.throws(() => selectTactics(template, undefined, false, '1,1'));
+  assert.throws(() => selectTactics(template, undefined, false, '5,20'));
+  assert.throws(() => selectTactics([tactic, tactic], undefined, false, '1,11'));
+});
+
 test('published tactics use exactly the rules compared in the paired challenge', async () => {
   const panel = selectTactics(JSON.parse(readFileSync('tools/tactics/response-pair.json', 'utf8')));
   for (const spec of panel) {

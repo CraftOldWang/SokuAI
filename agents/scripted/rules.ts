@@ -107,9 +107,26 @@ export function readTactic(doc: unknown): Tactic {
 }
 
 /** 单独复测一个候选时，自动带上同组的无干预基线。 */
-export function selectTactics(raw: unknown, only?: string, hybrid = false) {
+export function selectTactics(raw: unknown, only?: string, hybrid = false, characters?: string) {
   if (!Array.isArray(raw)) throw Error('Expected a list of tactics');
-  const all = raw.map(readTactic);
+  let all = raw.map(readTactic);
+  if (characters !== undefined) {
+    if (
+      hybrid ||
+      all.length !== 1 ||
+      !all[0].rules.length ||
+      (characters !== 'all' && !/^(?:[0-9]|1[0-9])(?:,(?:[0-9]|1[0-9]))*$/.test(characters))
+    )
+      throw Error('Expected one pure tactic and characters all or IDs 0..19');
+    const roles =
+      characters === 'all'
+        ? Array.from({ length: 20 }, (_, i) => i)
+        : characters.split(',').map(Number);
+    const template = all[0];
+    all = roles.map((charId) =>
+      readTactic({ ...template, name: template.name + '-c' + charId, charId }),
+    );
+  }
   if (!all.length || new Set(all.map((r) => r.name.toLowerCase())).size !== all.length)
     throw Error('Empty or duplicate tactics');
   const selected =
