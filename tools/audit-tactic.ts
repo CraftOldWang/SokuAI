@@ -24,6 +24,48 @@ type Series = {
   rows: Game[];
 };
 
+/** 同一小局内，妖梦上次 66A 掉血后再用 66A 时，是否又掉血。 */
+export function track66A() {
+  const counts = {
+    attempts: 0,
+    targetLostHp: 0,
+    scriptLostHp: 0,
+    afterLoss: 0,
+    repeatLoss: 0,
+    longestLossStreak: 0,
+  };
+  let active = false,
+    hurt = false,
+    landed = false,
+    streak = 0;
+  function frame(fighting: boolean, action: number, targetHurt: boolean, scriptHurt: boolean) {
+    if (!fighting) streak = 0;
+    if (!fighting || action !== 305) {
+      active = false;
+      return;
+    }
+    // 连续处于动作 305 的帧合为一次尝试。两方可同时掉血，每方最多计一次。
+    if (!active) {
+      counts.attempts++;
+      if (!hurt) streak = 0;
+      if (streak > 0) counts.afterLoss++;
+      active = true;
+      hurt = landed = false;
+    }
+    if (targetHurt && !hurt) {
+      hurt = true;
+      counts.targetLostHp++;
+      if (streak > 0) counts.repeatLoss++;
+      counts.longestLossStreak = Math.max(counts.longestLossStreak, ++streak);
+    }
+    if (scriptHurt && !landed) {
+      landed = true;
+      counts.scriptLostHp++;
+    }
+  }
+  return { frame, counts };
+}
+
 export async function audit(folder: string, name: string) {
   if (!/^[\w-]{1,64}$/.test(name)) throw Error('Invalid tactic name');
   const series: Series = JSON.parse(readFileSync(inputPath(join(folder, name + '.json')), 'utf8'));
@@ -33,7 +75,13 @@ export async function audit(folder: string, name: string) {
   assert.equal(series.rows.length, cfg.games);
   const data = await loadMatchData([5, charId]);
   const pairs = new Map<string, number>();
-  const rows: (Game & { file: string; sha256: string; nDP: number; numCaught: number })[] = [];
+  const rows: (Game & {
+    file: string;
+    sha256: string;
+    nDP: number;
+    numCaught: number;
+    target66A: ReturnType<typeof track66A>['counts'];
+  })[] = [];
   for (const [i, r] of series.rows.entries()) {
     const file = join(folder, name + '-' + i + '.rep'),
       bytes = readFileSync(inputPath(file));
@@ -47,6 +95,7 @@ export async function audit(folder: string, name: string) {
     // 输入末字仅存帧号低 16 位。整圈展开到不小于输入帧数。
     let tag = bytes.readUInt16LE(bytes.length - 2);
     while (tag < rep.frameCount) tag += 65536;
+    const dash = track66A();
     let frames = 0,
       dealt = 0,
       lost = 0,
@@ -64,6 +113,7 @@ export async function audit(folder: string, name: string) {
       const fighting = state.matchState === MATCH_PHASE.FIGHTING;
       if (!fighting) lastHit = -99;
       step(rep.player1.inputWords[idx] ?? 0, rep.player2.inputWords[idx] ?? 0);
+      dash.frame(fighting, opponentAction, b > other.hp, a > self.hp);
       if (!fighting) continue;
       frames++;
       dealt += Math.max(0, b - other.hp);
@@ -99,10 +149,18 @@ export async function audit(folder: string, name: string) {
       score,
       nDP,
       numCaught,
+      target66A: dash.counts,
     });
   }
   const total = (key: 'frames' | 'dealt' | 'lost' | 'nDP' | 'numCaught') =>
     rows.reduce((s, r) => s + r[key], 0);
+  const target66A = track66A().counts;
+  for (const { target66A: stats } of rows) {
+    for (const key of Object.keys(target66A) as (keyof typeof target66A)[]) {
+      if (key === 'longestLossStreak') target66A[key] = Math.max(target66A[key], stats[key]);
+      else target66A[key] += stats[key];
+    }
+  }
   return {
     name,
     model: cfg.hash,
@@ -113,6 +171,7 @@ export async function audit(folder: string, name: string) {
     lost: total('lost'),
     dpOpenings: total('nDP'),
     dashOr6A: total('numCaught'),
+    target66A,
     actionsAtOpening: Object.fromEntries([...pairs].sort((a, b) => b[1] - a[1])),
     rows,
   };

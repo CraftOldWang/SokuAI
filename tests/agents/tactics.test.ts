@@ -13,11 +13,32 @@ import { createLayout } from '../../features/index.ts';
 import { sha256 } from '../../scenarios/snapshots/provenance.ts';
 import { checkTactic, loadFrozenTactic } from '../../env/tactics.ts';
 import { qualify } from '../../tools/freeze-tactic.ts';
+import { track66A } from '../../tools/audit-tactic.ts';
 
 const data = await loadMatchData([5, 6]);
 const rule = { name: 'poke', when: { distance: [0, 500] }, actions: ['WALK_FORWARD', 'WAIT'] };
 const tactic = readTactic({ name: 'close-in', charId: 5, rules: [rule] });
 const control = readTactic({ name: 'control', charId: 5, rules: [] });
+
+test('count repeat losses on distinct 66A attempts within one round', () => {
+  const { frame, counts } = track66A();
+  for (const lost of [true, true, false, true]) {
+    frame(true, 200, true, false);
+    frame(true, 305, false, false);
+    frame(true, 305, lost, true);
+    frame(true, 305, lost, true);
+  }
+  frame(false, 305, true, false);
+  frame(true, 305, true, false);
+  assert.deepEqual(counts, {
+    attempts: 5,
+    targetLostHp: 4,
+    scriptLostHp: 4,
+    afterLoss: 2,
+    repeatLoss: 1,
+    longestLossStreak: 2,
+  });
+});
 
 test('transfer one ruleset across characters and reproduce the frozen Marisa response', async () => {
   const template = JSON.parse(readFileSync('tools/tactics/guard.json', 'utf8'));
