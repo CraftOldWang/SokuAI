@@ -43,7 +43,7 @@ import type { BattleState, BattleData, Side, PlayerState } from '../../../battle
 // measureForensics 从指定录像视角累计攻防事件。
 import assert from 'node:assert/strict';
 import { initialize, fighting, guard, crush, stepper } from '../benchmarks/pressure-engine.ts';
-const { animation, signedLimit } = await import('../../../battle/queries/replay.ts');
+import { animation, signedLimit } from '../../../battle/queries/replay.ts';
 
 const SPELLS = new Set([600, 601, 602, 603, 604, 605, 606, 607, 608, 612]);
 const myonCommand: Record<number, number> = {

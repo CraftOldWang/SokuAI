@@ -1,7 +1,6 @@
 import type { BattleState, Side, PlayerState } from '../../../battle/types.ts';
-import { guard, crush } from '../benchmarks/pressure-engine.ts';
-const { cloneWindows, cloneSpell } = await import('../../analyzers/combat-audit.ts');
-const { hasCoverShot } = await import('../../../macro/mechanics/myon.ts');
+import { cloneWindows, cloneSpell, guard, crush } from '../../analyzers/combat-audit.ts';
+import { hasCoverShot } from '../../../macro/mechanics/myon.ts';
 
 const isAttack = (id: number) => id >= 300 && id < 690;
 const isKnockedDown = (id: number) => id >= 90 && id <= 99;
