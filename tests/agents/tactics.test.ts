@@ -122,6 +122,37 @@ for (const charId of [5, 6])
     assert.throws(() => bot.reset({ ...ctx, charId: 4 }), /mismatch/);
   });
 
+test('frozen rules can skip one-frame waits without changing either seat’s inputs', () => {
+  const spec = readTactic({
+    name: 'idle-test',
+    charId: 6,
+    rules: [
+      { name: 'wait-open', when: { enemy: 0 }, actions: ['WAIT'] },
+      { name: 'recover', when: { self: [300, 699] }, actions: ['ACTIVATE_TOP_CARD', 'WAIT'] },
+      { name: 'poke', when: {}, actions: ['A', 'BACK_HIGH_GUARD', 'WAIT'] },
+    ],
+  });
+  for (const side of [0, 1] as const) {
+    const s = startMatch(data, side ? 5 : 6, 413, 14, side ? 6 : 5);
+    const step = replayStepper(s, data);
+    const full = new RuleAgent(spec),
+      fast = new RuleAgent(spec, undefined, true);
+    for (const agent of [full, fast]) agent.reset({ side, seed: 413, charId: 6, data });
+    let active = 0;
+    for (let i = 0; i < 100; i++) {
+      const view = { ...createBattleView(s), state: s };
+      const expected = full.step(view);
+      assert.equal(fast.step(view), expected, 'seat ' + side + ' tick ' + i);
+      if (expected) active++;
+      const other = i < 5 ? 0 : INPUT_BITS.DOWN;
+      if (side) step(other, expected);
+      else step(expected, other);
+    }
+    assert.ok(active > 0 && full.counts['wait-open'] > 0);
+    assert.equal(fast.counts['wait-open'], undefined);
+  }
+});
+
 test('a no-intervention control reproduces the original greedy policy frame by frame', () => {
   const state = startMatch(data, 5, 3531, 14, 5),
     step = replayStepper(state, data);

@@ -81,5 +81,5 @@ export async function loadFrozenTactic(path: string) {
   const bytes = doc.base ? await readFile(inputPath(doc.base.path)) : null;
   if (bytes && sha256(bytes) !== doc.base!.hash) throw Error('Changed tactic base');
   const base = bytes ? decodeMacroModel(JSON.parse(bytes.toString('utf8'))) : null;
-  return () => ({ charId: spec.charId, opponent: new RuleAgent(spec, base?.fork()) });
+  return () => ({ charId: spec.charId, opponent: new RuleAgent(spec, base?.fork(), true) });
 }

@@ -166,8 +166,11 @@ export class RuleAgent implements FrameAgent {
   lastMacro = 'WAIT';
   lastAttack = 'none';
   counts: Record<string, number> = {};
-  constructor(doc: Tactic, base?: InferenceBackend) {
+  readonly #inputsOnly: boolean;
+  constructor(doc: Tactic, base?: InferenceBackend, inputsOnly = false) {
     this.spec = readTactic(doc);
+    // 训练只消费双人输入。逐条统计规则命中时仍要记录所有 WAIT 决策。
+    this.#inputsOnly = inputsOnly && doc.charId !== 5 && !base;
     if (!base && !doc.rules.length) throw Error('Control requires a base model');
     if (base && (doc.charId !== 5 || base.options?.macroMode !== 'youmu'))
       throw Error('Tactic fallback requires Youmu');
@@ -202,12 +205,14 @@ export class RuleAgent implements FrameAgent {
             youmuPlannerMode: 'static',
             opponentPlannerMode: 'forecast',
           },
-      {
-        reset: (sem) => base?.reset(sem),
-        observe: (input) => {
-          this.#output = base?.infer(input);
-        },
-      },
+      this.#inputsOnly
+        ? undefined
+        : {
+            reset: (sem) => base?.reset(sem),
+            observe: (input) => {
+              this.#output = base?.infer(input);
+            },
+          },
     );
   }
   step(view: FrameView) {

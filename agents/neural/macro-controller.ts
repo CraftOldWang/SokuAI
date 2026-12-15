@@ -194,10 +194,18 @@ export class MacroController {
         // 冻结对手无需把完整掩码发回 Python。先确认有决策，再对得分最高的候选逐个仿真。
         if (!isKnownForcedTick(state, side, settings.charId, settings.data)) {
           using session = createLazyPlanSession(state, side, settings);
-          if (session.hasDecision()) {
+          // 纯规则陪练只需输出按键。等待只持续一帧，和强制帧的空输入相同。
+          // 神经策略须先确定决策点再推进记忆，训练采样也始终保留完整掩码。
+          const inputOnly =
+            !this.#observer &&
+            !settings.onOutcome &&
+            settings.basicHoldCadence === 1 &&
+            settings.holdCadence === 1;
+          const preferred = inputOnly ? rankGeneric().find(session.planSingleMacro) : undefined;
+          if (preferred !== 0 && session.hasDecision(preferred)) {
             observation = this.observation(view);
-            this.#observer!.observe(observation, false);
-            const m = rankGeneric().find(session.planSingleMacro);
+            this.#observer?.observe(observation, false);
+            const m = preferred ?? rankGeneric().find(session.planSingleMacro);
             if (m === undefined) throw Error('Missing legal generic macro');
             const selected = session.completeMacro(m);
             const macroMask = new Uint8Array(MACRO_COUNT),
