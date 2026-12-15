@@ -101,6 +101,20 @@ node tools/league-benchmark.ts --model output/league/gen-01/main/actor.json --pa
 
 每对比赛共用开局种子并交替席位。对比模型时沿用同一份对手清单、推理温度和种子。脚本错误写进 `invalid`，统计对照时仅使用双方都完成的配对。回放保存在指定目录并逐帧校验。切卡统计区分按键、真实换牌、623C 中换牌、623C 转 602/605 和换牌后转 602/605。可加 `--disable-cycle` 检查同一切卡模型关闭二元头后的表现。
 
+用 `--mirror-counter` 可从当前主策略再初始化一名妖梦陪练，对战冻结的原策略。某个克星在训练里从未战胜目标时，保留这次试验记录，跳过该成员。没有合格克星时按比例分配其余组的权重。`pool.json` 的 `trials` 列出训练结果，强度比较仍使用独立的固定对手组。
+
+### 专项切卡对照
+
+用以下命令验证“623C 过程中把后排分身牌换到牌顶再发动”。固定起手测试只指定 623C 和零延迟，后续由策略自行决定。只统计脚本按相同规则能实际完成取消的起始局面。完整对局另用 `league-benchmark.ts` 验证。
+
+```powershell
+node tools/collect-cycle-windows.ts --model output/cycle/ppo/actor.json --out output/cycle/lab
+python -m tools.fit_cycle --source output/cycle/ppo --examples output/cycle/lab --dataset output/cycle/bc_data --out output/cycle/timing
+node tools/league-card-audit.ts --model output/cycle/ppo/actor.json --model output/cycle/timing/actor.json --out output/league/card-timing.json
+```
+
+教学样本使用独立的角色与距离。模拟器会尝试提前切卡，只有原策略确实发动目标分身的样本才用于正例，同时加入无分身的局面。拟合只更新等待动作对应的一行切卡参数，使用 BC 训练组中的非 623C 局面约束普通场景下的切卡概率。数据目录要有与训练时一致的 `split.json` 和 `acts.i16`。
+
 ### 跨小局记忆
 
 当 `recurrentSemantics.resetOnRound=false`，BC 会识别相邻的同录像、同视角、连续回合，按整场分配到连续窗口。窗口间带入上段末尾的 GRU 状态，梯度只在当前窗口传播。换比赛或视角时重置，断点记录窗口位置和隐藏状态。控制器会在每小局重建动作执行器和逐帧历史。评测可加 `--clear-memory` 在同一权重上强制清空跨回合记忆。对照时另训一份训练和推理都清空记忆的策略，分开统计首局与后续小局。

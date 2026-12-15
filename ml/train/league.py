@@ -46,9 +46,12 @@ def digest(path: Path) -> str:
 
 def role_weights(members: dict[str, LeagueMember]) -> dict[str, float]:
     counts = Counter(m.role for m in members.values())
-    if set(counts) != set(SHARES):
-        raise ValueError("Expected anchors, history, exploiters and styles")
-    return {name: SHARES[member.role] / counts[member.role] for name, member in members.items()}
+    if not {"anchor", "history", "style"} <= set(counts):
+        raise ValueError("Expected anchors, history and styles")
+    mass = sum(SHARES[k] for k in counts)
+    return {
+        name: SHARES[member.role] / (counts[member.role] * mass) for name, member in members.items()
+    }
 
 
 def select_counters(previous: dict[str, Any], eligible: list[int], n: int) -> list[int]:
@@ -378,11 +381,20 @@ def evolve(args: argparse.Namespace) -> None:
     if not set(counters) <= set(args.characters):
         raise ValueError("Missing selected counter anchor")
     seed = args.seed + generation * 100
-    for c in counters:
-        rival = folder / f"counter-{c}"
-        plan = online(args, args.root / "anchors" / f"c{c}", {key: members[key]}, False, seed + c)
+    trials: dict[str, dict[str, Any]] = {}
+    candidates = [(str(c), c, args.root / "anchors" / f"c{c}", seed + c) for c in counters]
+    if args.mirror_counter:
+        candidates.append(("mirror", 5, source, seed + 25))
+    for label, c, initial, trial_seed in candidates:
+        rival = folder / f"counter-{label}"
+        plan = online(args, initial, {key: members[key]}, False, trial_seed)
         train_stage(plan, rival, args.quiet)
-        members[f"exploiter-{generation:02}-{c}"] = LeagueMember(
+        results = read(rival / "league.json")["results"][key]
+        # 针对策略至少要实际击败过一次目标。全败和只有截断的候选保留审计记录。
+        trials[label] = {"charId": c, "accepted": results["win"] > 0, **results}
+        if not trials[label]["accepted"]:
+            continue
+        members[f"exploiter-{generation:02}-{label}"] = LeagueMember(
             str(rival / "actor.json"), c, "exploiter", 0.6
         )
     if args.counters_only:
@@ -394,6 +406,7 @@ def evolve(args: argparse.Namespace) -> None:
         "weights": plan.opponentMix,
         "digests": {k: digest(Path(m.path)) for k, m in members.items()},
         "counters": counters,
+        "trials": trials,
     }
     if (folder / "pool.json").exists() and read(folder / "pool.json") != pool:
         raise ValueError("Generation already contains a different pool")
@@ -456,6 +469,11 @@ def main() -> None:
     p.add_argument("--counters", type=character_ids)
     p.add_argument("--counter-count", type=int, default=1, choices=(1, 2, 3))
     p.add_argument("--counters-only", action="store_true")
+    p.add_argument(
+        "--mirror-counter",
+        action="store_true",
+        help="Also train a response from the current main policy",
+    )
     p.add_argument(
         "--experimental-bc",
         action="store_true",

@@ -101,6 +101,9 @@ def _diagnostics(
         "clip_fraction": (change.abs() > clip).float().mean(),
         "explained_variance": 1 - residual_variance / (returns.var(correction=0) + 1e-8),
         "residual_variance": residual_variance,
+        "attack_rate": ((batch.macro >= 28) & (batch.macro <= 51)).float().mean(),
+        "wait_rate": (batch.macro == 0).float().mean(),
+        "guard_rate": ((batch.macro == 2) | (batch.macro == 4)).float().mean(),
     }
     if output.cycle_logits is not None:
         eligible = ~output.cycle_logits.isneginf()
