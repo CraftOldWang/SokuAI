@@ -1,0 +1,114 @@
+{
+  "kind": "tactic-v1",
+  "tactic": {
+    "name": "guard-j2b",
+    "charId": 19,
+    "rules": [
+      {
+        "name": "recover",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "chase",
+        "when": {
+          "self": 415
+        },
+        "actions": [
+          "DASH_FORWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "follow",
+        "when": {
+          "self": 406
+        },
+        "actions": [
+          "6C",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "shoot",
+        "when": {
+          "self": 210,
+          "height": [
+            1,
+            800
+          ]
+        },
+        "actions": [
+          "2B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "land",
+        "when": {
+          "height": [
+            1,
+            800
+          ]
+        },
+        "actions": [
+          "WAIT"
+        ]
+      },
+      {
+        "name": "step-away",
+        "when": {
+          "recentBlock": [
+            0,
+            12
+          ]
+        },
+        "actions": [
+          "HIGH_JUMP_BACKWARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "crouch",
+        "when": {},
+        "actions": [
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  "hash": "b4284e80513f83fbf28eb21dbf40715bff380c51d1a4e7d6d5ae758aa72cdfe1",
+  "targetHash": "83c4aa4abacf23b7995e4e76f38127844c280f78b584c05bde75594845f9b5ca",
+  "targetTemperature": 0.55,
+  "base": null,
+  "development": {
+    "seed": 24158111,
+    "games": 4,
+    "wins": 4,
+    "winsBySide": [
+      2,
+      2
+    ],
+    "controlWins": null
+  },
+  "validation": {
+    "seed": 25241651,
+    "games": 20,
+    "wins": 20,
+    "winsBySide": [
+      10,
+      10
+    ],
+    "controlWins": null
+  }
+}

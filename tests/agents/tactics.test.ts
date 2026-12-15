@@ -15,7 +15,7 @@ import { checkTactic, loadFrozenTactic } from '../../env/tactics.ts';
 import { qualify } from '../../tools/freeze-tactic.ts';
 import { track66A } from '../../tools/audit-tactic.ts';
 
-const data = await loadMatchData([5, 6]);
+const data = await loadMatchData([5, 6, 19]);
 const rule = { name: 'poke', when: { distance: [0, 500] }, actions: ['WALK_FORWARD', 'WAIT'] };
 const tactic = readTactic({ name: 'close-in', charId: 5, rules: [rule] });
 const control = readTactic({ name: 'control', charId: 5, rules: [] });
@@ -81,6 +81,32 @@ test('the validated counter preset runs without a base model', async () => {
   assert.equal(opponent.step(view()), INPUT_BITS.FORWARD);
   assert.equal(opponent.lastMacro, '623C');
   assert.equal(opponent.lastRule, 'counter-dash');
+});
+
+test('Suwako blocks a low hit and follows up with j2B on either side', async () => {
+  const spawn = await loadFrozenTactic('tools/tactics/guard-j2b.tactic.json');
+  for (const side of [0, 1] as const) {
+    const { charId, opponent } = spawn();
+    assert.equal(charId, 19);
+    const state = startMatch(data, side ? 5 : charId, 19, 14, side ? charId : 5);
+    state.players[1].positionX = state.players[0].positionX + 72;
+    const step = replayStepper(state, data);
+    const diagnostic = new RuleAgent(opponent.spec);
+    for (const agent of [opponent, diagnostic]) agent.reset({ side, seed: 19, charId, data });
+    const actions: number[] = [];
+    for (let i = 0; i < 96; i++) {
+      const view = { ...createBattleView(state), state };
+      const word = opponent.step(view);
+      assert.equal(word, diagnostic.step(view));
+      const low = i === 0 ? INPUT_BITS.DOWN | INPUT_BITS.A : 0;
+      if (side) step(low, word);
+      else step(word, low);
+      const id = state.players[side].actionId;
+      if (actions.at(-1) !== id) actions.push(id);
+    }
+    assert.deepEqual(actions, [1, 154, 210, 406, 415, 202]);
+    assert.ok(state.players[1 - side].hp < state.players[side].hp);
+  }
 });
 
 test('selecting a candidate retains an empty baseline exactly when running a hybrid', () => {
