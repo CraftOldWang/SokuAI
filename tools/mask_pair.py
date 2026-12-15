@@ -16,6 +16,11 @@ def main() -> None:
     p.add_argument("--recipe", type=Path, required=True)
     p.add_argument("--root", type=Path, required=True)
     p.add_argument("--arm", choices=("open", "legal", "both"), default="both")
+    p.add_argument(
+        "--bc-arm",
+        choices=("open", "legal"),
+        help="Start both PPO arms from the same frozen BC policy",
+    )
     p.add_argument("--updates", type=int)
     p.add_argument("--seed", type=int)
     p.add_argument("--workers", type=int, default=2)
@@ -30,6 +35,8 @@ def main() -> None:
         p.error("PPO must use the same static executor in both arms")
     if args.phase == "bc" and cfg.initWeights:
         p.error("The BC comparison starts from scratch")
+    if args.phase == "bc" and args.bc_arm:
+        p.error("--bc-arm selects a PPO initializer")
     updates = args.updates if args.updates is not None else (450 if args.phase == "bc" else 80)
     if min(args.workers, args.envs, updates) < 1:
         p.error("Expected positive budgets")
@@ -44,9 +51,11 @@ def main() -> None:
             plan = replace(plan, saveEvery=updates)
             out = folder / "bc"
         else:
-            bc = folder / "bc"
+            initial = args.bc_arm or arm
+            bc = args.root / initial / "bc"
             verify_frozen(bc)
-            if load_recipe(bc / "plan.json").unmaskPrimary != plan.unmaskPrimary:
+            prior = load_recipe(bc / "plan.json")
+            if prior.algorithm != "bc" or prior.unmaskPrimary != (initial == "open"):
                 raise ValueError("Wrong BC initializer for arm")
             plan = replace(
                 plan,
@@ -55,7 +64,8 @@ def main() -> None:
                 initWeights=str(bc / "checkpoint.pt"),
                 allowFailedBcGate=args.experimental_bc,
             )
-            out = folder / f"ppo-{seed}"
+            suffix = "" if initial == arm else f"-from-{initial}"
+            out = folder / f"ppo-{seed}{suffix}"
         train_stage(plan, out, args.quiet)
 
 

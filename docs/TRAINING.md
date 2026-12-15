@@ -100,6 +100,8 @@ python -m ml.train.league evolve --previous output/league/ab-script --out output
 
 每代的 `pool.json` 列出角色、载入路径、摘要和初始权重。`main/league.json` 持续记录各成员的胜负、平局、超时和下一批采样概率。主策略、克星的网络参数与联盟计分同时写进各自检查点。
 
+新训练阶段的 `frozen.json` 还记录 `cost`。其中 `elapsedSeconds` 是本次训练子进程的实际用时，包含启动、验证、静音冷却和写盘。`updateSeconds` 累加在线采样与更新用时，BC 时只累计优化用时。比较等预算 PPO 优先看 `decisions / elapsedSeconds`，另看帧数和完整比赛数。断点续训时从 `fromStep` 后的更新开始统计，旧结果直接复用时保留原记录。
+
 在 `evolve` 时加 `--both-sides`，新开的每场比赛会按种子抽取学习方席位，角色、卡组和奖惩随席位一起交换。旧配方默认学习方在 1P。用 `refit` 对比时沿用原设置，单独加该参数可研究换边的影响。
 
 默认通用角色使用仿真规划。冻结模型只需依采样排名检查候选宏，选中后补齐该宏所有合法延迟。全量掩码仍用于训练学习方。静态版本可用 `--planner static` 对照。以下审计用随机合法动作覆盖少用招式，宜同时检查逐角色的拒绝与中断数。
@@ -239,6 +241,8 @@ node tools/league-benchmark.ts --model output/perf/mask-pair/legal/ppo-301/actor
 ```
 
 配对命令会依次运行 `open` 和 `legal`，并确保各自使用对应的 BC 检查点。BC 未通过就绪检查时，探索性 PPO 实验可加 `--experimental-bc`。脚本对战命令同样接受 `--unmask-primary`。
+
+要单独测 PPO 的影响，给 `ppo` 命令追加 `--bc-arm open` 或 `--bc-arm legal`。两组使用同一个冻结 BC，只有 PPO 的主动作筛选不同。比如 `--bc-arm open --seed 302` 会复用配置一致的 `open/ppo-302`，将另一组存到 `legal/ppo-302-from-open`。评测时可用同一套筛选，或分别用两种推理设置做交叉比较。
 
 验证脚本按完整小局重建隐藏状态。报告同时给出未过滤首选落在表外的占比、两个采样温度下的表外概率质量、重新过滤前后的准确率。三项都以可监督的回放决策为样本。实战评测另报 `unplanned`，并保留超时计数。只要宏执行仍需规划器，这项实验就只回答筛选对训练的影响。
 
