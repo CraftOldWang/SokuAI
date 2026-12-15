@@ -45,7 +45,17 @@ import * as generic from '../../features/generic.ts';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { createReadStream, createWriteStream, closeSync, openSync, writeSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, stat } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+  stat,
+} from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { endianness } from 'node:os';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
@@ -939,6 +949,7 @@ export async function main(argv: string[]) {
       );
     });
     // 每十个视角单独提交。已完成分片按清单、版本和特征布局寻址，重启只重做未提交的一片。
+    const created = new Set<string>();
     const exportPart = async (entries: ExportSelection[], i: number) => {
       const serialized = JSON.stringify(entries);
       const key = createHash('sha256')
@@ -1015,6 +1026,7 @@ export async function main(argv: string[]) {
         );
       if (!resumable) return folder;
       await rename(folder, cache);
+      created.add(cache);
       return cache;
     };
     const folders: string[] = [];
@@ -1140,6 +1152,26 @@ export async function main(argv: string[]) {
       },
     );
     if (!health.passed) throw Error('Dataset health gate #1 failed. Inspect health.json');
+    // 健康检查成功后只回收本次创建且列已合入成品的分片。旧缓存与额外文件均保留。
+    if (resumable) {
+      const expected = new Set([...names, 'summary.json', 'manifest.json']);
+      for (const [i, folder] of folders.entries()) {
+        if (
+          !created.has(folder) ||
+          dirname(folder) !== outDir ||
+          !/^\.part-[0-9a-f]{24}$/.test(relative(outDir, folder)) ||
+          (await realpath(folder)) !== folder
+        )
+          continue;
+        const files = await readdir(folder, { withFileTypes: true });
+        if (
+          files.length !== expected.size ||
+          files.some((f) => !f.isFile() || !expected.has(f.name))
+        )
+          continue;
+        await rename(folder, resolve(temporary, 'merged-' + i));
+      }
+    }
     console.log('Dataset health passed (health.json)');
     console.log(
       `Exported ${total.steps} decisions (${total.valid} valid) over ${total.frames} fighting frames in ${elapsedMs / 1000}s`,

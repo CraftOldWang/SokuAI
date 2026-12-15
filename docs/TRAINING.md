@@ -103,6 +103,12 @@ node tools/league-benchmark.ts --model output/league/gen-01/main/actor.json --pa
 
 用 `--mirror-counter` 可从当前主策略再初始化一名妖梦陪练，对战冻结的原策略。某个克星在训练里从未战胜目标时，保留这次试验记录，跳过该成员。没有合格克星时按比例分配其余组的权重。`pool.json` 的 `trials` 列出训练结果，强度比较仍使用独立的固定对手组。
 
+### 补充稀有卡组
+
+出现 `macro-context` 中改卡槽恒定时，可用 `node tools/league-supplement.ts --minimum 6` 从未使用的 TR 对局组挑选补充录像。输出的 `enriched/index.json` 按角色列出原始和补充后的覆盖场数。头四项对应各技能槽的改卡，后四项还计入同槽基础卡。抽到某张卡仍需要实际使用才能产生技能变化，补充后照常检查数据与动作可达性。
+
+将失败的导出目录独立保留后，用 `python -m ml.train.league export --enriched --characters 10,11 --quiet` 重新导出。已有通过检查的角色可继续使用原始清单。选取风格卡组时会核对导出时的清单摘要。
+
 ### 专项切卡对照
 
 用以下命令验证“623C 过程中把后排分身牌换到牌顶再发动”。固定起手测试只指定 623C 和零延迟，后续由策略自行决定。只统计脚本按相同规则能实际完成取消的起始局面。完整对局另用 `league-benchmark.ts` 验证。

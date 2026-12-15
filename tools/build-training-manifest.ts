@@ -43,7 +43,7 @@ type Candidate = {
 const sha = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const root = resolve(import.meta.dirname, '..');
 
-function webInventory() {
+export function webInventory() {
   const rows: ModernReplay[] = [];
   const hold = new Set<string>();
   for (const source of readdirSync(DEFAULT_REPLAY_ROOT).sort()) {
@@ -88,7 +88,7 @@ export function trGroup(file: string) {
   return 'tr-group-' + sha(dirname(file).replaceAll('\\', '/') + '/' + day).slice(0, 20);
 }
 
-function* archive(dir: string): Generator<string> {
+export function* archive(dir: string): Generator<string> {
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
     a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
   )) {
@@ -99,7 +99,7 @@ function* archive(dir: string): Generator<string> {
   }
 }
 
-function header(file: string, bytes: number, fence: Fence, pairedOnly: boolean) {
+export function header(file: string, bytes: number, fence: Fence, pairedOnly: boolean) {
   if (bytes < 123 + 4 * 900 || bytes > 123 + 4 * 65000 + 2 || fence.sizes.has(bytes)) return;
   const fd = openSync(inputPath(file), 'r');
   const b = Buffer.allocUnsafe(123);
@@ -119,7 +119,10 @@ function header(file: string, bytes: number, fence: Fence, pairedOnly: boolean) 
     (pairedOnly && (bytes - 123) % 4 !== 0)
   )
     return;
-  return { characters: [b[14], b[63]], header: sha(b) };
+  const decks = [20, 69].map((offset) =>
+    Array.from({ length: 20 }, (_, i) => b.readUInt16LE(offset + 2 * i)),
+  );
+  return { characters: [b[14], b[63]], header: sha(b), decks };
 }
 
 export async function buildLeagueManifest(
@@ -164,7 +167,8 @@ export async function buildLeagueManifest(
       return;
     }
     index.set(h.header, {
-      ...h,
+      characters: h.characters,
+      header: h.header,
       file,
       set,
       source,

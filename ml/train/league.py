@@ -166,6 +166,8 @@ def anchor_deck(root: Path, char: int, seed: int) -> list[int]:
     meta = read(root / "datasets" / f"c{char}" / "meta.json")
     manifest = root / "manifests" / f"char-{char}.json"
     if digest(manifest) != meta["selectionManifestSha256"]:
+        manifest = root / "enriched" / f"char-{char}.json"
+    if digest(manifest) != meta["selectionManifestSha256"]:
         raise ValueError("Training manifest changed")
     train = set(grouped_split([e["group"] for e in meta["episodes"]], seed)["trainSets"])
     rows = [r for r in read(manifest)["replays"] if str(r["set"]) in train]
@@ -218,7 +220,7 @@ def train_anchors(args: argparse.Namespace) -> None:
 
 def export_anchors(args: argparse.Namespace) -> None:
     """每个角色单独导出并复核摘要。某个角色健康检查失败时仍收集其余角色的结果。"""
-    manifests = args.root / "manifests"
+    manifests = args.root / ("enriched" if args.enriched else "manifests")
     table = {row["id"]: row for row in read(manifests / "index.json")["characters"]}
     failed = []
     for char in args.characters:
@@ -462,6 +464,11 @@ def main() -> None:
     p.add_argument("phase", choices=("export", "anchors", "evolve", "refit"))
     p.add_argument("--root", type=Path, default=Path("output/league"))
     p.add_argument("--characters", type=character_ids, default=list(range(20)))
+    p.add_argument(
+        "--enriched",
+        action="store_true",
+        help="Use additional replay groups when exporting rare skill slots",
+    )
     p.add_argument("--out", type=Path)
     start = p.add_mutually_exclusive_group()
     start.add_argument("--main", type=Path)
