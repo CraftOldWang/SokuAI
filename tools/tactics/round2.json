@@ -1,0 +1,1101 @@
+[
+  {
+    "name": "patient",
+    "charId": 5,
+    "parent": "bait",
+    "rules": [
+      {
+        "name": "recover",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "finish",
+        "when": {
+          "self": 521
+        },
+        "actions": [
+          "ACTIVATE_TOP_CARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "combo",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "623C",
+          "6C",
+          "236B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "low",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              303,
+              304,
+              308,
+              311,
+              322
+            ]
+          }
+        },
+        "actions": [
+          "LOW_GUARD",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            26,
+            60
+          ],
+          "distance": [
+            0,
+            90
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-whiff",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              301,
+              302,
+              321,
+              323
+            ]
+          },
+          "enemyElapsed": [
+            19,
+            80
+          ],
+          "distance": [
+            0,
+            104
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-dp",
+        "when": {
+          "enemy": 521,
+          "enemyElapsed": [
+            49,
+            100
+          ],
+          "enemyHeight": [
+            0,
+            44
+          ],
+          "distance": [
+            0,
+            130
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard",
+        "when": {
+          "enemy": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard-special",
+        "when": {
+          "enemy": [
+            500,
+            699
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guardstun",
+        "when": {
+          "self": [
+            150,
+            166
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "anti-air",
+        "when": {
+          "enemyHeight": [
+            40,
+            500
+          ],
+          "distance": [
+            0,
+            128
+          ]
+        },
+        "actions": [
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "touch",
+        "when": {
+          "distance": [
+            0,
+            88
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "shot",
+        "when": {
+          "distance": [
+            280,
+            1400
+          ]
+        },
+        "actions": [
+          "6B",
+          "6C",
+          "HIGH_JUMP_BACKWARD",
+          "236B",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "wait",
+        "when": {},
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "counter",
+    "charId": 5,
+    "parent": "bait",
+    "rules": [
+      {
+        "name": "recover",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "finish",
+        "when": {
+          "self": 521
+        },
+        "actions": [
+          "ACTIVATE_TOP_CARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "combo",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "623C",
+          "6C",
+          "236B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "stuff-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            5
+          ],
+          "distance": [
+            0,
+            132
+          ]
+        },
+        "actions": [
+          "623C",
+          "4A",
+          "A",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "stuff-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            155
+          ]
+        },
+        "actions": [
+          "623C",
+          "4A",
+          "A",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "low",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              303,
+              304,
+              308,
+              311,
+              322
+            ]
+          }
+        },
+        "actions": [
+          "LOW_GUARD",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            26,
+            60
+          ],
+          "distance": [
+            0,
+            90
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-whiff",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              301,
+              302,
+              321,
+              323
+            ]
+          },
+          "enemyElapsed": [
+            19,
+            80
+          ],
+          "distance": [
+            0,
+            104
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-dp",
+        "when": {
+          "enemy": 521,
+          "enemyElapsed": [
+            49,
+            100
+          ],
+          "enemyHeight": [
+            0,
+            44
+          ],
+          "distance": [
+            0,
+            130
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard",
+        "when": {
+          "enemy": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard-special",
+        "when": {
+          "enemy": [
+            500,
+            699
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guardstun",
+        "when": {
+          "self": [
+            150,
+            166
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "anti-air",
+        "when": {
+          "enemyHeight": [
+            40,
+            500
+          ],
+          "distance": [
+            0,
+            128
+          ]
+        },
+        "actions": [
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "touch",
+        "when": {
+          "distance": [
+            0,
+            88
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "shot",
+        "when": {
+          "distance": [
+            280,
+            1400
+          ]
+        },
+        "actions": [
+          "6B",
+          "6C",
+          "HIGH_JUMP_BACKWARD",
+          "236B",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "wait",
+        "when": {},
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "guardshot",
+    "charId": 5,
+    "parent": "screen",
+    "rules": [
+      {
+        "name": "recover",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "finish",
+        "when": {
+          "self": 521
+        },
+        "actions": [
+          "ACTIVATE_TOP_CARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "combo",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "623C",
+          "6C",
+          "236B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "low",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              303,
+              304,
+              308,
+              311,
+              322
+            ]
+          }
+        },
+        "actions": [
+          "LOW_GUARD",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            26,
+            60
+          ],
+          "distance": [
+            0,
+            90
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-whiff",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              301,
+              302,
+              321,
+              323
+            ]
+          },
+          "enemyElapsed": [
+            19,
+            80
+          ],
+          "distance": [
+            0,
+            104
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-dp",
+        "when": {
+          "enemy": 521,
+          "enemyElapsed": [
+            49,
+            100
+          ],
+          "enemyHeight": [
+            0,
+            44
+          ],
+          "distance": [
+            0,
+            130
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard",
+        "when": {
+          "enemy": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard-special",
+        "when": {
+          "enemy": [
+            500,
+            699
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guardstun",
+        "when": {
+          "self": [
+            150,
+            166
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "anti-air",
+        "when": {
+          "enemyHeight": [
+            40,
+            500
+          ],
+          "distance": [
+            0,
+            128
+          ]
+        },
+        "actions": [
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "touch",
+        "when": {
+          "distance": [
+            0,
+            88
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "catch-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            202
+          ]
+        },
+        "actions": [
+          "623C",
+          "6A",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "shot",
+        "when": {
+          "distance": [
+            235,
+            1400
+          ]
+        },
+        "actions": [
+          "6C",
+          "6B",
+          "236B",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "approach",
+        "when": {
+          "distance": [
+            125,
+            235
+          ]
+        },
+        "actions": [
+          "WALK_FORWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "trap",
+        "when": {},
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "rushcheck",
+    "charId": 5,
+    "parent": "rush",
+    "rules": [
+      {
+        "name": "recover",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "finish",
+        "when": {
+          "self": 521
+        },
+        "actions": [
+          "ACTIVATE_TOP_CARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "combo",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "623C",
+          "6C",
+          "236B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "stuff-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            184
+          ]
+        },
+        "actions": [
+          "6A",
+          "623C",
+          "4A",
+          "A",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "low",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              303,
+              304,
+              308,
+              311,
+              322
+            ]
+          }
+        },
+        "actions": [
+          "LOW_GUARD",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            26,
+            60
+          ],
+          "distance": [
+            0,
+            90
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-whiff",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              301,
+              302,
+              321,
+              323
+            ]
+          },
+          "enemyElapsed": [
+            19,
+            80
+          ],
+          "distance": [
+            0,
+            104
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "punish-dp",
+        "when": {
+          "enemy": 521,
+          "enemyElapsed": [
+            49,
+            100
+          ],
+          "enemyHeight": [
+            0,
+            44
+          ],
+          "distance": [
+            0,
+            130
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard",
+        "when": {
+          "enemy": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard-special",
+        "when": {
+          "enemy": [
+            500,
+            699
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guardstun",
+        "when": {
+          "self": [
+            150,
+            166
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "anti-air",
+        "when": {
+          "enemyHeight": [
+            40,
+            500
+          ],
+          "distance": [
+            0,
+            128
+          ]
+        },
+        "actions": [
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "touch",
+        "when": {
+          "distance": [
+            0,
+            88
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "confirm",
+        "when": {
+          "distance": [
+            0,
+            176
+          ]
+        },
+        "actions": [
+          "6A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "graze",
+        "when": {
+          "enemy": [
+            400,
+            499
+          ]
+        },
+        "actions": [
+          "DASH_FORWARD",
+          "66A",
+          "WALK_FORWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "chase",
+        "when": {},
+        "actions": [
+          "DASH_FORWARD",
+          "66A",
+          "WALK_FORWARD",
+          "WAIT"
+        ]
+      }
+    ]
+  }
+]

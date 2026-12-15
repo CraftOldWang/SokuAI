@@ -1,0 +1,50 @@
+[
+  {
+    "name": "03_alice_main",
+    "script": "03_alice_main"
+  },
+  {
+    "name": "05_youmu_main",
+    "script": "05_youmu_main"
+  },
+  {
+    "name": "06_remilia_main_enhanced",
+    "script": "06_remilia_main_enhanced"
+  },
+  {
+    "name": "07_yuyuko_main",
+    "script": "07_yuyuko_main"
+  },
+  {
+    "name": "09_suica_main",
+    "script": "09_suica_main"
+  },
+  {
+    "name": "10_udonge_main",
+    "script": "10_udonge_main"
+  },
+  {
+    "name": "11_aya_main",
+    "script": "11_aya_main"
+  },
+  {
+    "name": "13_iku_main",
+    "script": "13_iku_main"
+  },
+  {
+    "name": "14_tenshi_main",
+    "script": "14_tenshi_main"
+  },
+  {
+    "name": "16_chirno_main",
+    "script": "16_chirno_main"
+  },
+  {
+    "name": "17_meirin_main",
+    "script": "17_meirin_main"
+  },
+  {
+    "name": "18_utsuho_main_enhanced",
+    "script": "18_utsuho_main_enhanced"
+  }
+]

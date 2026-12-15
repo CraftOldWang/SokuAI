@@ -92,6 +92,8 @@ python -m ml.train.league evolve --previous output/league/gen-01 --counter-count
 
 每代的 `pool.json` 列出角色、载入路径、摘要和初始权重。`main/league.json` 持续记录各成员的胜负、平局、超时和下一批采样概率。主策略、克星的网络参数与联盟计分同时写进各自检查点。
 
+在 `evolve` 时加 `--both-sides`，新开的每场比赛会按种子抽取学习方席位，角色、卡组和奖惩随席位一起交换。旧配方默认学习方在 1P。用 `refit` 对比时沿用原设置，单独加该参数可研究换边的影响。
+
 默认通用角色使用仿真规划。冻结模型只需依采样排名检查候选宏，选中后补齐该宏所有合法延迟。全量掩码仍用于训练学习方。静态版本可用 `--planner static` 对照。以下审计用随机合法动作覆盖少用招式，宜同时检查逐角色的拒绝与中断数。
 
 ```powershell
@@ -102,6 +104,43 @@ node tools/league-benchmark.ts --model output/league/gen-01/main/actor.json --pa
 每对比赛共用开局种子并交替席位。对比模型时沿用同一份对手清单、推理温度和种子。脚本错误写进 `invalid`，统计对照时仅使用双方都完成的配对。回放保存在指定目录并逐帧校验。切卡统计区分按键、真实换牌、623C 中换牌、623C 转 602/605 和换牌后转 602/605。可加 `--disable-cycle` 检查同一切卡模型关闭二元头后的表现。
 
 用 `--mirror-counter` 可从当前主策略再初始化一名妖梦陪练，对战冻结的原策略。某个克星在训练里从未战胜目标时，保留这次试验记录，跳过该成员。没有合格克星时按比例分配其余组的权重。`pool.json` 的 `trials` 列出训练结果，强度比较仍使用独立的固定对手组。
+
+### 用脚本寻找反复出现的弱点
+
+先冻结目标模型。让 LLM 写几组短规则，读完 `feedback.json` 和失败回放再写下一版。模拟器只接受声明式 JSON，逐帧执行由本地控制器负责。每次修改另存一个候选文件，以 `parent` 指向旧版。无需接入在线模型服务。
+
+1. 每个候选写 `name`、`charId`、`rules`。每条规则有名字、`when` 条件、按优先级排列的 `actions` 和可选 `delay` 帧数。宏名称和延迟取自动作契约。按顺序尝试匹配规则中的合法宏。显式写入 `WAIT` 可停止尝试低优先级规则。
+2. 条件取自当前画面或已发生的事。常用字段有距离 `distance`、高度 `height` 和 `enemyHeight`、动作编号 `self` 和 `enemy`、动画帧 `elapsed` 和 `enemyElapsed`、对手动画分支 `enemySequence`、距上次防御或受伤的帧数 `recentBlock` 和 `recentLoss`、双方未造成伤害的帧数 `sinceDamage`。动画帧会随分支切换而重置。`enemyActionAge` 按对手保持同一动作编号的实际帧数计时。用数字判断相等、两元素数组判断闭区间、`{"oneOf":[200,305]}` 判断集合。完整字段见 `agents/scripted/rules.ts`。
+3. `feedback.json` 汇总每个候选的胜负、超时、每千帧净伤害、常被打开防守的规则和受击片段。双方各自超过 50 帧没受伤后发生的首次失血记为一次开口。表中记录受击瞬间的动作和最近一次攻击，弹幕、取消和削血可能跨招。定位时看对应的 `.rep` 与 `results.json`。让 LLM 说明想破哪一种局面、上一次为何失手，再改规则。把进入测试前从未用过的种子留给复测。
+4. `--base` 可指定一个旧版妖梦 GRU 模型。脚本只在规则命中时接管，其他决定由原模型以温度 0 作出。候选组须包含 `{"name":"control","charId":5,"rules":[]}` 作为无干预对照。`--only` 选一个候选时会自动带上对照。纯脚本支持 20 个角色。
+
+```powershell
+node tools/test-tactics.ts --model output/cycle/ppo/actor.json --scripts tools/tactics/round1.json --games 2 --seed 71231 --out output/tactics/first
+node tools/test-tactics.ts --model output/cycle/ppo/actor.json --scripts tools/tactics/round2.json --games 2 --seed 71231 --out output/tactics/second
+node tools/test-tactics.ts --model output/cycle/ppo/actor.json --scripts tools/tactics/round3.json --base output/route3/runs/ppo_r3_p1/actor.json --games 2 --seed 71231 --out output/tactics/hybrid
+node tools/test-tactics.ts --model output/cycle/ppo/actor.json --scripts tools/tactics/charge.json --games 4 --seed 851327 --cap 32000 --out output/tactics/search
+node tools/test-tactics.ts --model output/cycle/ppo/actor.json --scripts tools/tactics/charge.json --only safe-check --games 20 --seed 452031 --cap 32000 --out output/tactics/validation
+node tools/audit-tactic.ts --folder output/tactics/validation --name safe-check --out output/tactics/audit.json
+```
+
+每个种子换边两场。以脚本视角记胜负。已验证的纯脚本 `tools/tactics/safe-check.tactic.json` 可直接作为 `--tactic` 的参数。它针对切卡版妖梦的中距离前冲及蓄力 6A，脚本开发组 3 胜 1 负，独立复测 12 胜 8 负，左右各赢 6 场。其他模型上的效果需重新实测。
+
+新候选入池前，两次评测须使用同一份目标和候选、同一个基底模型、相同温度与帧上限、互不重叠的种子。开发组至少赢一次。复测组只测一个预选候选，至少四场，两侧都要赢过且总胜率至少一半。混合脚本的开发组成绩须不低于对照，复测组须胜过对照。候选或对照有截断时跳过晋级。该门槛用于筛选陪练，另用新打法检验主策略。
+
+```powershell
+node tools/freeze-tactic.ts --dev output/tactics/search/results.json --validation output/tactics/validation/results.json --name safe-check --out output/tactics/safe-check.tactic.json
+python -m ml.train.league refit --previous output/league/gen-01 --out output/league/ab-script --tactic output/tactics/safe-check.tactic.json --quiet
+```
+
+`refit` 沿用同一代主策略的初始权重、预算和训练种子。新增脚本与已有克星平分该组基础权重。输出目录保留 `comparison.json` 和复训后的 `pool.json`，可直接用作 `evolve --previous` 的起点。`evolve --tactic 文件` 会把该成员加入下一代并由后代继承。两种命令均可多次指定 `--tactic`。保留另一个脚本变体只作测试，分别报告对已训练脚本的变化和对新打法的变化。
+
+### 对齐不同模型的成绩
+
+固定组使用 `tools/league-panel.json`。另有 `tools/league-transfer-panel.json`，使用前一组未纳入的 12 个角色脚本。每一组内对比时保持对手、开局、温度一致。以下命令只计入所有模型在相同种子下两边都打完的比赛，同时给出因错误、超时和配对不全而排除的数量。
+
+```powershell
+python -m tools.compare_league output/league/eval-01 output/league/eval-memory output/league/eval-clear --out output/league/round-comparison.json
+```
 
 ### 补充稀有卡组
 

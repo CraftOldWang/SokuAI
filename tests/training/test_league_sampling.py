@@ -1,15 +1,17 @@
-from dataclasses import asdict, replace
 import json
+from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
+
 import pytest
 import torch
 
-from ml.networks import StateEncoder, Policy, export_weights
+from ml.networks import Policy, StateEncoder, export_weights
 from ml.sampling.league import League, LeagueMember, Results
 from ml.train.cli import main
-from ml.train.league import role_weights, select_counters, align_stage_log
 from ml.train.curricula import BalancedCurriculum
-from ml.train.recipes import starter, write_snapshot, load_recipe
+from ml.train.league import add_tactic, align_stage_log, role_weights, select_counters
+from ml.train.recipes import load_recipe, starter, write_snapshot
 
 
 @pytest.mark.parametrize("step", [0, 2])
@@ -49,6 +51,63 @@ def test_population_weights_and_selection():
         },
     }
     assert select_counters(previous, [5, 1, 13], 1) == [13]
+
+
+@pytest.mark.parametrize("char,hybrid", [(6, False), (5, True)])
+def test_validated_script_runs_in_league_worker(tmp_path: Path, char: int, hybrid: bool):
+    path = tmp_path / "response.tactic.json"
+    spec = {
+        "name": "guard",
+        "charId": char,
+        "rules": [{"name": "low", "when": {}, "actions": ["LOW_GUARD"]}],
+    }
+    signature = sha256(json.dumps(spec, separators=(",", ":")).encode()).hexdigest()
+    base = None
+    if hybrid:
+        actor = tmp_path / "fallback.json"
+        export_weights(Policy(StateEncoder(("self", "actions"), 8)), actor)
+        base = {"path": str(actor), "hash": sha256(actor.read_bytes()).hexdigest()}
+    trial = {"wins": 2, "winsBySide": [1, 1], "controlWins": 1 if hybrid else None}
+    doc = {
+        "kind": "tactic-v1",
+        "tactic": spec,
+        "hash": signature,
+        "base": base,
+        "targetHash": "f" * 64,
+        "targetTemperature": 0,
+        "development": dict(seed=1, games=2, **trial),
+        "validation": dict(seed=2, games=4, **trial),
+    }
+    path.write_text(json.dumps(doc), encoding="utf8")
+    members = {}
+    add_tactic(members, path)
+    with pytest.raises(ValueError, match="Duplicate"):
+        add_tactic(members, path)
+    name = "exploiter-script-guard"
+    with pytest.raises(ValueError, match="overridden"):
+        replace(members[name], temperature=0.7)
+    recipe = replace(
+        starter("ppo"),
+        pfsp=True,
+        leagueMembers=members,
+        leagueBothSides=True,
+        opponentMix={name: 1.0},
+        workers=1,
+        envsPerWorker=2,
+        hiddenDim=8,
+        device="cpu",
+        horizonFrames=3,
+        stepsPerUpdate=6,
+        lookaheadBlockSize=2,
+        epochs=1,
+        updates=1,
+        youmuPlannerMode="static",
+        deckPolicy="mainstream",
+    )
+    out = tmp_path / "run"
+    main(["--recipe", str(write_snapshot(recipe, out)), "--out", str(out)])
+    row = json.loads((out / "league.json").read_text())["results"][name]
+    assert row["truncated"] > 0 and row["win"] == row["loss"] == row["draw"] == 0
 
 
 def test_pfsp_prefers_counters_ignores_time_limits_and_restores():

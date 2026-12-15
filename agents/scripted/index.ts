@@ -4,3 +4,4 @@
  */
 
 export * from './defense-sparring.ts';
+export * from './rules.ts';

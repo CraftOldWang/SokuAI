@@ -211,6 +211,7 @@ export function createTrainingSampler(
   pool?: Pick<SnapshotPool, 'rows' | 'at' | 'sample' | 'targetChar'>,
   sourceType?: SourceType,
   learnerChar = 5,
+  bothSides = false,
 ) {
   const indices = pool?.rows.flatMap((row, i) => (row.sourceType === sourceType ? [i] : []));
   if (indices && !indices.length) throw Error('No matching sourceType');
@@ -218,6 +219,23 @@ export function createTrainingSampler(
     if (!pool || !indices) {
       if (anchor != null) throw Error('Snapshot anchor requires a pool');
       const scenario = youmuMatchScenario(deckPolicy, neural, opponentChar, learnerChar);
+      // 仅交换新开局。席位按种子单独派生，牌组随角色一起交换。
+      if (bothSides && episodeRng(seed, 'league-seat')() < 0.5) {
+        const characters = [opponentChar, learnerChar] as const;
+        const reversed = {
+          ...scenario,
+          characters,
+          p1Deck: scenario.p2Deck,
+          p2Deck: scenario.p1Deck,
+          p1DeckId: scenario.p2DeckId,
+          p2DeckId: scenario.p1DeckId,
+        };
+        return {
+          characters,
+          side: 1 as const,
+          reset: { kind: 'match' as const, seed, side: 1 as const, scenario: reversed },
+        };
+      }
       return {
         characters: scenario.characters,
         side: 0 as const,

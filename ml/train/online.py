@@ -8,15 +8,15 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
 
+from ml.atomic import publish
 from ml.networks import Policy, export_weights
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
 from ml.rollout.transitions import Observation, Transition, TransitionBatch
 from ml.rollout.transport import Action
 from ml.rollout.workers import WorkerClient
 from ml.sampling import EpisodeSpec
-from ml.sampling.opponents import OpponentAssignment
 from ml.sampling.league import League
-from ml.atomic import publish
+from ml.sampling.opponents import OpponentAssignment
 
 from .curricula import BalancedCurriculum
 from .curricula.balanced import LookaheadSchedule
@@ -138,6 +138,8 @@ def online_curriculum(
         args.append("--cycle-head")
     if recipe.leagueMembers:
         profiles = {k: asdict(v) for k, v in recipe.leagueMembers.items()}
+        if recipe.leagueBothSides:
+            args.append("--league-both-sides")
         args.extend(
             ["--league-members", json.dumps(profiles, ensure_ascii=False, separators=(",", ":"))]
         )
@@ -203,6 +205,8 @@ def train_online(
     )
     if league:
         curriculum.opponents = league.pool()
+        if run.league_state and run.league_state.get("bothSides", False) != r.leagueBothSides:
+            raise ValueError("League seat sampling changed on resume")
         if run.league_state:
             pending = run.league_state.get("opening", [])
             if len(pending) != len(set(pending)) or not set(pending) <= league.members.keys():
@@ -236,6 +240,7 @@ def train_online(
             metrics.update({"pfsp_probability." + k: v for k, v in league.weights().items()})
             run.league_state = {
                 **league.state_dict(),
+                "bothSides": r.leagueBothSides,
                 "rng": curriculum.rng.getstate(),
                 "opening": curriculum.opening.copy(),
             }

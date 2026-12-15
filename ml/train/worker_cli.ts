@@ -28,6 +28,7 @@ import {
   createTrainingSampler,
 } from '../../env/index.ts';
 import { rewardFromRecipe } from './rewards/index.ts';
+import { loadFrozenTactic } from '../../env/tactics.ts';
 
 type LeagueMember = {
   path: string;
@@ -94,6 +95,7 @@ async function main() {
       'hold-cadence': { type: 'string' },
       'cycle-head': { type: 'boolean' },
       'league-members': { type: 'string' },
+      'league-both-sides': { type: 'boolean' },
       'damage-taken-weight': { type: 'string' },
       gamma: { type: 'string' },
       horizon: { type: 'string' },
@@ -116,7 +118,8 @@ async function main() {
   });
   const opponentPlannerMode = values['opponent-planner-mode'];
   const profiles: Record<string, LeagueMember> = JSON.parse(values['league-members'] ?? '{}');
-  for (const entry of Object.values(profiles)) {
+  const tactics = new Map<string, Awaited<ReturnType<typeof loadFrozenTactic>>>();
+  for (const [name, entry] of Object.entries(profiles)) {
     if (
       !entry.path?.endsWith('.json') ||
       !Number.isInteger(entry.charId) ||
@@ -128,6 +131,17 @@ async function main() {
       !['static', 'forecast'].includes(entry.plannerMode ?? 'forecast')
     )
       throw Error('Invalid league member');
+    if (entry.path.endsWith('.tactic.json')) {
+      if (
+        entry.role !== 'exploiter' ||
+        entry.temperature !== 0 ||
+        entry.delayTemperature != null ||
+        entry.deck != null ||
+        entry.plannerMode != null
+      )
+        throw Error('Unexpected tactic overrides');
+      tactics.set(name, await loadFrozenTactic(entry.path));
+    }
   }
   const learnerChar = Number(values['learner-char']);
   const macroMode = values['macro-mode'];
@@ -230,7 +244,13 @@ async function main() {
     sourceTypes.find((s) => s === values['source-type']),
     learnerChar,
   );
-  const freshMatch = createTrainingSampler(deckPolicy, undefined, undefined, learnerChar);
+  const freshMatch = createTrainingSampler(
+    deckPolicy,
+    undefined,
+    undefined,
+    learnerChar,
+    values['league-both-sides'],
+  );
   const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
     const timing = { advanceMs: 0, p1PlanMs: 0, p2MaskMs: 0, p2NnMs: 0 };
@@ -239,38 +259,44 @@ async function main() {
         ? (pool?.rows[Number(spec.anchor)]?.opponent ?? 5)
         : 5;
     const profile = Object.hasOwn(profiles, spec.opponent) ? profiles[spec.opponent] : undefined;
-    const rival = profile
-      ? await buildFrozenOpponent(inputPath(profile.path), {
-          temperature: profile.temperature,
-          delayTemperature: profile.delayTemperature ?? profile.temperature,
-          profiler: timing,
-          opponentPlannerMode: profile.plannerMode ?? opponentPlannerMode,
-          youmuPlannerMode,
-        })
-      : await opponentFor(
-          spec,
-          temperature,
-          timing,
-          opponentPlannerMode,
-          youmuPlannerMode,
-          luaCharacter,
-        );
+    const script = tactics.get(spec.opponent);
+    const rival = script
+      ? script()
+      : profile
+        ? await buildFrozenOpponent(inputPath(profile.path), {
+            temperature: profile.temperature,
+            delayTemperature: profile.delayTemperature ?? profile.temperature,
+            profiler: timing,
+            opponentPlannerMode: profile.plannerMode ?? opponentPlannerMode,
+            youmuPlannerMode,
+          })
+        : await opponentFor(
+            spec,
+            temperature,
+            timing,
+            opponentPlannerMode,
+            youmuPlannerMode,
+            luaCharacter,
+          );
     const { opponent } = rival;
-    const neural = 'charId' in rival;
-    const charId = neural ? rival.charId : luaCharacter;
+    const hasCharacter = 'charId' in rival;
+    const charId = hasCharacter ? rival.charId : luaCharacter;
     if (profile && charId !== profile.charId) throw Error('League member character mismatch');
     // 空索引表示课程明确选择新开局，指定索引必须按原池行号成功恢复。
     const { reset, characters, side } =
       spec.anchor == null
-        ? freshMatch(spec.seed, null, neural, charId)
-        : sample(spec.seed, spec.anchor, neural, charId);
-    if (reset.kind === 'match' && profile?.deck) reset.scenario.p2Deck = profile.deck;
+        ? freshMatch(spec.seed, null, hasCharacter, charId)
+        : sample(spec.seed, spec.anchor, hasCharacter, charId);
+    if (reset.kind === 'match' && profile?.deck) {
+      if (side === 0) reset.scenario.p2Deck = profile.deck;
+      else reset.scenario.p1Deck = profile.deck;
+    }
     if (reset.kind === 'snapshot') {
       const row = reset.pool.rows[reset.index];
       if (
         characters[side] !== learnerChar ||
         (row.targetChar ?? 5) !== learnerChar ||
-        ((neural || spec.opponent === 'lua') && characters[1 - side] !== charId)
+        ((hasCharacter || spec.opponent === 'lua') && characters[1 - side] !== charId)
       )
         throw Error('Snapshot character mismatch');
       if (values['snapshot-category'] && values['snapshot-category'] !== row.category)
@@ -296,7 +322,7 @@ async function main() {
       autoReset: !values['external-reset'],
       opponent,
       timing,
-      profiledOpponent: neural,
+      profiledOpponent: hasCharacter && !script,
       retainFrames: false,
       rewards: [rewardFromRecipe({ rewardTerms, damageTakenWeight }, side)],
     });

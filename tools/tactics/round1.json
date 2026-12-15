@@ -1,0 +1,460 @@
+[
+  {
+    "name": "rush",
+    "charId": 5,
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "convert",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "6A",
+          "623C",
+          "6C",
+          "ACTIVATE_TOP_CARD"
+        ]
+      },
+      {
+        "name": "defend-dp",
+        "when": {
+          "enemy": 521
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "anti-air",
+        "when": {
+          "enemyHeight": [
+            55,
+            800
+          ],
+          "distance": [
+            0,
+            165
+          ]
+        },
+        "actions": [
+          "623C",
+          "2B",
+          "j.8A",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "jab",
+        "when": {
+          "distance": [
+            0,
+            87
+          ]
+        },
+        "actions": [
+          "4A",
+          "A",
+          "2A",
+          "6A",
+          "623C",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "pounce",
+        "when": {
+          "distance": [
+            88,
+            225
+          ]
+        },
+        "actions": [
+          "66A",
+          "6A",
+          "623C",
+          "DASH_FORWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "chase",
+        "when": {},
+        "actions": [
+          "DASH_FORWARD",
+          "FLY_6",
+          "WALK_FORWARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "bait",
+    "charId": 5,
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "convert",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "6A",
+          "623C",
+          "6C",
+          "ACTIVATE_TOP_CARD"
+        ]
+      },
+      {
+        "name": "low",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              303,
+              304,
+              308,
+              311
+            ]
+          }
+        },
+        "actions": [
+          "LOW_GUARD",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "counter",
+        "when": {
+          "enemy": [
+            300,
+            599
+          ],
+          "enemyElapsed": [
+            17,
+            220
+          ],
+          "distance": [
+            0,
+            140
+          ]
+        },
+        "actions": [
+          "4A",
+          "2A",
+          "6A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard",
+        "when": {
+          "enemy": [
+            300,
+            599
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "trap",
+        "when": {
+          "distance": [
+            0,
+            125
+          ]
+        },
+        "actions": [
+          "2A",
+          "4A",
+          "A",
+          "6A",
+          "623C",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "screen",
+        "when": {
+          "distance": [
+            301,
+            1500
+          ]
+        },
+        "actions": [
+          "6C",
+          "6B",
+          "236B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "wait",
+        "when": {},
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "flyby",
+    "charId": 5,
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "convert",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "6A",
+          "623C",
+          "6C",
+          "ACTIVATE_TOP_CARD"
+        ]
+      },
+      {
+        "name": "dive",
+        "when": {
+          "height": [
+            5,
+            600
+          ],
+          "distance": [
+            0,
+            156
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "2A",
+          "6C",
+          "623C",
+          "FLY_3",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "air-chase",
+        "when": {
+          "height": [
+            5,
+            800
+          ]
+        },
+        "actions": [
+          "FLY_3",
+          "DASH_FORWARD",
+          "6C",
+          "C",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "panic",
+        "when": {
+          "distance": [
+            0,
+            105
+          ]
+        },
+        "actions": [
+          "623C",
+          "2A",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "jump",
+        "when": {},
+        "actions": [
+          "HIGH_JUMP_FORWARD",
+          "JUMP_FORWARD",
+          "6C",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "screen",
+    "charId": 5,
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "convert",
+        "when": {
+          "self": [
+            300,
+            499
+          ],
+          "enemy": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "6A",
+          "623C",
+          "6C",
+          "ACTIVATE_TOP_CARD"
+        ]
+      },
+      {
+        "name": "answer-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            240
+          ]
+        },
+        "actions": [
+          "623C",
+          "6A",
+          "2A",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "escape",
+        "when": {
+          "distance": [
+            0,
+            100
+          ]
+        },
+        "actions": [
+          "4A",
+          "2A",
+          "623C",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "cancel",
+        "when": {
+          "self": [
+            400,
+            579
+          ]
+        },
+        "actions": [
+          "6C",
+          "236B",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "shoot",
+        "when": {},
+        "actions": [
+          "6B",
+          "6C",
+          "236B",
+          "2B",
+          "DASH_BACKWARD",
+          "WAIT"
+        ]
+      }
+    ]
+  }
+]

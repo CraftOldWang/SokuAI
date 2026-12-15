@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from math import isfinite
-from typing import Any, Literal, Mapping
-import re
+from typing import Any, Literal
 
 from .opponents import OpponentPool
 
@@ -36,6 +37,14 @@ class LeagueMember:
             "forecast",
         ):
             raise ValueError("Invalid league role or plannerMode")
+        if self.path.endswith(".tactic.json") and (
+            self.role != "exploiter"
+            or self.temperature != 0
+            or self.delayTemperature is not None
+            or self.deck is not None
+            or self.plannerMode is not None
+        ):
+            raise ValueError("Frozen tactics cannot be overridden")
         for value in (
             self.temperature,
             self.temperature if self.delayTemperature is None else self.delayTemperature,

@@ -5,19 +5,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
-from tempfile import mkdtemp
-from shutil import copyfile
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
+from shutil import copyfile
+from tempfile import mkdtemp
 from typing import Any
 
-from ml.datasets.replay_split import grouped_split
-from ml.sampling.league import LeagueMember
-from ml.networks import load_checkpoint, save_checkpoint
 from ml.atomic import publish
+from ml.datasets.replay_split import grouped_split
+from ml.networks import load_checkpoint, save_checkpoint
+from ml.sampling.league import LeagueMember
 
 from .recipes import Recipe, load_recipe, starter
 
@@ -27,7 +28,7 @@ SHARES = {"anchor": 0.35, "history": 0.20, "exploiter": 0.30, "style": 0.15}
 def read(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(value, dict):
-        raise ValueError(f"Invalid document: {path}")
+        raise TypeError(f"Invalid document: {path}")
     return value
 
 
@@ -109,6 +110,14 @@ def align_stage_log(out: Path, step: int) -> None:
         restore("metrics.jsonl", b"".join(samples[:end]))
 
 
+def verify_frozen(folder: Path) -> None:
+    saved = read(folder / "frozen.json")
+    if saved.get("actor") != digest(folder / "actor.json") or saved.get("checkpoint") != digest(
+        folder / "checkpoint.pt"
+    ):
+        raise ValueError(f"Frozen model changed: {folder}")
+
+
 def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     """每阶段独立存档。已完成且方案和权重一致才复用，损坏的输出不覆盖。"""
     out.mkdir(parents=True, exist_ok=True)
@@ -120,11 +129,7 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     if config.exists() and load_recipe(config) != plan:
         raise ValueError(f"New plan requires a new stage directory: {out}")
     if marker.exists():
-        saved = read(marker)
-        if saved.get("actor") != digest(actor) or saved.get("checkpoint") != digest(
-            out / "checkpoint.pt"
-        ):
-            raise ValueError(f"Frozen model changed: {out}")
+        verify_frozen(out)
         return
     write(config, asdict(plan))
     command = [sys.executable, "-m", "ml.train.cli", "--recipe", str(config), "--out", str(out)]
@@ -259,6 +264,7 @@ def export_anchors(args: argparse.Namespace) -> None:
             with dest.with_suffix(".log").open("w", encoding="utf8") as log:
                 status = subprocess.run(
                     command,
+                    check=False,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     creationflags=0x4000 if args.quiet and sys.platform == "win32" else 0,
@@ -334,7 +340,24 @@ def online(
         opponentMix=role_weights(members) if main else {name: 1.0 for name in members},
         leagueMembers=members,
         pfsp=main and not args.uniform,
+        leagueBothSides=args.both_sides,
     )
+
+
+def add_tactic(members: dict[str, LeagueMember], path: Path) -> None:
+    """只接收复测后冻结的规则文档。逐项成绩、规则与基底指纹在 worker 启动时再次核对。"""
+    doc = read(path)
+    if not path.name.endswith(".tactic.json") or doc.get("kind") != "tactic-v1":
+        raise ValueError("Expected frozen tactic")
+    spec = doc["tactic"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", spec["name"]) or not spec["rules"]:
+        raise ValueError("Invalid tactic")
+    name = "exploiter-script-" + spec["name"]
+    if name in members:
+        raise ValueError(f"Duplicate tactic: {name}")
+    if doc["base"] and digest(Path(doc["base"]["path"])) != doc["base"]["hash"]:
+        raise ValueError("Tactic base changed")
+    members[name] = LeagueMember(str(path), spec["charId"], "exploiter", 0.0)
 
 
 def evolve(args: argparse.Namespace) -> None:
@@ -342,6 +365,9 @@ def evolve(args: argparse.Namespace) -> None:
         previous = read(args.previous / "main" / "league.json")
         source = args.previous / "main"
         old = read(args.previous / "pool.json")
+        verify_frozen(source)
+        if previous["members"] != old["members"] or previous["base"] != old["weights"]:
+            raise ValueError("Previous generation results do not match pool")
         generation = int(old["generation"]) + 1
     elif args.main:
         previous = {}
@@ -350,8 +376,9 @@ def evolve(args: argparse.Namespace) -> None:
         generation = 1
     else:
         raise ValueError("Specify --main or --previous")
-    if load_recipe(source / "recipe.snapshot.json").charId != 5:
-        raise ValueError("Expected Youmu main")
+    identity = load_recipe(source / "recipe.snapshot.json")
+    if (identity.charId, identity.macroMode, identity.algorithm) != (5, "youmu", "ppo"):
+        raise ValueError("Expected a Youmu PPO main")
     folder = args.out or args.root / f"gen-{generation:02}"
     folder.mkdir(parents=True, exist_ok=True)
     members: dict[str, LeagueMember] = {}
@@ -363,8 +390,7 @@ def evolve(args: argparse.Namespace) -> None:
     for c in args.characters:
         anchor = args.root / "anchors" / f"c{c}"
         file = anchor / "actor.json"
-        if digest(file) != read(anchor / "frozen.json")["actor"]:
-            raise ValueError(f"Anchor changed: {anchor}")
+        verify_frozen(anchor)
         recipe = load_recipe(anchor / "plan.json")
         if recipe.charId != c:
             raise ValueError("Wrong anchor character")
@@ -379,6 +405,8 @@ def evolve(args: argparse.Namespace) -> None:
         )
     key = f"history-{generation:02}"
     members[key] = LeagueMember(str(source / "actor.json"), 5, "history", 0.55)
+    for path in args.tactic:
+        add_tactic(members, path)
     counters = args.counters or select_counters(previous, args.characters, args.counter_count)
     if not set(counters) <= set(args.characters):
         raise ValueError("Missing selected counter anchor")
@@ -430,12 +458,24 @@ def retain_rounds(plan: Recipe, folder: Path) -> Recipe:
             encoder.semantics = semantics
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "retained-init.pt"
-    save_checkpoint(model, path, algorithm="ppo", source_sha256=digest(Path(plan.initWeights)))
+    source_hash = digest(Path(plan.initWeights))
+    if path.exists():
+        import torch
+
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        if (
+            saved.get("source_sha256") != source_hash
+            or saved["recipe"]["recurrentSemantics"] != semantics
+            or any(not torch.equal(v, saved["weights"][k]) for k, v in model.state_dict().items())
+        ):
+            raise ValueError("Changed memory experiment input")
+    else:
+        save_checkpoint(model, path, algorithm="ppo", source_sha256=source_hash)
     return replace(plan, recurrentSemantics=semantics, initWeights=str(path))
 
 
 def refit(args: argparse.Namespace) -> None:
-    """复用同一轮的对手、起始策略、种子和预算，不重训克星。"""
+    """复用同一轮的起始策略、种子及预算，可插入已复测的脚本，无需重训旧对手。"""
     if not args.previous or not args.out or args.previous.resolve() == args.out.resolve():
         raise ValueError("refit requires --previous and a separate --out")
     plan = load_recipe(args.previous / "main" / "plan.json")
@@ -445,11 +485,42 @@ def refit(args: argparse.Namespace) -> None:
     for name, member in plan.leagueMembers.items():
         if digest(Path(member.path)) != pool["digests"][name]:
             raise ValueError(f"Changed opponent: {name}")
+    if args.tactic:
+        members = plan.leagueMembers.copy()
+        for path in args.tactic:
+            add_tactic(members, path)
+        plan = replace(plan, leagueMembers=members, opponentMix=role_weights(members))
     if args.uniform:
         plan = replace(plan, pfsp=False)
+    if args.both_sides:
+        plan = replace(plan, leagueBothSides=True)
     if args.retain_rounds:
         plan = retain_rounds(plan, args.out)
+    args.out.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "source": str(args.previous),
+        "sourcePool": digest(args.previous / "pool.json"),
+        "initialWeights": digest(Path(plan.initWeights)),
+        "digests": {k: digest(Path(v.path)) for k, v in (plan.leagueMembers or {}).items()},
+        "pfsp": plan.pfsp,
+        "bothSides": plan.leagueBothSides,
+        "resetOnRound": plan.recurrentSemantics["resetOnRound"],
+    }
+    path = args.out / "comparison.json"
+    if path.exists() and read(path) != manifest:
+        raise ValueError("Comparison inputs changed")
+    revised = {
+        **pool,
+        "members": asdict(plan)["leagueMembers"],
+        "weights": plan.opponentMix,
+        "digests": manifest["digests"],
+    }
+    refit_pool = args.out / "pool.json"
+    if refit_pool.exists() and read(refit_pool) != revised:
+        raise ValueError("Comparison pool changed")
+    write(path, manifest)
     train_stage(plan, args.out / "main", args.quiet)
+    write(refit_pool, revised)
 
 
 def character_ids(value: str) -> list[int]:
@@ -477,6 +548,13 @@ def main() -> None:
     p.add_argument("--counter-count", type=int, default=1, choices=(1, 2, 3))
     p.add_argument("--counters-only", action="store_true")
     p.add_argument(
+        "--tactic",
+        type=Path,
+        action="append",
+        default=[],
+        help="Add a validated frozen .tactic.json to a generation or refit",
+    )
+    p.add_argument(
         "--mirror-counter",
         action="store_true",
         help="Also train a response from the current main policy",
@@ -487,6 +565,7 @@ def main() -> None:
         help="Allow exploratory PPO from BC that missed an existing gate",
     )
     p.add_argument("--uniform", action="store_true", help="Use fixed role weights without PFSP")
+    p.add_argument("--both-sides", action="store_true", help="Randomize the learner seat per match")
     p.add_argument(
         "--retain-rounds",
         action="store_true",
@@ -508,6 +587,8 @@ def main() -> None:
         args.workers = min(4, args.workers)
     if args.retain_rounds and args.phase != "refit":
         p.error("Use refit --retain-rounds with an existing frozen league")
+    if args.tactic and (args.phase not in ("evolve", "refit") or args.counters_only):
+        p.error("Use --tactic with evolve or refit and a main training stage")
     if args.phase == "refit":
         refit(args)
     elif args.phase == "export":

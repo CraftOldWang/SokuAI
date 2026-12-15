@@ -61,6 +61,65 @@ test('training sampler matches both 20-card evaluation decks for Lua and neural 
   }
 });
 
+test('league seat choice is reproducible and carries each character and deck', async () => {
+  const roster = await loadMatchData([5, 13]);
+  const fixed = createTrainingSampler('mainstream', undefined, undefined, 13);
+  const sample = createTrainingSampler('mainstream', undefined, undefined, 13, true);
+  const observed = new Set();
+  for (let i = 0; i < 32; i++) {
+    const original = fixed(i, null, true, 5),
+      job = sample(i, null, true, 5);
+    assert.deepEqual(sample(i, null, true, 5), job);
+    if (observed.has(job.side)) continue;
+    observed.add(job.side);
+    const { side, state } = resetBattle(roster, job.reset);
+    const ref = resetBattle(roster, original.reset).state;
+    assert.equal(side, job.side);
+    assert.deepEqual(
+      job.characters,
+      state.players.map((p) => p.characterId),
+    );
+    for (const seat of [0, 1] as const) {
+      const player = state.players[seat === 0 ? side : 1 - side];
+      assert.equal(player.characterId, ref.players[seat].characterId);
+      assert.deepEqual([...player.deck].sort(), [...ref.players[seat].deck].sort());
+    }
+  }
+  assert.equal(observed.size, 2);
+});
+
+test('second seat receives credit for its knockout, match score and damage', async () => {
+  const spec = closeStart(10000);
+  spec.initial.players[0].hp = 100;
+  spec.initial.players[1].score = 1;
+  const env = new MacroEnv({
+    data,
+    layout,
+    gamma: 1,
+    horizon: 900,
+    retainFrames: false,
+    autoReset: false,
+    youmuPlannerMode: 'static',
+    opponent: await buildOpponent({ type: 'noop' }),
+    rewards: [rewardFromRecipe({ rewardTerms: ['damage', 'winLoss'] }, 1)],
+  });
+  let decision = env.reset({ ...spec, side: 1 }),
+    reward = 0;
+  for (let i = 0; i < 50; i++) {
+    const macroId = i === 0 ? 28 : decision.masks.macroMask.indexOf(1);
+    const bits = decision.masks.delayMask[macroId];
+    const tick = env.step({ macroId, delayBucket: Math.log2(bits & -bits) });
+    reward += tick.reward;
+    if (tick.terminated) {
+      assert.deepEqual(tick.summary, { score: 2, dealt: 100, taken: 0 });
+      assert.ok(Math.abs(reward - 10.1) < 1e-7);
+      return;
+    }
+    decision = tick.next;
+  }
+  assert.fail('second seat did not finish the match');
+});
+
 test('owned Episode.step advances without cloning the world', async (t) => {
   const env = new Episode({
     data,

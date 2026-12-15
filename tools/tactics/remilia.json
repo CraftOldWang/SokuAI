@@ -1,0 +1,549 @@
+[
+  {
+    "name": "loop-6",
+    "charId": 6,
+    "parent": "rush",
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "short",
+        "when": {
+          "self": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "6C",
+          "22B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "fire",
+        "when": {
+          "self": [
+            400,
+            499
+          ]
+        },
+        "actions": [
+          "22B",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "jab",
+        "when": {
+          "distance": [
+            0,
+            86
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "4A",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "mid",
+        "when": {
+          "distance": [
+            0,
+            258
+          ]
+        },
+        "actions": [
+          "A",
+          "623C",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "far",
+        "when": {},
+        "actions": [
+          "236B",
+          "22B",
+          "HIGH_JUMP_FORWARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "punish-6",
+    "charId": 6,
+    "parent": "loop-6",
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "guard-rush",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            372
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            355
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "short",
+        "when": {
+          "self": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "6C",
+          "22B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "fire",
+        "when": {
+          "self": [
+            400,
+            499
+          ]
+        },
+        "actions": [
+          "22B",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "jab",
+        "when": {
+          "distance": [
+            0,
+            86
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "4A",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "mid",
+        "when": {
+          "distance": [
+            0,
+            258
+          ]
+        },
+        "actions": [
+          "A",
+          "623C",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "far",
+        "when": {},
+        "actions": [
+          "236B",
+          "22B",
+          "HIGH_JUMP_FORWARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "tower-6",
+    "charId": 6,
+    "parent": "loop-6",
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "guard-rush",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            372
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            355
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "short",
+        "when": {
+          "self": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "6C",
+          "22B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "fire",
+        "when": {
+          "self": [
+            400,
+            499
+          ]
+        },
+        "actions": [
+          "22B",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "jab",
+        "when": {
+          "distance": [
+            0,
+            86
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "4A",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "mid",
+        "when": {
+          "distance": [
+            0,
+            255
+          ]
+        },
+        "actions": [
+          "623C",
+          "A",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "far",
+        "when": {},
+        "actions": [
+          "22B",
+          "236B",
+          "HIGH_JUMP_FORWARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "turn-6",
+    "charId": 6,
+    "parent": "loop-6",
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "dp-rush",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            7
+          ],
+          "distance": [
+            0,
+            335
+          ]
+        },
+        "actions": [
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard-rush",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            372
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "short",
+        "when": {
+          "self": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "6C",
+          "22B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "fire",
+        "when": {
+          "self": [
+            400,
+            499
+          ]
+        },
+        "actions": [
+          "22B",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "jab",
+        "when": {
+          "distance": [
+            0,
+            86
+          ]
+        },
+        "actions": [
+          "A",
+          "2A",
+          "4A",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "mid",
+        "when": {
+          "distance": [
+            0,
+            258
+          ]
+        },
+        "actions": [
+          "A",
+          "623C",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "far",
+        "when": {},
+        "actions": [
+          "22B",
+          "236B",
+          "HIGH_JUMP_FORWARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "trap-6",
+    "charId": 6,
+    "parent": "loop-6",
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "guard-rush",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            372
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "short",
+        "when": {
+          "self": [
+            300,
+            399
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "6C",
+          "22B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "fire",
+        "when": {
+          "self": [
+            400,
+            499
+          ]
+        },
+        "actions": [
+          "22B",
+          "HIGH_JUMP_BACKWARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "trap",
+        "when": {},
+        "actions": [
+          "22B",
+          "A",
+          "623C",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      }
+    ]
+  }
+]

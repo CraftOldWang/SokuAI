@@ -1,30 +1,48 @@
-from dataclasses import replace
 import json
+from dataclasses import replace
 from pathlib import Path
+
 import numpy as np
 import torch
 
 from ml.datasets import BCDataset
-from ml.networks import StateEncoder, Policy, create_layout, fingerprints, save_checkpoint, load_checkpoint
+from ml.networks import (
+    Policy,
+    StateEncoder,
+    create_layout,
+    fingerprints,
+    load_checkpoint,
+    save_checkpoint,
+)
+from ml.train.bc.trainer import _evaluate, train
 from ml.train.league import retain_rounds
-from ml.train.bc.trainer import train, _evaluate
 from ml.train.recipes import starter
 from ml.train.run import TrainingRun
 
 
-def test_refit_preserves_weights_and_changes_only_recurrence(tmp_path:Path):
-    path=tmp_path/"initial.pt"
-    model=Policy(StateEncoder(("self","actions"),8),critic_mode="separate",cycle_head=True)
-    save_checkpoint(model,path,algorithm="ppo")
-    initial=replace(starter("ppo"),blockIds=("self","actions"),hiddenDim=8,
-        initWeights=str(path),criticMode="separate",cycleHead=True)
-    changed=retain_rounds(initial,tmp_path/"branch")
-    assert initial.recurrentSemantics["resetOnRound"] and not changed.recurrentSemantics["resetOnRound"]
-    other=load_checkpoint(Path(changed.initWeights))
+def test_refit_preserves_weights_and_changes_only_recurrence(tmp_path: Path):
+    path = tmp_path / "initial.pt"
+    model = Policy(StateEncoder(("self", "actions"), 8), critic_mode="separate", cycle_head=True)
+    save_checkpoint(model, path, algorithm="ppo")
+    initial = replace(
+        starter("ppo"),
+        blockIds=("self", "actions"),
+        hiddenDim=8,
+        initWeights=str(path),
+        criticMode="separate",
+        cycleHead=True,
+    )
+    changed = retain_rounds(initial, tmp_path / "branch")
+    assert retain_rounds(initial, tmp_path / "branch") == changed
+    assert (
+        initial.recurrentSemantics["resetOnRound"]
+        and not changed.recurrentSemantics["resetOnRound"]
+    )
+    other = load_checkpoint(Path(changed.initWeights))
     assert not other.critic_encoder.semantics["resetOnRound"]
     assert load_checkpoint(path).encoder.semantics["resetOnRound"]
-    for key,value in model.state_dict().items():
-        assert torch.equal(other.state_dict()[key],value)
+    for key, value in model.state_dict().items():
+        assert torch.equal(other.state_dict()[key], value)
 
 
 def test_windows_join_only_contiguous_rounds_of_one_player(tmp_path: Path):

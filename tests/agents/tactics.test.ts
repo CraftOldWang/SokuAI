@@ -1,0 +1,204 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { loadMatchData, startMatch, replayStepper } from '../../battle/engine.ts';
+import { createBattleView } from '../../battle/view.ts';
+import { INPUT_BITS } from '../../battle/constants/common.ts';
+import { RuleAgent, readTactic, selectTactics } from '../../agents/scripted/rules.ts';
+import { NeuralFrameAgent } from '../../agents/neural/neural-agent.ts';
+import { makeRng } from '../../agents/random.ts';
+import { createLayout } from '../../features/index.ts';
+import { sha256 } from '../../scenarios/snapshots/provenance.ts';
+import { checkTactic, loadFrozenTactic } from '../../env/tactics.ts';
+import { qualify } from '../../tools/freeze-tactic.ts';
+
+const data = await loadMatchData([5, 6]);
+const rule = { name: 'poke', when: { distance: [0, 500] }, actions: ['WALK_FORWARD', 'WAIT'] };
+const tactic = readTactic({ name: 'close-in', charId: 5, rules: [rule] });
+const control = readTactic({ name: 'control', charId: 5, rules: [] });
+
+test('the validated counter preset runs without a base model', async () => {
+  const spawn = await loadFrozenTactic('tools/tactics/safe-check.tactic.json');
+  const { charId, opponent } = spawn();
+  assert.equal(charId, 5);
+  const state = startMatch(data, 5, 19, 14, 5);
+  opponent.reset({ side: 0, seed: 19, charId, data });
+  const view = () => ({ ...createBattleView(state), state });
+  assert.equal(opponent.step(view()), INPUT_BITS.BACK);
+  const step = replayStepper(state, data);
+  step(INPUT_BITS.BACK, INPUT_BITS.BACK | INPUT_BITS.D);
+  assert.equal(state.players[1].actionId, 200);
+  assert.equal(opponent.step(view()), INPUT_BITS.FORWARD);
+  assert.equal(opponent.lastMacro, '623C');
+  assert.equal(opponent.lastRule, 'counter-dash');
+});
+
+test('selecting a candidate retains an empty baseline exactly when running a hybrid', () => {
+  const extra = { ...tactic, name: 'extra' };
+  assert.deepEqual(selectTactics([extra, tactic], tactic.name), [tactic]);
+  assert.deepEqual(selectTactics([extra, control, tactic], tactic.name, true), [control, tactic]);
+  assert.throws(() => selectTactics([tactic], tactic.name, true), /control/);
+  assert.throws(() => selectTactics([control, tactic], undefined, false), /control/);
+  assert.throws(() => selectTactics([tactic], extra.name), /selected/);
+  assert.throws(() => selectTactics([extra, { ...extra, name: 'EXTRA' }]), /duplicate/);
+});
+
+test('only bounded declarative rules using public state and known macros', () => {
+  for (const change of [
+    { when: { previousInput: 1 } },
+    { when: { distance: [20, 1] } },
+    { when: { enemy: { oneOf: [] } } },
+    { when: { elapsed: NaN } },
+    { actions: ['eval'] },
+    { actions: [] },
+    { delay: 7 },
+    { name: '__proto__' },
+    { name: 'constructor' },
+    { name: 'base' },
+    { script: 'attack()' },
+  ])
+    assert.throws(() => readTactic({ ...tactic, rules: [{ ...rule, ...change }] }));
+  for (const change of [
+    { name: '../outside' },
+    { name: 'results' },
+    { name: 'CON' },
+    { charId: 20 },
+    { js: 'attack()' },
+    { rules: [rule, rule] },
+    { rules: [] },
+    { name: 'control' },
+  ])
+    assert.throws(() => readTactic({ ...tactic, ...change }));
+  assert.throws(() => new RuleAgent(control), /base model/);
+});
+
+for (const charId of [5, 6])
+  test('fresh script obeys distances, legal priorities and reset ' + charId, () => {
+    const state = startMatch(data, charId, 44, 14, 5);
+    const view = () => ({ ...createBattleView(state), state });
+    const bot = new RuleAgent({
+      ...tactic,
+      charId,
+      rules: [
+        { name: 'guard', when: { distance: [0, 80] }, actions: ['LOW_GUARD'] },
+        ...tactic.rules,
+      ],
+    });
+    const ctx = { data, charId, side: 0 as const, seed: 10 };
+    bot.reset(ctx);
+    assert.equal(bot.step(view()), INPUT_BITS.FORWARD);
+    assert.equal(bot.lastRule, 'poke');
+    assert.deepEqual(bot.counts, { poke: 1 });
+    state.players[1].positionX = state.players[0].positionX + 58;
+    bot.reset(ctx);
+    const word = bot.step(view());
+    assert.equal(word, INPUT_BITS.BACK | INPUT_BITS.DOWN);
+    assert.deepEqual(bot.counts, { guard: 1 });
+    assert.throws(() => bot.reset({ ...ctx, charId: 4 }), /mismatch/);
+  });
+
+test('a no-intervention control reproduces the original greedy policy frame by frame', () => {
+  const state = startMatch(data, 5, 3531, 14, 5),
+    step = replayStepper(state, data);
+  function backend() {
+    const rand = makeRng(19);
+    return {
+      options: {
+        macroMode: 'youmu' as const,
+        layout: createLayout(['self']),
+        basicHoldCadence: 4,
+        cycleHead: true,
+      },
+      reset() {},
+      infer() {
+        return {
+          macroLogits: Array.from({ length: 55 }, rand),
+          cycleLogits: Array.from({ length: 55 }, () => rand() - 0.5),
+          delayLogits: Array.from({ length: 6 }, rand),
+        };
+      },
+    };
+  }
+  const a = new RuleAgent(control, backend()),
+    b = new NeuralFrameAgent(backend(), { youmuPlannerMode: 'static' });
+  const ctx = { side: 0 as const, seed: 10, charId: 5, data };
+  a.reset(ctx);
+  b.reset(ctx);
+  for (let i = 0; i < 480; i++) {
+    const view = { ...createBattleView(state), state };
+    const word = b.step(view);
+    assert.equal(a.step(view), word, 'frame ' + i);
+    step(word, i % 27 ? 4 : 32);
+  }
+  assert.ok(a.counts.base > 5);
+  assert.equal(Object.keys(a.counts).length, 1);
+});
+
+test('freeze only paired, completed matches with disjoint seeds and a verified script', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'league-script-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = join(dir, 'target.json'),
+    scripts = join(dir, 'scripts.json');
+  writeFileSync(target, 'target');
+  function report(seed: number, hybrid = false) {
+    const specs = hybrid ? [tactic, control] : [tactic],
+      raw = JSON.stringify(specs);
+    writeFileSync(scripts, raw);
+    return {
+      cfg: {
+        target,
+        hash: sha256('target'),
+        base: hybrid ? target : null,
+        baseHash: hybrid ? sha256('target') : null,
+        scripts,
+        scriptHash: sha256(raw),
+        games: 4,
+        seed,
+        temp: 0,
+        cap: 30000,
+      },
+      results: specs.map((spec) => ({
+        name: spec.name,
+        charId: spec.charId,
+        hash: sha256(JSON.stringify(spec)),
+        rows: Array.from({ length: 4 }, (_, i) => {
+          const win = spec === tactic ? i < 2 : i === 0;
+          return {
+            seed: seed + Math.floor(i / 2),
+            side: 1 - (i % 2),
+            score: win ? [2, 1] : [0, 2],
+            outcome: win ? 'win' : 'loss',
+          };
+        }),
+      })),
+    };
+  }
+  const d = report(20),
+    v = report(22);
+  const doc = qualify(d, v, tactic.name);
+  assert.deepEqual(doc.validation.winsBySide, [1, 1]);
+  const path = join(dir, 'close.tactic.json');
+  writeFileSync(path, JSON.stringify(doc));
+  const spawn = await loadFrozenTactic(path);
+  assert.notEqual(spawn().opponent, spawn().opponent);
+  assert.throws(() => checkTactic({ ...doc, hash: 'f'.repeat(64) }), /digest/);
+  assert.throws(() => qualify(d, report(21), tactic.name), /Overlapping/);
+  assert.throws(() => qualify(d, { ...v, cfg: { ...v.cfg, temp: 1 } }, tactic.name), /Different/);
+  const bad = structuredClone(v);
+  bad.results[0].rows[1].side = 1;
+  assert.throws(() => qualify(d, bad, tactic.name), /unpaired/);
+  bad.results[0].rows[1].side = 0;
+  bad.results[0].rows[1].outcome = 'cutoff';
+  assert.throws(() => qualify(d, bad, tactic.name), /truncated/);
+  const a = report(20, true),
+    b = report(24, true);
+  const hybrid = qualify(a, b, tactic.name);
+  assert.equal(hybrid.validation.controlWins, 1);
+  b.results[1].rows = b.results[0].rows;
+  assert.throws(() => qualify(a, b, tactic.name), /control/);
+  writeFileSync(path, JSON.stringify(hybrid));
+  writeFileSync(target, 'changed');
+  await assert.rejects(loadFrozenTactic(path), /Changed tactic base/);
+});

@@ -1,0 +1,346 @@
+[
+  {
+    "name": "control",
+    "charId": 5,
+    "rules": []
+  },
+  {
+    "name": "deflect",
+    "charId": 5,
+    "parent": "patient",
+    "rules": [
+      {
+        "name": "block-charge",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            320
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "interrupt",
+    "charId": 5,
+    "parent": "counter",
+    "rules": [
+      {
+        "name": "interrupt-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            7
+          ],
+          "distance": [
+            0,
+            285
+          ],
+          "height": [
+            0,
+            4
+          ]
+        },
+        "actions": [
+          "623C"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "watch-dash",
+    "charId": 5,
+    "parent": "counter",
+    "rules": [
+      {
+        "name": "counter-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            188
+          ]
+        },
+        "actions": [
+          "623C"
+        ]
+      },
+      {
+        "name": "block-charge",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            320
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "guard-punish",
+    "charId": 5,
+    "parent": "patient",
+    "rules": [
+      {
+        "name": "block-charge",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            320
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD"
+        ]
+      },
+      {
+        "name": "reclaim-turn",
+        "when": {
+          "distance": [
+            0,
+            132
+          ],
+          "enemy": 305,
+          "enemyElapsed": [
+            26,
+            55
+          ]
+        },
+        "actions": [
+          "4A",
+          "2A",
+          "A",
+          "623C"
+        ]
+      },
+      {
+        "name": "jab",
+        "when": {
+          "enemy": [
+            0,
+            5
+          ],
+          "distance": [
+            0,
+            72
+          ],
+          "height": [
+            0,
+            5
+          ],
+          "enemyHeight": [
+            0,
+            24
+          ]
+        },
+        "actions": [
+          "4A",
+          "A"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "close-shots",
+    "charId": 5,
+    "parent": "guardshot",
+    "rules": [
+      {
+        "name": "chase-shots",
+        "when": {
+          "enemy": [
+            400,
+            499
+          ],
+          "enemyElapsed": [
+            0,
+            10
+          ],
+          "distance": [
+            100,
+            360
+          ]
+        },
+        "actions": [
+          "66A",
+          "DASH_FORWARD"
+        ]
+      },
+      {
+        "name": "interrupt-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            7
+          ],
+          "distance": [
+            0,
+            285
+          ],
+          "height": [
+            0,
+            4
+          ]
+        },
+        "actions": [
+          "623C"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "late-dp",
+    "charId": 5,
+    "parent": "patient",
+    "rules": [
+      {
+        "name": "wait-dp",
+        "when": {
+          "enemy": 521,
+          "enemyElapsed": [
+            0,
+            41
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD"
+        ]
+      },
+      {
+        "name": "catch-dp",
+        "when": {
+          "enemy": 521,
+          "enemyElapsed": [
+            42,
+            130
+          ],
+          "enemyHeight": [
+            0,
+            70
+          ],
+          "distance": [
+            0,
+            135
+          ]
+        },
+        "actions": [
+          "4A",
+          "6A",
+          "2A",
+          "623C"
+        ]
+      },
+      {
+        "name": "block-charge",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            0,
+            25
+          ],
+          "distance": [
+            0,
+            320
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "pressure",
+    "charId": 5,
+    "parent": "rushcheck",
+    "rules": [
+      {
+        "name": "check-dash",
+        "when": {
+          "enemy": 200,
+          "distance": [
+            0,
+            230
+          ]
+        },
+        "actions": [
+          "6A"
+        ]
+      },
+      {
+        "name": "jab",
+        "when": {
+          "enemy": [
+            0,
+            5
+          ],
+          "distance": [
+            0,
+            72
+          ],
+          "height": [
+            0,
+            5
+          ],
+          "enemyHeight": [
+            0,
+            24
+          ]
+        },
+        "actions": [
+          "4A",
+          "A"
+        ]
+      },
+      {
+        "name": "chase-shots",
+        "when": {
+          "enemy": [
+            400,
+            499
+          ],
+          "enemyElapsed": [
+            0,
+            10
+          ],
+          "distance": [
+            100,
+            360
+          ]
+        },
+        "actions": [
+          "66A",
+          "DASH_FORWARD"
+        ]
+      }
+    ]
+  }
+]

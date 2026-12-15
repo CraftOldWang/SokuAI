@@ -116,6 +116,7 @@ class Recipe:
     macroMode: Literal["youmu", "generic"] = "youmu"
     leagueMembers: dict[str, LeagueMember] | None = None
     pfsp: bool = False
+    leagueBothSides: bool = False
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -237,6 +238,10 @@ def parse_recipe(data: object) -> Recipe:
     OpponentPool(data["opponentMix"])
     if type(data["pfsp"]) is not bool or (data["pfsp"] and data["leagueMembers"] is None):
         raise ValueError("PFSP requires leagueMembers")
+    if type(data["leagueBothSides"]) is not bool or (
+        data["leagueBothSides"] and data["leagueMembers"] is None
+    ):
+        raise ValueError("leagueBothSides requires leagueMembers")
     if data["leagueMembers"] is not None:
         if (
             data["algorithm"] != "ppo"
