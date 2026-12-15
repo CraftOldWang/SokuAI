@@ -1,0 +1,362 @@
+{
+  "kind": "tactic-v1",
+  "tactic": {
+    "name": "guard-c6",
+    "charId": 6,
+    "parent": "block-first",
+    "rules": [
+      {
+        "name": "tech",
+        "when": {
+          "self": [
+            50,
+            149
+          ]
+        },
+        "actions": [
+          "TECH_BACKWARD",
+          "TECH_FORWARD",
+          "TECH_NEUTRAL"
+        ]
+      },
+      {
+        "name": "cancel",
+        "when": {
+          "self": [
+            500,
+            599
+          ]
+        },
+        "actions": [
+          "ACTIVATE_TOP_CARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "confirm",
+        "when": {
+          "self": [
+            300,
+            399
+          ],
+          "enemy": [
+            50,
+            92
+          ]
+        },
+        "actions": [
+          "A",
+          "6A",
+          "6C",
+          "623C",
+          "236B",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "recover",
+        "when": {
+          "self": [
+            300,
+            499
+          ]
+        },
+        "actions": [
+          "WAIT"
+        ]
+      },
+      {
+        "name": "down",
+        "when": {
+          "enemy": [
+            93,
+            149
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "whiff-dp",
+        "when": {
+          "enemy": 521,
+          "enemyActionAge": [
+            72,
+            134
+          ],
+          "enemyHeight": [
+            0,
+            65
+          ],
+          "distance": [
+            0,
+            146
+          ]
+        },
+        "actions": [
+          "A",
+          "4A",
+          "623C"
+        ]
+      },
+      {
+        "name": "after-66A",
+        "when": {
+          "enemy": 305,
+          "enemyElapsed": [
+            26,
+            57
+          ],
+          "distance": [
+            0,
+            133
+          ]
+        },
+        "actions": [
+          "A",
+          "4A"
+        ]
+      },
+      {
+        "name": "after-low",
+        "when": {
+          "enemy": 322,
+          "enemyElapsed": [
+            32,
+            51
+          ],
+          "distance": [
+            0,
+            182
+          ]
+        },
+        "actions": [
+          "A",
+          "4A"
+        ]
+      },
+      {
+        "name": "grab-22B",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              560,
+              561
+            ]
+          },
+          "distance": [
+            0,
+            444
+          ]
+        },
+        "actions": [
+          "DASH_FORWARD",
+          "HIGH_JUMP_FORWARD"
+        ]
+      },
+      {
+        "name": "block-dash",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              200,
+              305
+            ]
+          }
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "stop-6A",
+        "when": {
+          "enemy": 302,
+          "enemySequence": 1,
+          "enemyElapsed": [
+            0,
+            5
+          ],
+          "distance": [
+            0,
+            173
+          ]
+        },
+        "actions": [
+          "A",
+          "4A",
+          "623C"
+        ]
+      },
+      {
+        "name": "punish-6A",
+        "when": {
+          "enemy": 302,
+          "enemyElapsed": [
+            42,
+            60
+          ],
+          "distance": [
+            0,
+            121
+          ]
+        },
+        "actions": [
+          "A"
+        ]
+      },
+      {
+        "name": "touch",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              204
+            ]
+          },
+          "distance": [
+            0,
+            99
+          ],
+          "enemyHeight": [
+            0,
+            22
+          ]
+        },
+        "actions": [
+          "A",
+          "4A"
+        ]
+      },
+      {
+        "name": "low",
+        "when": {
+          "enemy": {
+            "oneOf": [
+              303,
+              304,
+              308,
+              311,
+              322
+            ]
+          }
+        },
+        "actions": [
+          "LOW_GUARD",
+          "BACK_HIGH_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "guard",
+        "when": {
+          "enemy": [
+            300,
+            699
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "block",
+        "when": {
+          "self": [
+            150,
+            166
+          ]
+        },
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      },
+      {
+        "name": "exit-corner",
+        "when": {
+          "nearWall": [
+            0,
+            46
+          ],
+          "sinceDamage": [
+            298,
+            65535
+          ],
+          "enemy": [
+            0,
+            5
+          ]
+        },
+        "actions": [
+          "DASH_FORWARD",
+          "HIGH_JUMP_FORWARD"
+        ]
+      },
+      {
+        "name": "pressure",
+        "when": {
+          "enemy": [
+            0,
+            5
+          ],
+          "sinceDamage": [
+            155,
+            65535
+          ]
+        },
+        "actions": [
+          "66A",
+          "DASH_FORWARD",
+          "WALK_FORWARD"
+        ]
+      },
+      {
+        "name": "space",
+        "when": {},
+        "actions": [
+          "BACK_HIGH_GUARD",
+          "LOW_GUARD",
+          "WAIT"
+        ]
+      }
+    ]
+  },
+  "hash": "a838c0cb851c82731a12996f09c0751226efd7a48dbd57ba999057aa278cdb45",
+  "targetHash": "79de6245c87cf2c21220ede0e4a63b1c0bc07f0d68752cea5d8bf672ee2135a2",
+  "targetTemperature": 0.55,
+  "base": null,
+  "development": {
+    "seed": 8760103,
+    "games": 10,
+    "wins": 10,
+    "winsBySide": [
+      5,
+      5
+    ],
+    "controlWins": null
+  },
+  "validation": {
+    "seed": 9281731,
+    "games": 20,
+    "wins": 19,
+    "winsBySide": [
+      9,
+      10
+    ],
+    "controlWins": null
+  }
+}

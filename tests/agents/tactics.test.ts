@@ -40,15 +40,19 @@ test('count repeat losses on distinct 66A attempts within one round', () => {
   });
 });
 
-test('transfer one ruleset across characters and reproduce the frozen Marisa response', async () => {
+test('transfer one ruleset and reproduce both frozen counter scripts', async () => {
   const template = JSON.parse(readFileSync('tools/tactics/guard.json', 'utf8'));
   const roster = selectTactics(template, undefined, false, 'all');
   assert.equal(roster.length, 20);
   const single = selectTactics(template, 'guard-c1', false, '1,11');
   assert.equal(single.length, 1);
-  const frozen = await loadFrozenTactic('tools/tactics/guard-c1.tactic.json');
-  assert.deepEqual(single[0], frozen().opponent.spec);
   assert.deepEqual(roster[1], single[0]);
+  for (const charId of [1, 6]) {
+    const spawn = await loadFrozenTactic(`tools/tactics/guard-c${charId}.tactic.json`);
+    const frozen = spawn();
+    assert.equal(frozen.charId, charId);
+    assert.deepEqual(frozen.opponent.spec, roster[charId]);
+  }
   assert.throws(() => selectTactics(template, undefined, true, '1'));
   assert.throws(() => selectTactics(template, undefined, false, '1,1'));
   assert.throws(() => selectTactics(template, undefined, false, '5,20'));
