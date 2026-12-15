@@ -313,7 +313,7 @@ def export_anchors(args: argparse.Namespace) -> None:
                 "--basic-hold-cadence",
                 "4",
                 "--workers",
-                "1",
+                str(1 if args.quiet else args.workers),
                 "--blocks",
                 "self,environment,actions,cards,projectiles,macro-context",
                 "--out",

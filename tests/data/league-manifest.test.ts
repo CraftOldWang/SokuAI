@@ -41,7 +41,7 @@ test('resumable compact export preserves verified rows and rejects damaged shard
   });
   const hash = (b: Buffer | string) => createHash('sha256').update(b).digest('hex');
   const replays = [];
-  for (const i of [1, 2]) {
+  for (let i = 1; i <= 11; i++) {
     const input = Array.from({ length: 260 }, (_, j) => [j % 25 === 0 ? 16 : 0, 0] as const);
     const bytes = encodeReplay(
       {
@@ -95,10 +95,25 @@ test('resumable compact export preserves verified rows and rejects damaged shard
   const prior = await readFile(join(out, 'dense.f32'));
   assert.equal(JSON.parse(await readFile(join(out, 'meta.json'), 'utf8')).holdCadence, 1);
   assert.ok(prior.length > 0);
-  await assert.rejects(exportDataset([...args]), /health gate/);
+  const parallel = join(root, 'parallel');
+  const faster = args.map((a) => (a === out ? parallel : a));
+  await assert.rejects(exportDataset([...faster, '--workers', '2']), /health gate/);
+  for (const file of await readdir(out)) {
+    if (file.startsWith('.')) continue;
+    if (file === 'meta.json') {
+      const meta = async (dir: string) => ({
+        ...JSON.parse(await readFile(join(dir, file), 'utf8')),
+        elapsedMs: 0,
+      });
+      assert.deepEqual(await meta(parallel), await meta(out));
+    } else {
+      assert.deepEqual(await readFile(join(parallel, file)), await readFile(join(out, file)));
+    }
+  }
+  await assert.rejects(exportDataset([...args, '--workers', '2']), /health gate/);
   assert.deepEqual(await readFile(join(out, 'dense.f32')), prior);
   const parts = (await readdir(out)).filter((n) => n.startsWith('.part-'));
-  assert.equal(parts.length, 1);
+  assert.equal(parts.length, 2);
   await writeFile(join(out, parts[0], 'flags.u8'), '');
   await assert.rejects(exportDataset([...args]), /Incomplete export shard/);
 });

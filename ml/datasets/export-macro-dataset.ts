@@ -917,8 +917,8 @@ export async function main(argv: string[]) {
     excludePinnedBeforeRead: genericV3,
   });
   const count = Math.min(args.concurrency, selected.length);
-  if (resumable && (!genericV3 || count !== 1 || !compact || !args.verifiedManifest))
-    throw Error('Resumable shards require a verified single-worker compact generic export');
+  if (resumable && (!genericV3 || !compact || !args.verifiedManifest))
+    throw Error('Resumable shards require a verified compact generic export');
   const hasCardTokens = v4 || genericV3;
   const names = Object.keys(columns(obsLayout, hasCardTokens, compact));
   const workerSchema = genericMode
@@ -938,10 +938,11 @@ export async function main(argv: string[]) {
     throw new Error('Unsafe shard directory');
   try {
     // 按回放轮流分片，同一录像的合格视角留在同一分片；全部 worker 成功后才开始合并。
-    const groups = Array.from({ length: count }, (): ExportSelection[] => []);
+    // 可续传任务先按原始录像顺序切片。并发数只改变处理速度，不能改变摘要和样本顺序。
+    const groups = Array.from({ length: resumable ? 1 : count }, (): ExportSelection[] => []);
     const sampleStride = Math.max(1, Math.ceil(selected.length / 32));
     selected.forEach((entry, i) => {
-      groups[i % count].push(
+      groups[i % groups.length].push(
         ...perspectives([entry], args.playerFilter).map((side) => ({
           ...side,
           reachabilitySample: i % sampleStride === 0,
@@ -1031,8 +1032,17 @@ export async function main(argv: string[]) {
     };
     const folders: string[] = [];
     if (resumable) {
-      for (let j = 0; j < groups[0].length; j += 10)
-        folders.push(await exportPart(groups[0].slice(j, j + 10), j / 10));
+      const parts = Math.ceil(groups[0].length / 10);
+      let next = 0;
+      async function lane() {
+        while (next < parts) {
+          const i = next++;
+          folders[i] = await exportPart(groups[0].slice(i * 10, i * 10 + 10), i);
+        }
+      }
+      // 等其他进程退出，再交给 finally 回收工作目录。
+      const lanes = await Promise.allSettled(Array.from({ length: Math.min(parts, count) }, lane));
+      for (const result of lanes) if (result.status === 'rejected') throw result.reason;
     } else {
       const shards = await Promise.allSettled(groups.map(exportPart));
       for (const shard of shards) {
