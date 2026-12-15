@@ -69,6 +69,17 @@ def select_counters(previous: dict[str, Any], eligible: list[int], n: int) -> li
     return sorted(eligible, key=lambda c: (wins[c] + 1) / (wins[c] + losses[c] + 2))[:n]
 
 
+def eligible_counters(root: Path, characters: list[int], experimental: bool) -> list[int]:
+    """已冻结的陪练可参加对战，自动挑选 PPO 起点时先检查 BC 就绪报告。"""
+    if experimental:
+        return characters.copy()
+    return [
+        c
+        for c in characters
+        if read(root / "anchors" / f"c{c}" / "bc_health.json")["passed"] is True
+    ]
+
+
 def align_stage_log(out: Path, step: int) -> None:
     """停机时日志可能比检查点多几步。先备份，再只保留已存档的完整更新。"""
     path = out / "updates.jsonl"
@@ -407,9 +418,18 @@ def evolve(args: argparse.Namespace) -> None:
     members[key] = LeagueMember(str(source / "actor.json"), 5, "history", 0.55)
     for path in args.tactic:
         add_tactic(members, path)
-    counters = args.counters or select_counters(previous, args.characters, args.counter_count)
+    counters = args.counters or []
+    if not counters and args.counter_count:
+        eligible = eligible_counters(args.root, args.characters, args.experimental_bc)
+        counters = select_counters(previous, eligible, args.counter_count)
     if not set(counters) <= set(args.characters):
         raise ValueError("Missing selected counter anchor")
+    if args.counters_only and not counters and not args.mirror_counter:
+        raise ValueError("No eligible counter selected")
+    if args.counter_count and not args.counters and len(counters) < args.counter_count:
+        print(
+            f"Only {len(counters)} eligible BC starters. See anchors/c*/bc_health.json", flush=True
+        )
     seed = args.seed + generation * 100
     trials: dict[str, dict[str, Any]] = {}
     candidates = [(str(c), c, args.root / "anchors" / f"c{c}", seed + c) for c in counters]
@@ -523,6 +543,26 @@ def refit(args: argparse.Namespace) -> None:
     write(refit_pool, revised)
 
 
+def run_generations(args: argparse.Namespace) -> None:
+    """按代依次训练。每代读取前一代实际战绩，重跑相同命令可从冻结阶段继续。"""
+    if args.generations == 1:
+        evolve(args)
+        return
+    first = 1 if args.previous is None else int(read(args.previous / "pool.json")["generation"]) + 1
+    output = args.out or args.root
+    previous = args.previous
+    for i in range(args.generations):
+        stage = argparse.Namespace(**vars(args))
+        stage.out = output / f"gen-{first + i:02}"
+        stage.previous = previous
+        if i:
+            stage.main = None
+            stage.tactic = []  # 通过上一代清单继承，避免重复入池。
+        print(f"Generation {first + i} -> {stage.out}", flush=True)
+        evolve(stage)
+        previous = stage.out
+
+
 def character_ids(value: str) -> list[int]:
     ids = [int(x) for x in value.split(",")]
     if not ids or len(ids) != len(set(ids)) or not all(0 <= x < 20 for x in ids):
@@ -541,11 +581,20 @@ def main() -> None:
         help="Use additional replay groups when exporting rare skill slots",
     )
     p.add_argument("--out", type=Path)
+    p.add_argument(
+        "--generations", type=int, default=1, help="Train this many consecutive generations"
+    )
     start = p.add_mutually_exclusive_group()
     start.add_argument("--main", type=Path)
     start.add_argument("--previous", type=Path)
     p.add_argument("--counters", type=character_ids)
-    p.add_argument("--counter-count", type=int, default=1, choices=(1, 2, 3))
+    p.add_argument(
+        "--counter-count",
+        type=int,
+        default=1,
+        choices=(0, 1, 2, 3),
+        help="Number of automatic BC responses, zero for script or mirror rounds",
+    )
     p.add_argument("--counters-only", action="store_true")
     p.add_argument(
         "--tactic",
@@ -585,6 +634,10 @@ def main() -> None:
         p.error("Expected positive budgets")
     if args.quiet:
         args.workers = min(4, args.workers)
+    if args.generations < 1 or (
+        args.generations != 1 and (args.phase != "evolve" or args.counters_only)
+    ):
+        p.error("Multiple generations require evolve with a main stage")
     if args.retain_rounds and args.phase != "refit":
         p.error("Use refit --retain-rounds with an existing frozen league")
     if args.tactic and (args.phase not in ("evolve", "refit") or args.counters_only):
@@ -596,7 +649,7 @@ def main() -> None:
     elif args.phase == "anchors":
         train_anchors(args)
     else:
-        evolve(args)
+        run_generations(args)
 
 
 if __name__ == "__main__":

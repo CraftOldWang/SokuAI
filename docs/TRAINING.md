@@ -86,6 +86,14 @@ python -m ml.train.league evolve --previous output/league/gen-01 --counter-count
 
 训练数据的健康报告在 `datasets/c编号/health.json`。BC 训练会在 `anchors/c编号/bc_health.json` 保留就绪门槛和验证指标。未通过 BC 就绪门槛的策略若仅用于探索性 PPO，需要显式给出 `--experimental-bc`。原有门槛和检查结果保留。
 
+自动挑选克星时，默认只从已通过 BC 就绪检查的角色启动 PPO。可用人数不足时按实际人数运行，其他冻结陪练仍然参与对局。`--counter-count 0` 可单独开展规则脚本或镜像训练轮次，`--counters` 显式指定的角色优先。
+
+连续运行多代可加 `--generations 3`。这时 `--out` 是系列目录，里面按实际代号生成 `gen-XX` 子目录。上一代的冻结模型和脚本自动继承，自动选择的克星按每代新战绩重排。单代命令的 `--out` 仍直接指向该代目录。中途退出后用相同命令继续。例如全 20 名陪练就绪后，以下命令从第一代复训分支再训练三代。
+
+```powershell
+python -m ml.train.league evolve --previous output/league/ab-script --out output/league/series --generations 3 --both-sides --counter-count 1 --mirror-counter --tactic tools/tactics/block-first.tactic.json --quiet
+```
+
 联盟导出默认使用 `--compact --resume-shards`，只保存新训练器使用的列，每十个视角落盘一次。重启后重新运行相同命令会复核清单摘要、特征布局与分片列长度，从未完成的分片继续。PPO 最多每五次更新保存一次。训练中断时，重新运行相同阶段会将检查点后多写的日志备份在 `before-resume-*` 目录，再恢复已有的优化器、采样状态和更新编号。未完成的战局会重新开局。
 
 每个 BO3 使用固定对手。每代先随机排序所有成员，各派发一次。之后按真人 BC 35%、历史妖梦 20%、克星 30%、变体 15% 分配基础权重，组内均分。变体复用对应 BC 权重，改变温度、延迟温度和训练组中有记录的牌组。PFSP 根据每个对手独立统计的胜率乘以 `0.1 + (1 - p)²` 后整体归一化。p 使用一胜一负先验，平局计半胜，超时只计次数。每次更新后仅改变随后新抽取的对局，已排队的对手保留。固定基础权重对照可加 `--uniform`。

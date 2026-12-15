@@ -1,4 +1,5 @@
 import json
+import sys
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
@@ -6,11 +7,18 @@ from pathlib import Path
 import pytest
 import torch
 
-from ml.networks import Policy, StateEncoder, export_weights
+from ml.networks import Policy, StateEncoder, export_weights, save_checkpoint
 from ml.sampling.league import League, LeagueMember, Results
+from ml.train import league
 from ml.train.cli import main
 from ml.train.curricula import BalancedCurriculum
-from ml.train.league import add_tactic, align_stage_log, role_weights, select_counters
+from ml.train.league import (
+    add_tactic,
+    align_stage_log,
+    eligible_counters,
+    role_weights,
+    select_counters,
+)
 from ml.train.recipes import load_recipe, starter, write_snapshot
 
 
@@ -51,6 +59,114 @@ def test_population_weights_and_selection():
         },
     }
     assert select_counters(previous, [5, 1, 13], 1) == [13]
+
+
+def test_automatic_counters_check_readiness_and_allow_a_script_round(tmp_path: Path):
+    for char in [1, 13]:
+        folder = tmp_path / "anchors" / f"c{char}"
+        folder.mkdir(parents=True)
+        (folder / "bc_health.json").write_text(json.dumps({"passed": char == 13}))
+    assert eligible_counters(tmp_path, [1, 13], False) == [13]
+    assert eligible_counters(tmp_path, [1, 13], True) == [1, 13]
+    assert select_counters({}, [13], 0) == []
+
+
+def test_two_generations_carry_frozen_scripts_and_verify_restarts(tmp_path: Path, monkeypatch):
+    initial = tmp_path / "seed"
+    anchor = tmp_path / "anchors/c5"
+    plan = replace(
+        starter("ppo"),
+        blockIds=("self", "actions"),
+        hiddenDim=8,
+        device="cpu",
+        criticMode="separate",
+        cycleHead=True,
+    )
+    for folder in (initial, anchor):
+        net = Policy(StateEncoder(plan.blockIds, 8), critic_mode="separate", cycle_head=True)
+        write_snapshot(plan, folder)
+        save_checkpoint(net, folder / "checkpoint.pt", algorithm="ppo")
+        export_weights(net, folder / "actor.json")
+    league.write(anchor / "plan.json", asdict(plan))
+    league.write(
+        anchor / "frozen.json",
+        {
+            "actor": league.digest(anchor / "actor.json"),
+            "checkpoint": league.digest(anchor / "checkpoint.pt"),
+        },
+    )
+    deck = [
+        12,
+        12,
+        12,
+        14,
+        101,
+        101,
+        101,
+        108,
+        108,
+        108,
+        108,
+        202,
+        202,
+        202,
+        203,
+        203,
+        204,
+        204,
+        205,
+        205,
+    ]
+    monkeypatch.setattr(league, "anchor_deck", lambda *_: deck)
+    root = tmp_path / "series"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "league",
+            "evolve",
+            "--main",
+            str(initial),
+            "--root",
+            str(tmp_path),
+            "--out",
+            str(root),
+            "--generations",
+            "2",
+            "--main-updates",
+            "1",
+            "--counter-count",
+            "0",
+            "--both-sides",
+            "--workers",
+            "1",
+            "--envs",
+            "4",
+            "--characters",
+            "5",
+            "--device",
+            "cpu",
+            "--tactic",
+            "tools/tactics/safe-check.tactic.json",
+            "--quiet",
+        ],
+    )
+    league.main()
+    first, second = (root / f"gen-{i:02}" for i in (1, 2))
+    old = league.read(first / "pool.json")
+    new = league.read(second / "pool.json")
+    assert new["generation"] == 2 and new["counters"] == []
+    assert set(new["members"]) == set(old["members"]) | {"history-02"}
+    key = "exploiter-script-safe-check"
+    assert old["digests"][key] == new["digests"][key]
+    assert new["digests"]["history-02"] == league.digest(first / "main/actor.json")
+    assert load_recipe(second / "main/plan.json").initWeights == str(first / "main/checkpoint.pt")
+    frozen = league.read(second / "main/frozen.json")
+    league.main()
+    assert league.read(second / "main/frozen.json") == frozen
+    (first / "main/actor.json").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Frozen model changed"):
+        league.main()
 
 
 @pytest.mark.parametrize("char,hybrid", [(6, False), (5, True)])
