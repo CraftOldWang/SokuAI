@@ -186,6 +186,12 @@ python -m tools.fit_cycle --source output/cycle/ppo --examples output/cycle/lab 
 node tools/league-card-audit.ts --model output/cycle/ppo/actor.json --model output/cycle/timing/actor.json --out output/league/card-timing.json
 ```
 
+牌切到顶却没有接出分身时，用 `--compare-timing` 复跑同一批局面。每份条件头模型有三行。原策略为 `observed`。在 623C 动作期间，`stop` 让等待时的切牌在可支付的分身到顶后停止，`early` 还会在此前可切的等待帧尽早换牌。三组都让原策略决定是否发动，检查结果中的 `exposed` 和 `activated`。后两组仅用于找原因，训练和实机另行评测。
+
+```powershell
+node tools/league-card-audit.ts --compare-timing --model output/league/gen-04/main/actor.json --model output/league/ab-remilia/main/actor.json --out output/league/cards-timing-final.json
+```
+
 教学样本使用独立的角色与距离。模拟器会尝试提前切卡，只有原策略确实发动目标分身的样本才用于正例，同时加入无分身的局面。拟合只更新等待动作对应的一行切卡参数，使用 BC 训练组中的非 623C 局面约束普通场景下的切卡概率。数据目录要有与训练时一致的 `split.json` 和 `acts.i16`。
 
 固定起手的局面缺少前面的交手过程。`cycle-duels.ts` 从双方满血的正常开局开始，由模型自己选择 623C。加 `--teach` 时，模拟器仅在起手后的前 26 帧、等待且可以换牌时示范把付得起的 202 或 205 移到牌顶。只有模型自己接出分身的窗口进入训练样本。去掉 `--teach` 后所有决策均由模型给出，输出对局与机会统计。两次运行使用不同的输出目录。

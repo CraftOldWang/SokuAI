@@ -12,15 +12,23 @@ import { didCycleHand, MACRO_COUNT, DELAY_COUNT } from '../macro/index.ts';
 import { INPUT_BITS } from '../battle/constants/common.ts';
 
 const { values } = parseArgs({
-  options: { model: { type: 'string', multiple: true }, out: { type: 'string' } },
+  options: {
+    model: { type: 'string', multiple: true },
+    out: { type: 'string' },
+    'compare-timing': { type: 'boolean' },
+  },
 });
 if (!values.model?.length || !values.out)
   throw Error('Supply --model actor.json and --out report.json');
 const data = await loadMatchData([1, 5, 13]);
-const backends = await Promise.all(
+const sources = await Promise.all(
   values.model.map(async (path) => ({ path, backend: await loadMacroModel(path) })),
 );
-if (backends.some((m) => m.backend.options.macroMode !== 'youmu')) throw Error('Expected Youmu');
+if (sources.some((m) => m.backend.options.macroMode !== 'youmu')) throw Error('Expected Youmu');
+if (values['compare-timing'] && sources.some((m) => !m.backend.options.cycleHead))
+  throw Error('Timing comparison requires a conditional cycle head');
+const modes = values['compare-timing'] ? (['observed', 'stop', 'early'] as const) : [undefined];
+const backends = sources.flatMap((m) => modes.map((mode) => ({ ...m, mode })));
 type Setup = { card: number; slot: number; distance: number; opponent: number; guard: boolean };
 function trial(s: Setup, model?: (typeof backends)[number]) {
   const state = startMatch(data, 5, 731, 14, s.opponent);
@@ -33,7 +41,9 @@ function trial(s: Setup, model?: (typeof backends)[number]) {
     if (!drawCard(context(state, data, {}), p)) throw Error('Draw failed');
   const cfg = { data, side: 0 as const, charId: 5, seed: 731 };
   const target = s.card + 400;
-  let first = true;
+  const timing = model?.mode;
+  let first = true,
+    slot = -1;
   const backend = model?.backend.fork();
   const agent =
     backend &&
@@ -43,8 +53,15 @@ function trial(s: Setup, model?: (typeof backends)[number]) {
         reset: (sem) => backend.reset(sem),
         infer: (input) => {
           const result = backend.infer(input);
-          if (!first) return result;
-          // 只强制起手和零延迟。切卡 logit 与之后的所有出招仍由原策略决定。
+          if (!first) {
+            // 仅在诊断组改 WAIT 的切牌输出。选招、合法性和是否发动符卡都由原策略控制。
+            if (slot < 0 || (timing === 'stop' && slot > 0)) return result;
+            if (!result.cycleLogits) throw Error('Missing conditional cycle logits');
+            const cycleLogits = Float32Array.from(result.cycleLogits);
+            cycleLogits[0] = slot === 0 ? -1000 : 1000;
+            return { ...result, cycleLogits };
+          }
+          // 各组统一强制 623C 起手和零延迟，保留该次切卡输出。
           first = false;
           const macroLogits = new Float32Array(MACRO_COUNT),
             delayLogits = new Float32Array(DELAY_COUNT);
@@ -80,7 +97,15 @@ function trial(s: Setup, model?: (typeof backends)[number]) {
       word = reference.word(
         d ? { macroId, cycle, delayBucket: Math.log2(bits & -bits) } : undefined,
       );
-    } else word = agent!.step(view);
+    } else {
+      if (timing === 'stop' || timing === 'early') {
+        slot =
+          a.actionId === 521
+            ? a.hand.cards.findIndex((c) => c.id === s.card && c.cost <= a.hand.cards.length)
+            : -1;
+      }
+      word = agent!.step(view);
+    }
     const next = advance(current, word, s.guard ? INPUT_BITS.RIGHT : 0, data);
     const b = next.players[0];
     if (word & INPUT_BITS.CHANGE_CARD && didCycleHand(a, b)) swaps.push(i);
@@ -111,7 +136,7 @@ for (const card of [202, 205])
           if (!witness.success) continue;
           rows.push({ setup, witness, results: backends.map((m) => trial(setup, m)) });
         }
-const summary = backends.map(({ path }, i) => {
+const summary = backends.map(({ path, mode }, i) => {
   const tally = (top: boolean) => {
     const trials = rows.filter((r) => (r.setup.slot === 0) === top).map((r) => r.results[i]);
     return {
@@ -122,7 +147,7 @@ const summary = backends.map(({ path }, i) => {
       activated: trials.filter((t) => t.success).length,
     };
   };
-  return { path, top: tally(true), behind: tally(false) };
+  return { path, mode, top: tally(true), behind: tally(false) };
 });
 if (!summary[0].behind.n || !summary[0].top.n) throw Error('No feasible cases');
 mkdirSync(dirname(values.out), { recursive: true });
