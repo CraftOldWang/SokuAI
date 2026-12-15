@@ -15,7 +15,7 @@ import { collect, collectPinned, unpack } from '../../datasets/combo/extract-com
 import { humanPath, humanTable, run as measureHumans } from './eval-human-combo-bands.ts';
 import { source, observeTrades, hitstun, spell, pct, mean } from '../../datasets/combo/openings.ts';
 import { readSplit, output, readJson, sha256 } from '../../datasets/combo/split.ts';
-const { auditStep, newAudit } = await import('../audits/combat-audit.ts');
+import { auditStep, newAudit } from '../../analyzers/combat-audit.ts';
 
 const { createAgent, loadModel, makeRng } = await import('../../../agents/neural/policy.ts');
 export const horizon = 200;
