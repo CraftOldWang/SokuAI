@@ -30,7 +30,13 @@ node tools/play-live-soku.ts --model models/youmu_ppo_macro_v5_3_final.json
 node tools/play-live-soku.ts --model models/youmu_ppo_macro_v4_3_final.json
 ```
 
-任选一条。支持妖梦 GRU 配方模型（Route 2 / Track 2）和旧版妖梦 v4、v5 JSON。U400 路径指向本地训练产物。客户端预加载 20 名角色的 PAT 和卡表，按桥接端帧率运行，使用静态规划和贪心选择。
+任选一条。支持妖梦 GRU 配方模型（Route 2 / Track 2）和旧版妖梦 v4、v5 JSON。U400 路径指向本地训练产物。客户端预加载 20 名角色的 PAT 和卡表，按桥接端帧率运行，使用静态规划。默认 `--temp 0` 每次选最高分。
+
+遇到重复出招或双方一直等待时，可以用 `--temp 0.55` 对合法动作、延迟和可选的切卡决定进行抽样。省略种子会让每次对局有变化。复测可指定 `--seed`（1 到 4294967295），同一比赛的随机序列跨小局连续，重连或重开比赛时重新开始。温度与种子会写入性能报告。
+
+```powershell
+node tools/play-live-soku.ts --dry-run --model output/cycle/ppo/actor.json --temp 0.55 --seed 8240931
+```
 
 - 默认连接 `127.0.0.1:17023`，断线每 500 ms 重试。用 `--once` 只连一次，Ctrl+C 退出。Hello 的模式和席位决定回包，只读模式仅推理。
 - 专用子进程用 `--lockstep` 发送 `RL3!`，或用 `--replay` 发送 `REP2`。双人锁步要求双方都选妖梦，使用同一模型和独立记忆。子进程模式结束后退出。

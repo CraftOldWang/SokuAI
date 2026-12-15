@@ -9,6 +9,7 @@ import type { ObservationInput } from '../../features/types.ts';
 import { extractBattleFacts } from '../../macro/planner/static/facts.ts';
 import { DELAY_BUCKETS } from '../../macro/vocabulary.ts';
 import type { FrameView } from '../frame-agent.ts';
+import { makeRng } from '../random.ts';
 import { decodeMacroModel, type ModelSource } from './loader.ts';
 import type { MacroAction } from './macro-controller.ts';
 import { NeuralFrameAgent } from './neural-agent.ts';
@@ -106,9 +107,24 @@ export class LiveRunner {
   readonly #reset: () => void;
   readonly #retainRounds: boolean;
   readonly #word: (view: FrameView) => number;
+  readonly #seed?: number;
+  #draw = Math.random;
   #action?: MacroAction;
 
-  constructor(policy: LivePolicy, data: BattleData, side: Side) {
+  constructor(
+    policy: LivePolicy,
+    data: BattleData,
+    side: Side,
+    { temperature = 0, seed }: { temperature?: number; seed?: number } = {},
+  ) {
+    if (
+      !Number.isFinite(temperature) ||
+      temperature < 0 ||
+      (seed !== undefined && (!Number.isSafeInteger(seed) || seed < 1 || seed > 0xffffffff))
+    )
+      throw Error('Invalid live temperature or seed');
+    this.#seed = seed;
+    const rng = () => this.#draw();
     this.#retainRounds = policy.source?.recipe.recurrentSemantics.resetOnRound === false;
     if (
       policy.arch !== 'gru_macro' ||
@@ -127,7 +143,8 @@ export class LiveRunner {
       if (policy.source.recipe.blockIds.includes('move-timing')) prepareMoveTiming(data);
       const agent = new NeuralFrameAgent(backend, {
         youmuPlannerMode: 'static',
-        temperature: 0,
+        temperature,
+        rng,
         onDecision: (_, action) => {
           this.#action = action;
         },
@@ -140,8 +157,8 @@ export class LiveRunner {
         agent = createAgent(policy, {
           data,
           side,
-          temp: 0,
-          rng: Math.random,
+          temp: temperature,
+          rng,
           youmuPlannerMode: 'static',
           onMacro: (_side, _state, macroId, delay) => {
             this.#action = { macroId, delayBucket: DELAY_BUCKETS.indexOf(delay) };
@@ -177,6 +194,8 @@ export class LiveRunner {
       return { view: undefined, reset: false, word: 0, action: undefined, input: bridgeInput(0) };
     }
     const view = this.#adapter.adapt(tick);
+    // 复现时从比赛开始重放随机序列，换小局时仍沿用这场的抽样进度。
+    if (view.matchReset && this.#seed !== undefined) this.#draw = makeRng(this.#seed);
     // 投影和命中历史始终按回合清空。连续的同场换局由 MacroController 重建执行器。
     const reset = view.matchReset || (!this.#retainRounds && view.reset);
     if (reset) this.#reset();

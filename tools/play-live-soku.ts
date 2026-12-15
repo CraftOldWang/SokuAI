@@ -40,6 +40,8 @@ async function main() {
     options: {
       model: { type: 'string', default: 'models/youmu_ppo_macro_v5_3_final.json' },
       port: { type: 'string', default: process.env.SOKU_BRIDGE_PORT ?? '17023' },
+      temp: { type: 'string', default: '0' },
+      seed: { type: 'string' },
       'dry-run': { type: 'boolean' },
       once: { type: 'boolean' },
       lockstep: { type: 'boolean' },
@@ -49,7 +51,7 @@ async function main() {
   });
   if (values.help) {
     console.log(
-      'node tools/play-live-soku.ts [--model PATH] [--port 17023] [--once] [--dry-run | --lockstep | --replay]',
+      'node tools/play-live-soku.ts [--model PATH] [--port 17023] [--temp 0] [--seed N] [--once] [--dry-run | --lockstep | --replay]',
     );
     return;
   }
@@ -64,7 +66,14 @@ async function main() {
   ]);
   // Hello can be coalesced with tick 1. Prepare both possible seats and the lazy
   // PAT timing index before connecting, then discard the warm-up observations.
-  const runners = [new LiveRunner(policy, data, 0), new LiveRunner(policy, data, 1)];
+  const sampling = {
+    temperature: Number(values.temp),
+    seed: values.seed === undefined ? undefined : Number(values.seed),
+  };
+  const runners = [
+    new LiveRunner(policy, data, 0, sampling),
+    new LiveRunner(policy, data, 1, sampling),
+  ];
   for (const runner of runners) runner.warmUp();
   const stop = new AbortController();
   process.once('SIGINT', () => stop.abort());
@@ -82,6 +91,7 @@ async function main() {
     const percentile = (p: number) => +times[Math.ceil(p * times.length) - 1].toFixed(3);
     console.log(
       JSON.stringify({
+        ...sampling,
         frames,
         resets,
         samples: times.length,
