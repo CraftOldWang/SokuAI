@@ -6,6 +6,7 @@
 import {
   assertContractCompatible,
   contractFingerprints,
+  loadActionContract,
   verifyFingerprints,
   loadWorkerProtocolContract,
   type ContractFingerprints,
@@ -19,9 +20,12 @@ import {
   type FeatureBuffers,
 } from '../../features/index.ts';
 import type { MacroAction } from '../../agents/neural/macro-controller.ts';
-import { DELAY_COUNT } from '../../macro/vocabulary.ts';
 
 const protocol = loadWorkerProtocolContract();
+const actions = loadActionContract();
+const MACROS = actions.macroNames.length;
+const DELAY_COUNT = actions.delayBuckets.length;
+const DELAY_MASK = (1 << DELAY_COUNT) - 1;
 const HEADER = 16;
 const HELLO_FIXED_BYTES = 3 * 32 + 3 * 4 + 2 + 2;
 /** 握手同时比较契约指纹、特征块顺序和循环记忆规则。 */
@@ -66,7 +70,6 @@ export type Telemetry = {
 const OUTCOMES = ['win', 'loss', 'draw'] as const;
 export type TransitionRecord = SemiMdpTransition<FeatureBuffers & { roundReset: boolean }> &
   DecisionPayload & { outcome?: (typeof OUTCOMES)[number] };
-const MACROS = 55;
 const FLAGS = MACROS * 2 + 2;
 const TELEMETRY = 52;
 /** 用工作端和请求编号配对消息，type 决定后续载荷。 */
@@ -331,7 +334,7 @@ class Cursor {
       envId: this.u32(v?.envId),
       observation: this.observation(layout, v?.observation),
       macroMask: this.mask(1, v?.macroMask),
-      delayMask: this.mask(63, v?.delayMask),
+      delayMask: this.mask(DELAY_MASK, v?.delayMask),
       forced: this.bool(v?.forced),
       roundReset: this.bool(v?.roundReset),
     };

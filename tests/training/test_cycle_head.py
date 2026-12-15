@@ -10,10 +10,46 @@ import torch
 
 from ml.datasets import BCDataset
 from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, save_checkpoint
-from ml.networks.policy import CYCLE_HAND, DELAYS, MACROS, allow_primary_attempts
-from ml.rollout.transport import step_payload
+from ml.networks.policy import CYCLE_HAND, DELAYS, MACROS, allow_primary_attempts, cycle_allowed
+from ml.rollout.transport import HEADER, PROTOCOL, step_payload
 from ml.train.bc.trainer import bc_loss
 from tools.action_mask_audit import audit
+
+
+def test_cycle_eligibility_matches_executor_for_every_macro() -> None:
+    """训练端与按键端须对每个主动作给出相同的并行切牌许可。"""
+    js = """
+    import {CYCLE_HAND, MACRO_NAMES, permitsParallelCycle} from './macro/vocabulary.ts';
+    const allowed = MACRO_NAMES.map((_, id) => permitsParallelCycle(id));
+    console.log(JSON.stringify({slot:CYCLE_HAND, allowed}));
+    """
+    executor = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js]))
+    assert executor["slot"] == CYCLE_HAND
+    actions = torch.arange(MACROS)
+    mask = torch.ones((2, MACROS), dtype=torch.bool)
+    mask[1, CYCLE_HAND] = False
+    allowed = cycle_allowed(actions.expand_as(mask), mask)
+    assert allowed[0].tolist() == executor["allowed"]
+    assert not allowed[1].any()
+
+
+def test_python_and_node_agree_on_each_packed_delay_and_cycle_bit() -> None:
+    """所有延迟与切牌组合都要能按原字节在两个进程之间往返。"""
+    packed = [(i, 46, i) for i in range(2 * DELAYS)]
+    payload = step_payload(packed, cycle_head=True)
+    header = HEADER.pack(PROTOCOL.schemaVersion, PROTOCOL.packets["step"]["id"], 1, 2, len(payload))
+    wire = header + payload
+    js = """
+    import {encodePacket,decodePacket} from './env/workers/protocol.ts';
+    const packet = decodePacket(Buffer.from(process.argv[1], 'hex'));
+    const rows = packet.actions.map(a => [a.envId, a.macroId, a.delayBucket, !!a.cycle]);
+    console.log(JSON.stringify([rows, encodePacket(packet).toString('hex')]));
+    """
+    rows, encoded = json.loads(
+        subprocess.check_output(["node", "--input-type=module", "-e", js, wire.hex()])
+    )
+    assert rows == [[i, macro, delay % DELAYS, delay >= DELAYS] for i, macro, delay in packed]
+    assert encoded == wire.hex()
 
 
 def test_conditional_probability_and_gradients() -> None:
