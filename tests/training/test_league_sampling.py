@@ -12,15 +12,9 @@ from ml.sampling.league import League, LeagueMember, Results
 from ml.train import league
 from ml.train.cli import main
 from ml.train.curricula import BalancedCurriculum
-from ml.train.league import (
-    add_tactic,
-    align_stage_log,
-    eligible_counters,
-    role_weights,
-    select_counters,
-    stage_cost,
-)
+from ml.train.league import add_tactic, eligible_counters, role_weights, select_counters
 from ml.train.recipes import load_recipe, starter, write_snapshot
+from ml.train.stages import align_stage_log, stage_cost
 
 
 @pytest.mark.parametrize("step", [0, 2])

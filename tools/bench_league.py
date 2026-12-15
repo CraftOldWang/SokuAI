@@ -14,8 +14,8 @@ from time import perf_counter
 from typing import Any, Literal
 from unittest.mock import patch
 
-from ml.train.league import digest, read, train_stage, write
 from ml.train.recipes import Recipe, load_recipe
+from ml.train.stages import digest, read, train_stage, write
 
 Planner = Literal["static", "forecast"]
 

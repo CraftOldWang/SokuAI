@@ -6,8 +6,8 @@ import argparse
 from dataclasses import replace
 from pathlib import Path
 
-from ml.train.league import train_stage, verify_frozen
 from ml.train.recipes import load_recipe
+from ml.train.stages import train_stage, verify_frozen
 
 
 def main() -> None:

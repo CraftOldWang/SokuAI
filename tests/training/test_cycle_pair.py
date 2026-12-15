@@ -7,8 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from ml.train.league import read, write
 from ml.train.recipes import starter
+from ml.train.stages import read, write
 from tools import cycle_pair
 
 

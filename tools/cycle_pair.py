@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from ml.datasets.replay_split import grouped_split
-from ml.train.league import digest, read, train_stage, write
 from ml.train.recipes import load_recipe
+from ml.train.stages import digest, read, train_stage, write
 
 
 def check_sources(inputs: list[tuple[Path, Path]], seed: int) -> dict[str, Any]:

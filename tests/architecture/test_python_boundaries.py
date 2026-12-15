@@ -46,9 +46,9 @@ def dependencies(tree: ast.AST, package: str) -> Iterator[tuple[int, str]]:
             and node.args
             and isinstance(node.args[0], ast.Constant)
             and isinstance(node.args[0].value, str)
+            and ast.unparse(node.func) in {"importlib.import_module", "import_module", "__import__"}
         ):
-            if ast.unparse(node.func) in {"importlib.import_module", "import_module", "__import__"}:
-                yield node.lineno, resolve_name(node.args[0].value, package)
+            yield node.lineno, resolve_name(node.args[0].value, package)
 
 
 def within(name: str, prefix: str) -> bool:
@@ -80,3 +80,16 @@ def test_relative_and_aliased_dependencies() -> None:
         (2, "ml.eval.metric"),
         (3, "dashboard.render"),
     ]
+
+
+def test_shared_training_stages_do_not_require_the_league_entrypoint() -> None:
+    """续训、计时和单项消融可独立运行，只有联盟负责组织代际对手。"""
+    for file in (
+        "ml/train/stages.py",
+        "tools/bench_league.py",
+        "tools/cycle_pair.py",
+        "tools/mask_pair.py",
+    ):
+        tree = ast.parse((ROOT / file).read_text(encoding="utf-8-sig"), filename=file)
+        for line, target in dependencies(tree, ".".join(Path(file).parent.parts)):
+            assert not within(target, "ml.train.league"), f"{file}:{line} -> {target}"
