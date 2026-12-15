@@ -107,6 +107,7 @@ class Recipe:
     demoMacroClassWeights: DemoMacroClassWeights | None = None
     demoBurnInSteps: int = 10
     basicHoldCadence: int = 1
+    holdCadence: int = 4
     damageTakenWeight: float = 1.0
     cycleHead: bool = False
     cycleLossWeight: float = 1.0
@@ -275,6 +276,7 @@ def parse_recipe(data: object) -> Recipe:
         "seed",
         "demoSeed",
         "basicHoldCadence",
+        "holdCadence",
         "demoBatchSize",
         "demoBurnInSteps",
         "batchSize",
@@ -305,6 +307,8 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Positive demoCoef requires PPO and demoPath")
     if data["cyclePositiveWeight"] <= 0:
         raise ValueError("Expected positive cyclePositiveWeight")
+    if data["holdCadence"] != 4 and (data["macroMode"] != "generic" or data["holdCadence"] != 1):
+        raise ValueError("Invalid holdCadence")
     if data["macroMode"] == "generic" and (data["cycleHead"] or data["demoCoef"]):
         raise ValueError("Conditional cycle and Youmu combo demos require youmu macroMode")
     classes = data["demoMacroClassWeights"]

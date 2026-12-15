@@ -398,6 +398,7 @@ async function worker(
   basicHoldCadence: number = BASIC_HOLD_CADENCE,
   cycleHead = false,
   compact = false,
+  holdCadence: number = DEFAULT_HOLD_CADENCE,
 ) {
   const obsLayout = createLayout(blocks.split(','));
   const genericMode = schema.startsWith('generic-');
@@ -441,6 +442,7 @@ async function worker(
     exactHold: v3 || basicHoldCadence > 1,
     cycleHead,
     basicHoldCadence,
+    holdCadence,
     myonDeliveryGate,
     macroMask: new Uint8Array(MACRO_COUNT),
     delayMask: new Uint8Array(MACRO_COUNT),
@@ -630,6 +632,7 @@ function startWorker(
   basicHoldCadence: number,
   cycleHead: boolean,
   compact: boolean,
+  holdCadence: number,
 ) {
   return new Promise<void>((resolveWorker, reject) => {
     const processWorker = spawn(
@@ -645,6 +648,7 @@ function startWorker(
         String(basicHoldCadence),
         String(cycleHead),
         String(compact),
+        String(holdCadence),
       ],
       { stdio: 'inherit', windowsHide: true },
     );
@@ -710,6 +714,7 @@ export async function main(argv: string[]) {
       Number(argv[6] ?? BASIC_HOLD_CADENCE),
       argv[7] === 'true',
       argv[8] === 'true',
+      Number(argv[9] ?? DEFAULT_HOLD_CADENCE),
     );
   const cycleHead = argv.includes('--cycle-head');
   const resumable = argv.includes('--resume-shards');
@@ -721,6 +726,8 @@ export async function main(argv: string[]) {
     cadenceArg < 0 ? BASIC_HOLD_CADENCE : Number(argv.splice(cadenceArg, 2)[1]);
   if (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
     throw Error('Invalid --basic-hold-cadence');
+  const holdArg = argv.indexOf('--hold-cadence');
+  const holdOverride = holdArg < 0 ? undefined : Number(argv.splice(holdArg, 2)[1]);
   const blockArg = argv.indexOf('--blocks');
   const blocks = blockArg < 0 ? defaultBlocks : argv.splice(blockArg, 2)[1];
   const obsLayout = createLayout(blocks.split(','));
@@ -754,6 +761,13 @@ export async function main(argv: string[]) {
   if (schemaArg >= 0 && argv[schemaArg + 1] === MACRO_V5_SCHEMA) argv[schemaArg + 1] = 'v5';
   const versionArg = argv.indexOf('--feature-version');
   const genericV3 = argv.includes('--generic-macro-v3');
+  // 蓄力和飞行须能逐帧松键。持续移动和防御仍使用独立的 basicHoldCadence。
+  const holdCadence = holdOverride ?? (genericV3 ? 1 : DEFAULT_HOLD_CADENCE);
+  if (
+    ![1, DEFAULT_HOLD_CADENCE].includes(holdCadence) ||
+    (!genericV3 && holdCadence !== DEFAULT_HOLD_CADENCE)
+  )
+    throw Error('Invalid --hold-cadence');
   if (genericV3 && argv.includes('--generic-macro'))
     throw Error('Choose one generic macro version');
   const genericMode = genericV3 || argv.includes('--generic-macro');
@@ -936,6 +950,7 @@ export async function main(argv: string[]) {
             obsLayout.fingerprint,
             modelFingerprints().actionsFingerprint,
             basicHoldCadence,
+            holdCadence,
             myonDeliveryGate,
             serialized,
           ]),
@@ -984,6 +999,7 @@ export async function main(argv: string[]) {
           basicHoldCadence,
           cycleHead,
           compact,
+          holdCadence,
         );
       else
         await startWorker(
@@ -995,6 +1011,7 @@ export async function main(argv: string[]) {
           basicHoldCadence,
           cycleHead,
           compact,
+          holdCadence,
         );
       if (!resumable) return folder;
       await rename(folder, cache);
@@ -1061,7 +1078,7 @@ export async function main(argv: string[]) {
       macroCount: MACRO_COUNT,
       macroNames: MACRO_NAMES,
       delayBuckets: DELAY_BUCKETS,
-      holdCadence: DEFAULT_HOLD_CADENCE,
+      holdCadence,
       basicHoldCadence,
       ...(args.schema !== 'v1' ? { cardOnlyCadence: CARD_ONLY_CADENCE } : {}),
       forcedFlag: 8,

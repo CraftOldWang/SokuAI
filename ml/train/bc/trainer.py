@@ -135,6 +135,8 @@ def _check_dataset(dataset: BCDataset, recipe: Recipe) -> None:
         raise ValueError(f"Expected {recipe.macroMode} BC macroMode")
     if dataset.char_id != recipe.charId:
         raise ValueError("Dataset charId mismatch")
+    if dataset.hold_cadence != recipe.holdCadence:
+        raise ValueError("Dataset holdCadence mismatch")
     if dataset.basic_hold_cadence != recipe.basicHoldCadence:
         raise ValueError("Dataset basicHoldCadence mismatch")
     if (dataset.cycle is not None) != recipe.cycleHead:

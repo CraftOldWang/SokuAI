@@ -41,6 +41,7 @@ class BCDataset:
     basic_hold_cadence: int = 1
     cycle: Tensor | None = None
     char_id: int = 5
+    hold_cadence: int = 4
 
     @property
     def supervised(self) -> Tensor:
@@ -107,6 +108,7 @@ class BCDataset:
             self.basic_hold_cadence,
             optional(self.cycle),
             self.char_id,
+            self.hold_cadence,
         )
 
     def sequence_bounds(self, reset_round: bool) -> tuple[BCDataset, Tensor, Tensor]:
@@ -218,6 +220,7 @@ class BCDataset:
         macro_mode: Literal["youmu", "generic"] = "youmu",
         char_id: int | None = None,
         basic_hold_cadence: int = 1,
+        hold_cadence: int = 4,
         cycle_head: bool = False,
         join_rounds: bool = False,
         repeat_weight: float = 1.0,
@@ -251,7 +254,7 @@ class BCDataset:
         for key, expected in (
             ("macroNames", list(actions.macroNames)),
             ("delayBuckets", list(actions.delayBuckets)),
-            ("holdCadence", actions.defaultHoldCadence),
+            ("holdCadence", hold_cadence),
             ("cardOnlyCadence", actions.cardOnlyCadence),
         ):
             if key in meta and meta[key] != expected:
@@ -376,6 +379,7 @@ class BCDataset:
             cadence,
             cycle,
             identity,
+            hold_cadence,
         )
         return dataset.partition(meta["episodes"], split, seed)
 
@@ -401,7 +405,14 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         not sources
         or len(
             {
-                (s.block_ids, s.macro_mode, s.char_id, s.basic_hold_cadence, s.cycle is not None)
+                (
+                    s.block_ids,
+                    s.macro_mode,
+                    s.char_id,
+                    s.basic_hold_cadence,
+                    s.hold_cadence,
+                    s.cycle is not None,
+                )
                 for s in sources
             }
         )
@@ -414,7 +425,7 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
     merged: dict[str, Tensor | None] = {}
     for field in fields(BCDataset):
         key = field.name
-        if key in ("block_ids", "macro_mode", "char_id", "basic_hold_cadence"):
+        if key in ("block_ids", "macro_mode", "char_id", "basic_hold_cadence", "hold_cadence"):
             continue
         values = [getattr(s, key) for s in sources]
         if key == "episode_start":
@@ -472,4 +483,5 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         sources[0].basic_hold_cadence,
         merged["cycle"],
         sources[0].char_id,
+        sources[0].hold_cadence,
     )

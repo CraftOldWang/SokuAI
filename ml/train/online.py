@@ -129,6 +129,8 @@ def online_curriculum(
         recipe.youmuPlannerMode,
         "--basic-hold-cadence",
         str(recipe.basicHoldCadence),
+        "--hold-cadence",
+        str(recipe.holdCadence),
         "--damage-taken-weight",
         str(recipe.damageTakenWeight),
     ]

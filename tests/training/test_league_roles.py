@@ -6,7 +6,7 @@ from dataclasses import replace, asdict
 import torch
 import pytest
 
-from ml.networks import Policy, StateEncoder, load_checkpoint, save_checkpoint, export_weights
+from ml.networks import Policy, StateEncoder, load_checkpoint, export_weights
 from ml.train.online import online_curriculum, WORKER_SCRIPT
 from ml.train.recipes import starter, parse_recipe
 from ml.rollout import SubprocessWorkerPool
@@ -16,13 +16,15 @@ from ml.train.bc.trainer import train
 from ml.networks.policy import MACROS
 
 
-def test_generic_bc_checkpoint_identity_and_js_logits(tmp_path: Path):
+@pytest.mark.parametrize("hold", [1, 4])
+def test_generic_bc_checkpoint_identity_and_js_logits(tmp_path: Path, hold: int):
     recipe = replace(
         starter("bc"),
         blockIds=("self", "actions"),
         hiddenDim=8,
         macroMode="generic",
         charId=13,
+        holdCadence=hold,
         device="cpu",
     )
     mask = torch.ones(5, MACROS, dtype=torch.uint8)
@@ -36,9 +38,13 @@ def test_generic_bc_checkpoint_identity_and_js_logits(tmp_path: Path):
         delay_mask=mask,
         macro_mode="generic",
         char_id=13,
+        hold_cadence=hold,
     )
     net = train(recipe, tmp_path, data)
     saved = load_checkpoint(tmp_path / "checkpoint.pt")
+    assert saved.hold_cadence == net.hold_cadence == hold
+    with pytest.raises(ValueError, match="holdCadence"):
+        train(recipe, tmp_path / "bad-hold", replace(data, hold_cadence=5 - hold))
     assert net.char_id == saved.char_id == 13 and net.macro_mode == saved.macro_mode == "generic"
     with pytest.raises(ValueError, match="metadata"):
         load_checkpoint(
@@ -50,6 +56,7 @@ def test_generic_bc_checkpoint_identity_and_js_logits(tmp_path: Path):
     js = """
     import {loadMacroModel} from './agents/neural/loader.ts';
     const net=await loadMacroModel(process.argv[1]);
+    if ((net.options.holdCadence??4)!==Number(process.argv[3])) throw Error('Wrong hold cadence');
     const logits=net.infer({dense:JSON.parse(process.argv[2]),tokens:[1,1],validityMask:[]});
     console.log(JSON.stringify([net.options.charId,Array.from(logits.macroLogits),Array.from(logits.delayLogits(46))]));
     """
@@ -62,6 +69,7 @@ def test_generic_bc_checkpoint_identity_and_js_logits(tmp_path: Path):
                 js,
                 str(tmp_path / "actor.json"),
                 json.dumps(data.dense[0].tolist()),
+                str(hold),
             ]
         )
     )

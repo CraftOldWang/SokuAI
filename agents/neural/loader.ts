@@ -64,6 +64,7 @@ export function decodeMacroModel(source: ModelSource) {
   const {
     blockIds,
     basicHoldCadence,
+    holdCadence,
     layoutFingerprint,
     macroMode,
     charId,
@@ -89,6 +90,12 @@ export function decodeMacroModel(source: ModelSource) {
     (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
   )
     throw Error('Invalid basicHoldCadence');
+  if (
+    holdCadence !== undefined &&
+    holdCadence !== 4 &&
+    (macroMode !== 'generic' || holdCadence !== 1)
+  )
+    throw Error('Invalid holdCadence');
   const layout = createLayout(blockIds, layoutFingerprint);
   const { actionsFingerprint, observationFingerprint } = source.fingerprints ?? {};
   if (typeof actionsFingerprint !== 'string') throw Error('Missing contract fingerprint');
@@ -110,6 +117,7 @@ export function decodeMacroModel(source: ModelSource) {
         hiddenDim: source.hiddenDim,
         macroMode,
         ...(charId !== undefined ? { charId } : {}),
+        ...(holdCadence !== undefined && holdCadence !== 4 ? { holdCadence } : {}),
         ...(cycleHead ? { cycleHead: true } : {}),
         ...(basicHoldCadence && basicHoldCadence !== 1 ? { basicHoldCadence } : {}),
         layoutFingerprint,

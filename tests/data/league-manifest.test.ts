@@ -93,6 +93,7 @@ test('resumable compact export preserves verified rows and rejects damaged shard
   // 故意只用 260 帧，健康检查会报告稀疏列。缓存必须复现相同列和相同检查结论。
   await assert.rejects(exportDataset([...args]), /health gate/);
   const prior = await readFile(join(out, 'dense.f32'));
+  assert.equal(JSON.parse(await readFile(join(out, 'meta.json'), 'utf8')).holdCadence, 1);
   assert.ok(prior.length > 0);
   await assert.rejects(exportDataset([...args]), /health gate/);
   assert.deepEqual(await readFile(join(out, 'dense.f32')), prior);

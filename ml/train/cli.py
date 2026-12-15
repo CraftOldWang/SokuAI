@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> None:
             root,
             block_ids=recipe.blockIds,
             basic_hold_cadence=recipe.basicHoldCadence,
+            hold_cadence=recipe.holdCadence,
             cycle_head=recipe.cycleHead,
             join_rounds=not recipe.recurrentSemantics["resetOnRound"],
             macro_mode=recipe.macroMode,

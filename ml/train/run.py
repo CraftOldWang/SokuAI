@@ -205,6 +205,9 @@ class TrainingRun:
                 initialize_critic=algorithm == "ppo" and initial.get("algorithm") == "bc",
             )
         self.model.basic_hold_cadence = recipe.basicHoldCadence
+        if (resume or initial is not None) and self.model.hold_cadence != recipe.holdCadence:
+            raise ValueError("Checkpoint holdCadence mismatch")
+        self.model.hold_cadence = recipe.holdCadence
         self.model.to(self.device)
         self.model.encoder.gru.flatten_parameters()
         if self.model.critic_encoder is not None:

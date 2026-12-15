@@ -167,6 +167,7 @@ class Policy(nn.Module):
         """用编码器隐藏宽度构造默认输出头，也可单独替换各头并注册具名辅助任务。"""
         super().__init__()
         self.basic_hold_cadence = 1
+        self.hold_cadence = _actions.defaultHoldCadence
         if (
             type(char_id) is not int
             or not 0 <= char_id < 20

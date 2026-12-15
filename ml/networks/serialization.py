@@ -42,6 +42,8 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
         options["cycleHead"] = True
     if model.macro_mode == "generic":
         options["charId"] = model.char_id
+        if model.hold_cadence != 4:
+            options["holdCadence"] = model.hold_cadence
     identity = compute_contract_fingerprint(
         {
             "arch": "gru_macro",
@@ -127,6 +129,9 @@ def restore_model(
     if "cycleHead" in recipe and recipe["cycleHead"] is not True:
         raise ValueError("Invalid cycleHead")
     cadence = recipe.get("basicHoldCadence", 1)
+    hold = recipe.get("holdCadence", 4)
+    if type(hold) is not int or hold not in (1, 4):
+        raise ValueError("Invalid holdCadence")
     if type(cadence) is not int or cadence < 1:
         raise ValueError("Invalid basicHoldCadence")
     layout = create_layout(tuple(recipe["blockIds"]))
@@ -165,6 +170,7 @@ def restore_model(
             f"Checkpoint critic mode mismatch: saved {critic_mode}, requested {model.critic_mode}"
         )
     model.basic_hold_cadence = cadence
+    model.hold_cadence = hold
     expected = _metadata(model, expected_fingerprints)
     if "basicHoldCadence" in recipe:
         expected["recipe"]["basicHoldCadence"] = cadence

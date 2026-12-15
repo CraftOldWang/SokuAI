@@ -91,6 +91,7 @@ async function main() {
       blocks: { type: 'string' },
       rewards: { type: 'string' },
       'basic-hold-cadence': { type: 'string' },
+      'hold-cadence': { type: 'string' },
       'cycle-head': { type: 'boolean' },
       'league-members': { type: 'string' },
       'damage-taken-weight': { type: 'string' },
@@ -205,6 +206,9 @@ async function main() {
     throw Error('Invalid worker options');
   const layout = createLayout((values.blocks ?? '').split(','));
   const basicHoldCadence = Number(values['basic-hold-cadence'] ?? 1);
+  const holdCadence = Number(values['hold-cadence'] ?? 4);
+  if (holdCadence !== 4 && (macroMode !== 'generic' || holdCadence !== 1))
+    throw Error('Invalid holdCadence');
   const damageTakenWeight = Number(values['damage-taken-weight'] ?? 1);
   if (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
     throw RangeError('Invalid basicHoldCadence');
@@ -282,6 +286,7 @@ async function main() {
       opponentPlannerMode,
       youmuPlannerMode,
       basicHoldCadence,
+      holdCadence,
       cycleHead: values['cycle-head'] ?? false,
       layout,
       semantics,
