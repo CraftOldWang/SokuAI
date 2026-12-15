@@ -267,6 +267,14 @@ test('freeze only paired, completed matches with disjoint seeds and a verified s
   bad.results[0].rows[1].side = 0;
   bad.results[0].rows[1].outcome = 'cutoff';
   assert.throws(() => qualify(d, bad, tactic.name), /truncated/);
+  const tie = structuredClone(v);
+  const row = tie.results[0].rows[2];
+  row.outcome = 'draw';
+  assert.throws(() => qualify(d, tie, tactic.name), /unpaired/);
+  row.score = [2, 2];
+  assert.equal(qualify(d, tie, tactic.name).validation.wins, 2);
+  row.outcome = 'win';
+  assert.throws(() => qualify(d, tie, tactic.name), /unpaired/);
   const a = report(20, true),
     b = report(24, true);
   const hybrid = qualify(a, b, tactic.name);

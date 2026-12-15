@@ -72,13 +72,17 @@ function assess(report: Report, name: string, validation: boolean) {
     for (const [i, r] of row.rows.entries()) {
       const side = i % 2 === 0 ? 1 : 0,
         win = r.outcome === 'win';
+      const complete =
+        r.outcome === 'draw'
+          ? r.score[0] === 2 && r.score[1] === 2
+          : (win || r.outcome === 'loss') &&
+            r.score[win ? 0 : 1] === 2 &&
+            [0, 1].includes(r.score[win ? 1 : 0]);
       if (
         r.seed !== cfg.seed + Math.floor(i / 2) ||
         r.side !== side ||
-        !['win', 'loss'].includes(r.outcome) ||
         r.score.length !== 2 ||
-        r.score[win ? 0 : 1] !== 2 ||
-        ![0, 1].includes(r.score[win ? 1 : 0])
+        !complete
       )
         throw Error('Missing, truncated or unpaired BO3: ' + label);
       if (win) sides[side]++;
