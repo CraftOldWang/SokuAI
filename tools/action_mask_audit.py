@@ -4,23 +4,82 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
 import torch
 
 from ml.datasets import BCDataset
 from ml.networks import Policy, load_checkpoint
-from ml.networks.policy import CYCLE_HAND
+from ml.networks.policy import ACTIVATE, CYCLE_HAND
+
+
+def state_counts(
+    counts: dict[str, Counter[str]],
+    model: Policy,
+    batch: BCDataset,
+    states: torch.Tensor,
+    real: torch.Tensor,
+) -> None:
+    """强制段只取导出时的首帧，假设此时额外询问一次。该步记忆不写回对局。"""
+    layout = model.encoder.layout
+    token = sum(w * (n or 1) for _, w, n in layout.entries[: layout.block_ids.index("actions")])
+    action = batch.tokens[..., token] - 1
+    hit = (50 <= action) & (action <= 96)
+    guard = (150 <= action) & (action <= 166)
+    neutral = (0 <= action) & (action <= 4)
+    assert batch.macro_mask is not None
+    forced = real & batch.forced_rows
+    observed = real & batch.supervised
+    # sequence_states 在被跳过的帧保存重置后的前一步隐状态。
+    for kind, selected in (
+        ("hitstunSkipped", forced & hit),
+        ("hitstunDecision", observed & hit),
+        ("guardDecision", observed & guard),
+        ("neutralDecision", observed & neutral),
+    ):
+        if not selected.any():
+            continue
+        hidden = states[selected]
+        if kind == "hitstunSkipped":
+            x, _ = model.encoder(batch.dense[selected], batch.tokens[selected], hidden)
+        else:
+            x = model.encoder.out_ln(hidden)
+        logits = model.macro_head(x)
+        logits[:, CYCLE_HAND] = -torch.inf
+        top = logits.argmax(1)
+        allowed = batch.macro_mask[selected].bool()
+        allowed[:, CYCLE_HAND] = False
+        outside = ~allowed.gather(1, top[:, None]).squeeze(1)
+        attack = (top >= 28) & (top <= ACTIVATE)
+        counts.setdefault(kind, Counter()).update(
+            rows=len(top),
+            onlyWait=int((allowed.sum(1) == 1).sum()),
+            rawWait=int((top == 0).sum()),
+            rawAttack=int(attack.sum()),
+            rawOutside=int(outside.sum()),
+            rawAttackOutside=int((attack & outside).sum()),
+        )
 
 
 @torch.no_grad()
-def audit(model: Policy, dataset: BCDataset) -> dict[str, int | float]:
+def audit(
+    model: Policy,
+    dataset: BCDataset,
+    *,
+    by_state: dict[str, Counter[str]] | None = None,
+) -> dict[str, int | float]:
     if (
         not model.cycle_head
         or model.macro_mode != "youmu"
         or not model.encoder.semantics["resetOnRound"]
     ):
         raise ValueError("Expected round-resetting conditional Youmu policy")
+    if by_state is not None and (
+        model.encoder.semantics["observeForcedSpan"]
+        or "actions" not in model.encoder.layout.block_ids
+    ):
+        raise ValueError("State probe requires action tokens and skipped forced spans")
     data, begin, end = dataset.sequence_bounds(True)
     order = (end - begin).argsort(descending=True)
     total = wrong = multi = multi_wrong = raw_correct = gated_correct = 0
@@ -35,13 +94,17 @@ def audit(model: Policy, dataset: BCDataset) -> dict[str, int | float]:
                 first + offset, last, min(96, length - offset), torch.device("cpu")
             )
             assert batch.episode_start is not None and batch.macro_mask is not None
-            x, hidden = model.encoder.sequence(
+            states, hidden = model.encoder.sequence_states(
                 batch.dense.transpose(0, 1),
                 batch.tokens.transpose(0, 1),
                 hidden,
                 batch.episode_start.T,
                 batch.forced_rows.T,
             )
+            if by_state is not None:
+                real = first[:, None] + offset + torch.arange(batch.macro.shape[1]) < last[:, None]
+                state_counts(by_state, model, batch, states.transpose(0, 1), real)
+            x = model.encoder.out_ln(states)
             take = batch.supervised
             truth = batch.macro[take]
             logits = model.macro_head(x.transpose(0, 1)[take])
@@ -81,6 +144,7 @@ def main() -> None:
     p.add_argument("--dataset", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--by-state", action="store_true", help="Probe skipped and actual decision rows")
     p.add_argument("checkpoints", nargs="+", type=Path)
     args = p.parse_args()
     torch.set_num_threads(1)
@@ -102,9 +166,10 @@ def main() -> None:
             or model.basic_hold_cadence != first.basic_hold_cadence
         ):
             raise ValueError("Model inputs differ")
-        value = audit(model, dataset)
-        results[str(path)] = value
-        print(str(path), json.dumps(value), flush=True)
+        counts: dict[str, Counter[str]] = {}
+        value = audit(model, dataset, by_state=counts if args.by_state else None)
+        results[str(path)] = {**value, **({"byState": counts} if args.by_state else {})}
+        print(str(path), json.dumps(results[str(path)]), flush=True)
     args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf8")
 
 

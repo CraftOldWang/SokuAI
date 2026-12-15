@@ -21,10 +21,22 @@ Planner = Literal["static", "forecast"]
 
 
 def measure(
-    plan: Recipe, folder: Path, node: Path, simd: bool, planner: Planner, warm: int, steps: int
+    plan: Recipe,
+    folder: Path,
+    node: Path,
+    simd: bool,
+    planner: Planner,
+    warm: int,
+    steps: int,
+    *,
+    quiet: bool,
 ) -> dict[str, Any]:
     actual = replace(
-        plan, updates=warm + steps, saveEvery=warm + steps, opponentPlannerMode=planner
+        plan,
+        updates=warm + steps,
+        saveEvery=warm + steps,
+        opponentPlannerMode=planner,
+        quietCooldownMs=plan.quietCooldownMs if quiet else 0,
     )
     env = {
         "PATH": str(node.parent) + os.pathsep + os.environ["PATH"],
@@ -47,12 +59,15 @@ def measure(
             "steps": steps,
             "initial": digest(Path(actual.initWeights)),
         }
+        # 已有计时目录均为静音模式，保留其旧身份以便直接复用。
+        if not quiet:
+            identity["turbo"] = True
         if key.exists() and read(key) != identity:
             raise ValueError("Timing setup changed")
         write(key, identity)
         fresh = not (folder / "updates.jsonl").exists()
         start = perf_counter()
-        train_stage(actual, folder, True)
+        train_stage(actual, folder, quiet)
         elapsed = perf_counter() - start
     if result.exists() and not fresh:
         saved = read(result)
@@ -103,7 +118,9 @@ def main() -> None:
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--warm", type=int, default=2)
     p.add_argument("--steps", type=int, default=6)
-    p.add_argument("--quiet", action="store_true", required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--quiet", action="store_true", help="Use quiet limits and cooldown")
+    mode.add_argument("--turbo", action="store_true", help="Normal process priority, no cooldown")
     args = p.parse_args()
     if min(args.steps, args.rounds) < 1 or args.warm < 0:
         p.error("Invalid timing budget")
@@ -136,7 +153,14 @@ def main() -> None:
     for i in range(args.rounds):
         for label, binary, simd, planner in modes if i % 2 == 0 else modes[::-1]:
             trial = measure(
-                plan, args.out / f"{i}-{label}", binary, simd, planner, args.warm, args.steps
+                plan,
+                args.out / f"{i}-{label}",
+                binary,
+                simd,
+                planner,
+                args.warm,
+                args.steps,
+                quiet=args.quiet,
             )
             print(
                 label,

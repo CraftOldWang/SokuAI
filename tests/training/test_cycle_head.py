@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from ml.networks import Policy, StateEncoder, export_weights, load_checkpoint, s
 from ml.networks.policy import CYCLE_HAND, DELAYS, MACROS, allow_primary_attempts
 from ml.rollout.transport import step_payload
 from ml.train.bc.trainer import bc_loss
+from tools.action_mask_audit import audit
 
 
 def test_conditional_probability_and_gradients() -> None:
@@ -50,6 +52,10 @@ def test_primary_ablation_preserves_cycle_and_penalizes_unavailable_alternatives
     mask[1, CYCLE_HAND] = True
     inputs = torch.randn(2, 8)
     action = torch.zeros(2, dtype=torch.long)
+    filtered = net.heads(inputs, inputs, action, mask, torch.ones_like(mask, dtype=torch.long))
+    (-filtered.log_prob(action).mean()).backward()
+    assert net.macro_head.bias.grad[28] == 0
+    net.zero_grad(set_to_none=True)
     result = net.heads(
         inputs,
         inputs,
@@ -63,6 +69,41 @@ def test_primary_ablation_preserves_cycle_and_penalizes_unavailable_alternatives
     (-result.log_prob(action).mean()).backward()
     assert net.macro_head.bias.grad[28] > 0
     assert net.macro_head.bias.grad[CYCLE_HAND] == 0
+
+
+@torch.no_grad()
+def test_state_probe_skips_padding_and_preserves_normal_decisions() -> None:
+    net = Policy(StateEncoder(("self", "actions"), 8), cycle_head=True)
+    net.macro_head.weight.zero_()
+    net.macro_head.bias.zero_()
+    net.macro_head.bias[28] = 2
+    net.macro_head.bias[CYCLE_HAND] = 3
+    mask = torch.zeros(5, MACROS, dtype=torch.uint8)
+    mask[:, 0] = 1
+    mask[1, CYCLE_HAND] = 1
+    mask[3:, 28] = 1
+    batch = BCDataset(
+        torch.randn(5, 29),
+        torch.tensor([[51, 1], [52, 1], [151, 1], [1, 1], [3, 1]]),
+        torch.zeros(5, dtype=torch.long),
+        torch.zeros(5, dtype=torch.long),
+        torch.ones(5),
+        macro_mask=mask,
+        delay_mask=mask,
+        cycle=torch.zeros(5, dtype=torch.bool),
+        episode_start=torch.tensor([True, False, False, False, True]),
+        forced=torch.tensor([True, False, False, False, False]),
+    )
+    counts: dict[str, Counter[str]] = {}
+    plain = audit(net, batch)
+    assert plain == audit(net, batch, by_state=counts)
+    assert plain["decisions"] == 4
+    assert counts["hitstunSkipped"]["rows"] == counts["hitstunSkipped"]["rawAttackOutside"] == 1
+    assert counts["hitstunDecision"]["rawAttackOutside"] == 1
+    assert counts["guardDecision"]["rawOutside"] == 1
+    assert counts["neutralDecision"]["rows"] == 2
+    assert counts["neutralDecision"]["rawOutside"] == 0
+    assert mask[1, CYCLE_HAND] == 1
 
 
 @torch.no_grad()

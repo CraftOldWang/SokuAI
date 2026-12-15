@@ -16,6 +16,7 @@ import { CYCLE_HAND, permitsParallelCycle, didCycleHand } from '../macro/index.t
 import { encodeReplay, verifyReplay } from './export-replay.ts';
 import { MATCH_PHASE, INPUT_BITS } from '../battle/constants/common.ts';
 import { godDeck } from '../battle/god-profile.ts';
+import { stunInputs } from './stun-inputs.ts';
 
 type Rival = {
   name: string;
@@ -36,6 +37,9 @@ const { values: v } = parseArgs({
     temp: { type: 'string', default: '0' },
     'clear-memory': { type: 'boolean' },
     'disable-cycle': { type: 'boolean' },
+    'wait-cycle-only': { type: 'boolean' },
+    'audit-inputs': { type: 'boolean' },
+    planner: { type: 'string', default: 'static' },
     'unmask-primary': { type: 'boolean' },
     'save-replays': { type: 'string', default: '0' },
   },
@@ -59,6 +63,13 @@ if (
   throw Error('Invalid evaluation jobs');
 const model = await loadMacroModel(v.model);
 if (model.options.macroMode !== 'youmu') throw Error('Expected Youmu as focal policy');
+const planner = v.planner;
+if (planner !== 'static' && planner !== 'forecast') throw Error('Invalid focal planner');
+if (v['unmask-primary'] && (planner !== 'static' || !model.options.cycleHead))
+  throw Error('Unmasked attempts require static planning and the conditional head');
+if ((v['disable-cycle'] || v['wait-cycle-only']) && !model.options.cycleHead)
+  throw Error('This model uses an independent cycle action');
+if (v['disable-cycle'] && v['wait-cycle-only']) throw Error('Choose one cycle intervention');
 const sha = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
 const settings = {
   schemaVersion: 2,
@@ -70,6 +81,9 @@ const settings = {
   temp,
   clearMemory: !!v['clear-memory'],
   disableCycle: !!v['disable-cycle'],
+  ...(v['wait-cycle-only'] ? { waitCycleOnly: true } : {}),
+  ...(v['audit-inputs'] ? { auditInputs: true } : {}),
+  ...(planner === 'forecast' ? { planner } : {}),
   ...(v['unmask-primary'] ? { unmaskPrimary: true } : {}),
   limit,
 };
@@ -127,15 +141,21 @@ for (const [i, rival] of panel.entries()) {
     let macro = -1,
       dpPrefix = false;
     const backend = model.fork();
+    const audit = v['audit-inputs'] ? stunInputs() : undefined;
+    let raw: ArrayLike<number>;
     const focal = new NeuralFrameAgent(
-      v['disable-cycle']
+      v['disable-cycle'] || v['wait-cycle-only'] || audit
         ? {
             options: backend.options,
             reset: (s) => backend.reset(s),
             infer: (o) => {
               const result = backend.infer(o);
-              if (result.cycleLogits)
-                result.cycleLogits = new Float32Array(result.cycleLogits.length).fill(-1000);
+              raw = result.macroLogits;
+              if (result.cycleLogits && (v['disable-cycle'] || v['wait-cycle-only'])) {
+                const off = new Float32Array(result.cycleLogits.length).fill(-1000);
+                if (v['wait-cycle-only']) off[0] = result.cycleLogits[0];
+                result.cycleLogits = off;
+              }
               return result;
             },
           }
@@ -143,12 +163,18 @@ for (const [i, rival] of panel.entries()) {
       {
         temperature: temp,
         unmaskPrimary: v['unmask-primary'],
-        youmuPlannerMode: 'static',
+        youmuPlannerMode: planner,
         semantics: v['clear-memory']
           ? { ...model.options.semantics!, resetOnRound: true }
           : model.options.semantics,
         onDecision({ masks, plannedMask }, action) {
           stats.decisions++;
+          audit?.decision(
+            raw,
+            plannedMask ?? masks.macroMask,
+            action.macroId,
+            !!model.options.cycleHead,
+          );
           if (plannedMask && !plannedMask[action.macroId]) stats.unplanned++;
           macro = action.macroId;
           dpPrefix = false;
@@ -190,9 +216,13 @@ for (const [i, rival] of panel.entries()) {
         {
           onFrame({ before, after, inputs }) {
             if (hashes) hashes.push(fingerprint(after.state, true));
-            if (before.matchState !== MATCH_PHASE.FIGHTING) return;
+            if (before.matchState !== MATCH_PHASE.FIGHTING) {
+              audit?.reset();
+              return;
+            }
             const a = before.state.players[side],
               b = after.state.players[side];
+            audit?.frame(a.actionId, a.hitstop, inputs[side]);
             if (inputs[side] & INPUT_BITS.CHANGE_CARD) {
               stats.cyclePress++;
               if (macro > 0 && macro !== CYCLE_HAND) stats.cycleParallel++;
@@ -278,6 +308,7 @@ for (const [i, rival] of panel.entries()) {
       stop: result.stop,
       rounds,
       stats,
+      ...(audit ? { inputs: audit.counts } : {}),
       examples,
       verified,
     };

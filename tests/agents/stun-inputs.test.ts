@@ -1,0 +1,56 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { INPUT_BITS } from '../../battle/constants/common.ts';
+import { CYCLE_HAND, MACRO_COUNT } from '../../macro/vocabulary.ts';
+import { stunInputs } from '../../tools/stun-inputs.ts';
+
+test('forced frames, holding guard and a legal tech are distinct from an attack decision', () => {
+  const a = stunInputs();
+  a.frame(50, 1, 0);
+  a.frame(150, 0, INPUT_BITS.BACK | INPUT_BITS.DOWN);
+  const mask = new Uint8Array(MACRO_COUNT);
+  mask[0] = mask[25] = 1;
+  const scores = new Float32Array(MACRO_COUNT);
+  scores[25] = 1;
+  a.decision(scores, mask, 25, true);
+  a.frame(97, 0, INPUT_BITS.A | INPUT_BITS.FORWARD);
+  assert.equal(a.counts.hitstun.zero, 1);
+  assert.equal(a.counts.hitstun.hitstop, 1);
+  assert.equal(a.counts.guard.directionOnly, 1);
+  assert.equal(a.counts.guard.decisions, 0);
+  assert.equal(a.counts.knockdown.techChoices, 1);
+  assert.equal(a.counts.knockdown.abcFromTech, 1);
+  assert.equal(a.counts.knockdown.attackChoices, 0);
+});
+
+test('raw rank, sampled unplanned macro and delayed buttons are counted independently', () => {
+  const a = stunInputs();
+  const mask = new Uint8Array(MACRO_COUNT);
+  mask[0] = mask[CYCLE_HAND] = 1;
+  const scores = new Float32Array(MACRO_COUNT);
+  scores[CYCLE_HAND] = 2;
+  scores[46] = 1;
+  a.decision(scores, mask, 0, true);
+  a.frame(51, 0, INPUT_BITS.CHANGE_CARD);
+  a.decision(scores, mask, 46, true);
+  a.frame(51, 0, INPUT_BITS.FORWARD);
+  a.frame(51, 0, INPUT_BITS.DOWN);
+  a.frame(51, 0, INPUT_BITS.FORWARD | INPUT_BITS.C);
+  const c = a.counts.hitstun;
+  assert.equal(c.frames, 4);
+  assert.equal(c.decisions, 2);
+  assert.equal(c.cycleOnlyDecisions, 2);
+  assert.equal(c.rawOutside, 2);
+  assert.equal(c.changeCard, 1);
+  assert.equal(c.attemptedOutside, 1);
+  assert.equal(c.attackChoicesOutside, 1);
+  assert.equal(c.abc, 1);
+  assert.equal(c.abcOnContinuation, 1);
+  assert.equal(c.abcFromOutside, 1);
+  a.reset();
+  a.decision(scores, mask, CYCLE_HAND, false);
+  a.frame(51, 0, INPUT_BITS.CHANGE_CARD);
+  assert.equal(c.rawOutside, 2);
+  assert.equal(c.attemptedOutside, 1);
+  assert.equal(c.changeCard, 2);
+});
