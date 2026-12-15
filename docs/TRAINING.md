@@ -115,7 +115,9 @@ node tools/league-static-audit.ts --model output/route3/runs/ppo_r3_p1/actor.jso
 node tools/league-benchmark.ts --model output/league/gen-01/main/actor.json --panel tools/league-panel.json --games 2 --temp 0 --save-replays 1 --out output/league/eval-01
 ```
 
-每对比赛共用开局种子并交替席位。对比模型时沿用同一份对手清单、推理温度和种子。脚本错误写进 `invalid`，统计对照时仅使用双方都完成的配对。回放保存在指定目录并逐帧校验。切卡统计区分按键、真实换牌、623C 中换牌、623C 转 602/605 和换牌后转 602/605。可加 `--disable-cycle` 检查同一切卡模型关闭二元头后的表现。
+每对比赛共用开局种子并交替席位。对比模型时沿用同一份对手清单、推理温度和种子。脚本错误写进 `invalid`，统计对照时仅使用双方都完成的配对。回放保存在指定目录并逐帧校验。切卡统计区分按键、真实换牌、623C 中换牌、623C 转 602/605 和换牌后转 602/605。
+
+对条件头模型，`--disable-cycle` 关闭所有二元切牌，`--wait-cycle-only` 仅保留 WAIT 对应的切牌。两者都沿用原模型的主动作头和执行节拍。普通版的动作 52 可以单独切牌，需要使用它自己的训练权重。
 
 用 `--mirror-counter` 可从当前主策略再初始化一名妖梦陪练，对战冻结的原策略。某个克星在训练里从未战胜目标时，保留这次试验记录，跳过该成员。没有合格克星时按比例分配其余组的权重。`pool.json` 的 `trials` 列出训练结果，强度比较仍使用独立的固定对手组。
 
@@ -177,6 +179,16 @@ python -m tools.compare_league output/league/eval-01 output/league/eval-memory o
 将失败的导出目录独立保留后，用 `python -m ml.train.league export --enriched --characters 10,11 --quiet` 重新导出。已有通过检查的角色可继续使用原始清单。选取风格卡组时会核对导出时的清单摘要。
 
 ### 专项切卡对照
+
+**比较普通切卡和条件切卡。** 以下命令用现有条件版配方给两组安排相同的 BC 步数、PPO 采样总量和并发。普通数据取自未启用 `--cycle-head` 的导出。两组的录像 ID、侧别、回合顺序、分区和示范清单须匹配，决策行数随动作表示而变。输出路径以包含两套本机数据的目录为准。
+
+```powershell
+$route = "output/route3"  # 如果普通版数据在另一个工作区，改成该目录的绝对路径
+$env:SOKU_WASM_SIMD = "1"
+python -m tools.cycle_pair --bc output/cycle/bc.plan.json --ppo output/cycle/ppo.plan.json --ordinary-data "$route/bc_dataset" --ordinary-demo "$route/human_combo_demos" --out output/head-pair --workers 8 --seeds 301 302 --experimental-bc
+```
+
+运行时使用 PATH 上的 Node。本轮为 Node 26.15.0。工具用当前规则复查两套导出，报告另存于实验目录。PPO 统一从两组各自的 BC 最后一步 `last.pt` 开始。示例的 `--experimental-bc` 允许将未通过 BC 就绪检查的权重用于这次对照。两组的原始就绪报告均保留。每个 PPO 种子交替两组运行顺序，评测用 `ordinary/ppo-种子/actor.json` 与 `conditional/ppo-种子/actor.json`。
 
 用以下命令验证“623C 过程中把后排分身牌换到牌顶再发动”。固定起手测试只指定 623C 和零延迟，后续由策略自行决定。只统计脚本按相同规则能实际完成取消的起始局面。完整对局另用 `league-benchmark.ts` 验证。
 
@@ -256,15 +268,30 @@ node tools/league-benchmark.ts --model output/perf/mask-pair/legal/ppo-301/actor
 
 验证脚本按完整小局重建隐藏状态。报告同时给出未过滤首选落在表外的占比、两个采样温度下的表外概率质量、重新过滤前后的准确率。三项都以可监督的回放决策为样本。实战评测另报 `unplanned`，并保留超时计数。只要宏执行仍需规划器，这项实验就只回答筛选对训练的影响。
 
+#### 受击硬直期间的按键
+
+给 `league-benchmark.ts` 加 `--audit-inputs`，在每场的 `inputs` 中查看 `hitstun`、`guard`、`knockdown`、`other`。受击取动作编号 50 到 96，含其中的命中停顿。倒地和防御分开统计。`decisions` 表示本帧重新选招，`attemptedOutside` 是超出原始可选集合的次数，`attackChoicesOutside` 只计其中的攻击宏。实际按下 A/B/C 的帧数为 `abc`，其中受身、延续之前指令的帧可分别看 `abcFromTech`、`abcOnContinuation`，两项可能重叠。
+
+```powershell
+$model = "output/league/gen-04/main/actor.json"
+node tools/league-benchmark.ts --model $model --panel tools/league-panel.json --games 2 --temp 0.55 --seed 306001 --audit-inputs --out output/check-static
+node tools/league-benchmark.ts --model $model --panel tools/league-panel.json --games 2 --temp 0.55 --seed 306001 --audit-inputs --planner forecast --out output/check-forecast
+node tools/league-benchmark.ts --model $model --panel tools/league-panel.json --games 2 --temp 0.55 --seed 306001 --audit-inputs --unmask-primary --out output/check-open
+python -m tools.action_mask_audit --dataset output/cycle/bc_data --by-state --out output/check-intent.json output/perf/mask-pair/legal/ppo-301/checkpoint.pt output/perf/mask-pair/open/ppo-301/checkpoint.pt
+```
+
+`--planner forecast` 让本方妖梦改用仿真规划，保留筛选。`--unmask-primary` 保留静态规划的询问时机，只放开主动作。离线 `--by-state` 在同一批录像中对比网络未过滤首选。模型平时跳过的受击段只取导出的首帧做一次假设推理，结果位于 `hitstunSkipped`，不写回循环记忆。`hitstunDecision`、`guardDecision`、`neutralDecision` 分别统计可监督的受击、防御、站立和走动等决策。
+
 #### 完整训练用时
 
 选取已冻结的单工作进程联盟，保留该轮全部对手、牌组、起始策略与随机种子，交替运行 JS 与 SIMD、预测与静态规划。可通过 `--alternate-node` 另传一份可执行文件路径。运行时只为该子进程选择对应版本。
 
 ```powershell
 python -m tools.bench_league --generation output/league/gen-02 --out output/perf/league-throughput --rounds 2 --warm 2 --steps 6 --quiet
+python -m tools.bench_league --generation output/league/gen-02 --out output/perf/turbo-compare --rounds 2 --warm 2 --steps 6 --turbo --alternate-node output/perf/node26/node.exe
 ```
 
-报告使用预热后的完整更新耗时计算 FPS 和每秒决策数，另列包含启动、预热、冷却、存档的总秒数。比较同一规划器时核对最终策略摘要。切换规划器会改变部分动作和战局长度，需同时看每秒决策数和实际执行率。
+静音模式使用训练器的静音限制和冷却。Turbo 使用普通进程优先级并将训练冷却归零。两种模式用不同的结果目录。`msPerUpdate` 为预热后采样和训练的平均用时，计时在写日志、存档和冷却之前结束。`runSeconds` 另计整个子进程的启动、预热、冷却和存档。切换规划器会改变部分动作和战局长度，需同时看每秒决策数和实际执行率。
 
 在线 PPO 会先推进已返回结果的进程。每个环境仍采满同样的决策步数，补局按原步号和环境编号抽样。首次分配和同一步有多个空位时，优先均分通用角色。GRPO 按存活分支压缩批次，逐步同步以保留原采样顺序。
 

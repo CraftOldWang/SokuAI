@@ -230,7 +230,8 @@ function expectedSparse(
   return !!slot && empty.has(slot[1] + '.present');
 }
 
-export async function writeDatasetHealth(
+/** 对以前导出的数据重新检查时，保留它原来的健康报告。 */
+export async function inspectDatasetHealth(
   folder: string,
   layout: FeatureLayout,
   rows: number,
@@ -308,6 +309,11 @@ export async function writeDatasetHealth(
     missed_attack_ratio_after_basic_hold: afterBasic ? missedAfterBasic / afterBasic : null,
     checks,
   };
-  await writeFile(resolve(folder, 'health.json'), JSON.stringify(report, null, 2) + '\n');
+  return report;
+}
+
+export async function writeDatasetHealth(...args: Parameters<typeof inspectDatasetHealth>) {
+  const report = await inspectDatasetHealth(...args);
+  await writeFile(resolve(args[0], 'health.json'), JSON.stringify(report, null, 2) + '\n');
   return report;
 }

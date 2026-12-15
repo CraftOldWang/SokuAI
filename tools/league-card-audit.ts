@@ -30,7 +30,7 @@ if (values['compare-timing'] && sources.some((m) => !m.backend.options.cycleHead
 const modes = values['compare-timing'] ? (['observed', 'stop', 'early'] as const) : [undefined];
 const backends = sources.flatMap((m) => modes.map((mode) => ({ ...m, mode })));
 type Setup = { card: number; slot: number; distance: number; opponent: number; guard: boolean };
-function trial(s: Setup, model?: (typeof backends)[number]) {
+function trial(s: Setup, model?: (typeof backends)[number], ordinaryWitness = false) {
   const state = startMatch(data, 5, 731, 14, s.opponent);
   const p = state.players[0];
   p.positionX = 600;
@@ -75,7 +75,7 @@ function trial(s: Setup, model?: (typeof backends)[number]) {
   const reference = agent
     ? undefined
     : new MacroController(cfg, {
-        cycleHead: true,
+        cycleHead: !ordinaryWitness,
         youmuPlannerMode: 'static',
         basicHoldCadence: 4,
       });
@@ -91,8 +91,11 @@ function trial(s: Setup, model?: (typeof backends)[number]) {
     let word = 0;
     if (reference) {
       const d = reference.inspect(view);
-      const macroId = i === 0 ? 46 : top === s.card && d?.masks.macroMask[51] ? 51 : 0;
-      const cycle = !!d?.masks.macroMask[52] && top !== s.card && macroId === 0;
+      let macroId = i === 0 ? 46 : top === s.card && d?.masks.macroMask[51] ? 51 : 0;
+      const swap = !!d?.masks.macroMask[52] && top !== s.card && macroId === 0;
+      // 同一个控制局面也走一遍普通版的独立切卡动作，确认它能完成这条路线。
+      if (ordinaryWitness && swap) macroId = 52;
+      const cycle = swap && !ordinaryWitness;
       const bits = d?.masks.delayMask[macroId] ?? 1;
       word = reference.word(
         d ? { macroId, cycle, delayBucket: Math.log2(bits & -bits) } : undefined,
@@ -124,6 +127,7 @@ function trial(s: Setup, model?: (typeof backends)[number]) {
 const rows: {
   setup: Setup;
   witness: ReturnType<typeof trial>;
+  ordinaryWitness?: ReturnType<typeof trial>;
   results: ReturnType<typeof trial>[];
 }[] = [];
 for (const card of [202, 205])
@@ -134,7 +138,15 @@ for (const card of [202, 205])
           const setup = { card, slot, distance, opponent, guard };
           const witness = trial(setup);
           if (!witness.success) continue;
-          rows.push({ setup, witness, results: backends.map((m) => trial(setup, m)) });
+          const ordinaryWitness = sources.some((m) => !m.backend.options.cycleHead)
+            ? trial(setup, undefined, true)
+            : undefined;
+          rows.push({
+            setup,
+            witness,
+            ordinaryWitness,
+            results: backends.map((m) => trial(setup, m)),
+          });
         }
 const summary = backends.map(({ path, mode }, i) => {
   const tally = (top: boolean) => {

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { loadMatchData, startMatch } from '../../battle/engine.ts';
 import { createLayout, FeatureWriter, track2BlockIds } from '../../features/index.ts';
-import { writeDatasetHealth } from '../../ml/datasets/health.ts';
+import { inspectDatasetHealth, writeDatasetHealth } from '../../ml/datasets/health.ts';
 
 const sample = { attacks: 100, missed: 2, afterBasic: 10, missedAfterBasic: 0 };
 
@@ -117,6 +117,10 @@ test('only modern dense values are bounded, but every float file must be finite'
   assert.equal(pass.passed, true);
   assert.equal(pass.max_abs_dense, 10);
   assert.equal(pass.checks.max_abs_dense.value, 10);
+  const stored = await readFile(join(folder, 'health.json'), 'utf8');
+  const fresh = await inspectDatasetHealth(folder, layout, 2, { ...sample, missed: 3 });
+  assert.equal(fresh.passed, false);
+  assert.equal(await readFile(join(folder, 'health.json'), 'utf8'), stored);
   for (const report of [await check(NaN), await check(42, Infinity)]) {
     assert.equal(report.passed, false);
     assert.equal(report.nonfinite_dense, 1);
