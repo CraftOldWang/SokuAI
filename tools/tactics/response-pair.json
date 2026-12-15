@@ -1,0 +1,46 @@
+[
+  {
+    "name": "safe-check", "charId": 5, "parent": "hold-corner",
+    "rules": [
+      {"name":"tech","when":{"self":[50,149]},"actions":["TECH_BACKWARD","TECH_FORWARD","TECH_NEUTRAL"]},
+      {"name":"cancel","when":{"self":521},"actions":["ACTIVATE_TOP_CARD","WAIT"]},
+      {"name":"confirm","when":{"self":[300,399],"enemy":[50,92]},"actions":["A","6A","623C","WAIT"]},
+      {"name":"recover","when":{"self":[300,499]},"actions":["WAIT"]},
+      {"name":"down","when":{"enemy":[93,149]},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]},
+      {"name":"counter-dash","when":{"enemy":200,"distance":[132,371]},"actions":["623C","BACK_HIGH_GUARD","WAIT"]},
+      {"name":"counter-dash-A","when":{"enemy":305,"distance":[132,371],"enemyElapsed":[0,4]},"actions":["623C","BACK_HIGH_GUARD","WAIT"]},
+      {"name":"stop-6A","when":{"enemy":302,"enemySequence":1,"enemyElapsed":[0,5],"distance":[0,173]},"actions":["623C"]},
+      {"name":"punish-6A","when":{"enemy":302,"enemyElapsed":[42,60],"distance":[0,121]},"actions":["A"]},
+      {"name":"punish-whiff","when":{"enemy":521,"enemyElapsed":[69,111],"enemyHeight":[0,54],"distance":[0,115]},"actions":["A","4A"]},
+      {"name":"touch","when":{"enemy":{"oneOf":[0,1,2,3,4,5,204]},"distance":[0,99],"enemyHeight":[0,22]},"actions":["A","4A"]},
+      {"name":"low","when":{"enemy":{"oneOf":[303,304,308,311,322]}},"actions":["LOW_GUARD","BACK_HIGH_GUARD","WAIT"]},
+      {"name":"guard","when":{"enemy":[300,699]},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]},
+      {"name":"block","when":{"self":[150,166]},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]},
+      {"name":"space","when":{},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]}
+    ]
+  },
+  {
+    "name": "block-first", "charId": 5, "parent": "safe-check",
+    "rules": [
+      {"name":"tech","when":{"self":[50,149]},"actions":["TECH_BACKWARD","TECH_FORWARD","TECH_NEUTRAL"]},
+      {"name":"cancel","when":{"self":521},"actions":["ACTIVATE_TOP_CARD","WAIT"]},
+      {"name":"confirm","when":{"self":[300,399],"enemy":[50,92]},"actions":["A","6A","623C","WAIT"]},
+      {"name":"recover","when":{"self":[300,499]},"actions":["WAIT"]},
+      {"name":"down","when":{"enemy":[93,149]},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]},
+      {"name":"whiff-dp","when":{"enemy":521,"enemyActionAge":[72,134],"enemyHeight":[0,65],"distance":[0,146]},"actions":["A","4A","623C"]},
+      {"name":"after-66A","when":{"enemy":305,"enemyElapsed":[26,57],"distance":[0,133]},"actions":["A","4A"]},
+      {"name":"after-low","when":{"enemy":322,"enemyElapsed":[32,51],"distance":[0,182]},"actions":["A","4A"]},
+      {"name":"grab-22B","when":{"enemy":{"oneOf":[560,561]},"distance":[0,444]},"actions":["DASH_FORWARD","HIGH_JUMP_FORWARD"]},
+      {"name":"block-dash","when":{"enemy":{"oneOf":[200,305]}},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]},
+      {"name":"stop-6A","when":{"enemy":302,"enemySequence":1,"enemyElapsed":[0,5],"distance":[0,173]},"actions":["623C"]},
+      {"name":"punish-6A","when":{"enemy":302,"enemyElapsed":[42,60],"distance":[0,121]},"actions":["A"]},
+      {"name":"touch","when":{"enemy":{"oneOf":[0,1,2,3,4,5,204]},"distance":[0,99],"enemyHeight":[0,22]},"actions":["A","4A"]},
+      {"name":"low","when":{"enemy":{"oneOf":[303,304,308,311,322]}},"actions":["LOW_GUARD","BACK_HIGH_GUARD","WAIT"]},
+      {"name":"guard","when":{"enemy":[300,699]},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]},
+      {"name":"block","when":{"self":[150,166]},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]},
+      {"name":"exit-corner","when":{"nearWall":[0,46],"sinceDamage":[298,65535],"enemy":[0,5]},"actions":["DASH_FORWARD","HIGH_JUMP_FORWARD"]},
+      {"name":"pressure","when":{"enemy":[0,5],"sinceDamage":[155,65535]},"actions":["66A","DASH_FORWARD","WALK_FORWARD"]},
+      {"name":"space","when":{},"actions":["BACK_HIGH_GUARD","LOW_GUARD","WAIT"]}
+    ]
+  }
+]

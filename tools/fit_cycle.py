@@ -9,6 +9,7 @@ import random
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from torch import Tensor
 from torch.nn.functional import binary_cross_entropy_with_logits as bce
@@ -58,6 +59,88 @@ def examples(model: Policy, folder: Path, split: str) -> tuple[Tensor, Tensor, f
     if not parts or max(errors) > 2e-4:
         raise ValueError("No samples or inference drift")
     return torch.cat(parts), torch.cat(targets), max(errors)
+
+
+@torch.no_grad()
+def duel_examples(
+    model: Policy, folder: Path, split: str, expected: str
+) -> tuple[Tensor, Tensor, float]:
+    """从每小局开头重放全部决策，保留成功取消的局面，核对采集时的 JS 分数。"""
+    info = json.loads((folder / "meta.json").read_text(encoding="utf8"))
+    if info["sourceSha256"] != expected or info.get("teacher") is not True:
+        raise ValueError("Duel examples require the same policy and teaching run")
+    if (
+        model.cycle_head is None
+        or not model.encoder.semantics["resetOnRound"]
+        or model.encoder.semantics["observeForcedSpan"]
+    ):
+        raise ValueError("Expected a round-resetting cycle policy")
+    layout = model.encoder.layout
+    rows = info["rows"]
+
+    def column(name: str, dtype: str, width: int) -> npt.NDArray[np.generic]:
+        path = folder / name
+        if rows <= 0 or path.stat().st_size != rows * width * 4:
+            raise ValueError("Invalid duel column length")
+        return np.memmap(path, mode="r", dtype=dtype, shape=(rows, width))
+
+    dense = column("dense.f32", "<f4", layout.dense_dim + layout.capacity)
+    tokens = column("tokens.i32", "<i4", layout.token_dim)
+    actors = [r["sha256"] for r in info["rivals"]]
+    if len(set(actors)) != len(actors):
+        raise ValueError("Overlapping training and validation opponents")
+    parts: list[Tensor] = []
+    labels: list[float] = []
+    scores: list[float] = []
+    offset = 0
+    for episode in info["episodes"]:
+        first, length = episode["start"], episode["length"]
+        offset += length
+        if first + length != offset or length < 1 or offset > rows:
+            raise ValueError("Discontinuous duel prefix")
+        rival, pair = divmod(episode["randomSeed"] - info["seed"], 1000)
+        if not (
+            0 <= rival < len(actors)
+            and pair < info["games"] // 2
+            and info["rivals"][rival]["split"] == episode["split"]
+        ):
+            raise ValueError("Duel partition mismatch")
+        if episode["split"] != split:
+            continue
+        examples = episode["labels"]
+        indices = [x["row"] for x in examples]
+        if (
+            not indices
+            or sorted(set(indices)) != indices
+            or indices[0] < 0
+            or indices[-1] != length - 1
+        ):
+            raise ValueError("Invalid duel supervision indices")
+        hidden = model.encoder.initial(1)
+        for start in range(0, length, 512):
+            stop = min(length, start + 512)
+            source = slice(first + start, first + stop)
+            h, hidden = model.encoder.sequence(
+                torch.tensor(dense[source])[:, None, :],
+                torch.tensor(tokens[source], dtype=torch.long)[:, None, :],
+                hidden,
+                torch.zeros(stop - start, 1, dtype=torch.bool),
+            )
+            keep = [x for x in examples if start <= x["row"] < stop]
+            for item in keep:
+                if item["label"] != int(item["slot"] > 0) or not 0 <= item["slot"] < 5:
+                    raise ValueError("Invalid duel label")
+                labels.append(item["label"])
+                scores.append(item["score"])
+            if keep:
+                parts.append(h[[x["row"] - start for x in keep], 0])
+    if offset != rows or not parts:
+        raise ValueError("Missing duel prefixes")
+    x = torch.cat(parts)
+    error = float((model.cycle_head(x)[:, 0] - torch.tensor(scores)).abs().max())
+    if not 0 <= error < 2e-4:
+        raise ValueError(f"Duel inference mismatch: {error}")
+    return x, torch.tensor(labels, dtype=torch.float32), error
 
 
 @torch.no_grad()
@@ -111,6 +194,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     for arg in ("source", "examples", "dataset", "out"):
         p.add_argument("--" + arg, type=Path, required=True)
+    p.add_argument(
+        "--duels", type=Path, help="Additional 623C examples from complete round prefixes"
+    )
     args = p.parse_args()
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
@@ -134,6 +220,15 @@ def main() -> None:
         return torch.cat([h, torch.ones(len(h), 1)], 1).double()
 
     x, val, guard = map(design, [x, val, guard])
+    duel_train = duel_val = None
+    if args.duels:
+        a, b, e = duel_examples(model, args.duels, "train", meta["sourceSha256"])
+        c, d, f = duel_examples(model, args.duels, "validation", meta["sourceSha256"])
+        if not 0 < float(b.sum()) < len(b):
+            raise ValueError("Duel training needs both switching and stopping examples")
+        duel_train = (design(a), b.double())
+        duel_val = (design(c), d.double())
+        err = max(err, e, f)
     old = torch.cat([model.cycle_head.weight[0], model.cycle_head.bias[:1]]).clone().double()
     delta = torch.zeros_like(old, requires_grad=True)
     optimizer = torch.optim.LBFGS([delta], max_iter=120, line_search_fn="strong_wolfe")
@@ -143,6 +238,9 @@ def main() -> None:
         optimizer.zero_grad()
         w = old + delta
         target = bce(x @ w, y.double())
+        if duel_train is not None:
+            real, truth = duel_train
+            target = target + bce(real @ w, truth)
         stay = bce(guard @ w, original.sigmoid())
         loss = target + 20 * stay + 0.002 * delta.square().sum()
         torch.autograd.backward(loss)
@@ -151,12 +249,12 @@ def main() -> None:
     # PyTorch 2.11 的 LBFGS.step 未标注 closure 的类型。
     optimizer.step(objective)  # type: ignore[no-untyped-call]
 
-    def report(w: Tensor) -> dict[str, float]:
-        tp = ((val @ w > 0) & (t > 0)).sum()
+    def report(w: Tensor, features: Tensor = val, truth: Tensor = t) -> dict[str, float]:
+        tp = ((features @ w > 0) & (truth > 0)).sum()
         return {
-            "loss": float(bce(val @ w, t.double())),
-            "positives": int(t.sum()),
-            "predicted": int((val @ w > 0).sum()),
+            "loss": float(bce(features @ w, truth.double())),
+            "positives": int(truth.sum()),
+            "predicted": int((features @ w > 0).sum()),
             "true_positive": int(tp),
             "context_presses": int((guard @ w > 0).sum()),
             "context_probability": float((guard @ w).sigmoid().mean()),
@@ -172,6 +270,14 @@ def main() -> None:
         "after": report(new),
         "source": meta["sourceSha256"],
     }
+    if duel_train is not None and duel_val is not None:
+        stats["duels"] = {
+            "train": len(duel_train[1]),
+            "validation": len(duel_val[1]),
+            "before": report(old, *duel_val),
+            "after": report(new, *duel_val),
+            "manifest": hashlib.sha256((args.duels / "meta.json").read_bytes()).hexdigest(),
+        }
     if not torch.isfinite(new).all():
         raise ValueError("Non-finite policy")
     model.cycle_head.weight[0].copy_(new[:-1])

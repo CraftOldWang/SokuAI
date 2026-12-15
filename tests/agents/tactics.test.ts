@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { loadMatchData, startMatch, replayStepper } from '../../battle/engine.ts';
 import { createBattleView } from '../../battle/view.ts';
 import { INPUT_BITS } from '../../battle/constants/common.ts';
@@ -18,6 +18,14 @@ const data = await loadMatchData([5, 6]);
 const rule = { name: 'poke', when: { distance: [0, 500] }, actions: ['WALK_FORWARD', 'WAIT'] };
 const tactic = readTactic({ name: 'close-in', charId: 5, rules: [rule] });
 const control = readTactic({ name: 'control', charId: 5, rules: [] });
+
+test('published tactics use exactly the rules compared in the paired challenge', async () => {
+  const panel = selectTactics(JSON.parse(readFileSync('tools/tactics/response-pair.json', 'utf8')));
+  for (const spec of panel) {
+    const spawn = await loadFrozenTactic('tools/tactics/' + spec.name + '.tactic.json');
+    assert.deepEqual(spawn().opponent.spec, spec);
+  }
+});
 
 test('the validated counter preset runs without a base model', async () => {
   const spawn = await loadFrozenTactic('tools/tactics/safe-check.tactic.json');

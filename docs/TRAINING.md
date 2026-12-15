@@ -134,6 +134,13 @@ python -m ml.train.league refit --previous output/league/gen-01 --out output/lea
 
 `refit` 沿用同一代主策略的初始权重、预算和训练种子。新增脚本与已有克星平分该组基础权重。输出目录保留 `comparison.json` 和复训后的 `pool.json`，可直接用作 `evolve --previous` 的起点。`evolve --tactic 文件` 会把该成员加入下一代并由后代继承。两种命令均可多次指定 `--tactic`。保留另一个脚本变体只作测试，分别报告对已训练脚本的变化和对新打法的变化。
 
+对手学会提前出 66A 后，旧脚本的 623C 会被打断。`block-first` 改为先防、抓收招，遇到 22B 或 22C 时尝试前冲或高跳。它和 `safe-check` 都可以独立运行。下面的命令在同一目标、种子与席位上直接比较两者。加入下一轮可指定 `--tactic tools/tactics/block-first.tactic.json`。某个脚本加入联盟后，单列它的成绩，另留未入池的打法检查迁移。
+
+```powershell
+node tools/test-tactics.ts --model output/league/ab-script/main/actor.json --scripts tools/tactics/response-pair.json --seed 5026309 --games 20 --cap 32000 --out output/tactics/pair-script
+node tools/test-tactics.ts --model output/league/ab-script/main/actor.json --scripts tools/tactics/response-pair.json --seed 5026309 --games 20 --cap 32000 --temp 0.55 --out output/tactics/pair-script55
+```
+
 ### 对齐不同模型的成绩
 
 固定组使用 `tools/league-panel.json`。另有 `tools/league-transfer-panel.json`，使用前一组未纳入的 12 个角色脚本。每一组内对比时保持对手、开局、温度一致。以下命令只计入所有模型在相同种子下两边都打完的比赛，同时给出因错误、超时和配对不全而排除的数量。
@@ -159,6 +166,15 @@ node tools/league-card-audit.ts --model output/cycle/ppo/actor.json --model outp
 ```
 
 教学样本使用独立的角色与距离。模拟器会尝试提前切卡，只有原策略确实发动目标分身的样本才用于正例，同时加入无分身的局面。拟合只更新等待动作对应的一行切卡参数，使用 BC 训练组中的非 623C 局面约束普通场景下的切卡概率。数据目录要有与训练时一致的 `split.json` 和 `acts.i16`。
+
+固定起手的局面缺少前面的交手过程。`cycle-duels.ts` 从双方满血的正常开局开始，由模型自己选择 623C。加 `--teach` 时，模拟器仅在起手后的前 26 帧、等待且可以换牌时示范把付得起的 202 或 205 移到牌顶。只有模型自己接出分身的窗口进入训练样本。去掉 `--teach` 后所有决策均由模型给出，输出对局与机会统计。两次运行使用不同的输出目录。
+
+```powershell
+node tools/cycle-duels.ts --model output/cycle/ppo/actor.json --rival tools/tactics/safe-check.tactic.json --rival output/league/ab-script/main/actor.json --rival output/cycle/ppo/mid/actor.json --rival output/route3/runs/ppo_r3_p1/actor.json --holdout output/league/gen-01/main/actor.json --games 16 --seed 640019 --teach --out output/cycle/duel-teach
+python -m tools.fit_cycle --source output/cycle/ppo --examples output/cycle/lab --duels output/cycle/duel-teach --dataset output/cycle/bc_data --out output/cycle/duel-fit
+```
+
+每个对手各打 `--games` 场并换边。这里的 `--holdout` 是单独指定的验证对手。采集器会保存从每小局开头到最后一个监督点的全部决策观测，训练器按原顺序重建 GRU 状态并核对每个标注位置的原始切卡分数。训练时分别平均固定起手样本和自由开局样本的损失，验证对手不参与拟合。目录中的 `matches.jsonl` 分开记录起手时后排有可支付分身（`hidden`）、存在早期切牌机会（`canTry`）、到过牌顶（`exposed`）、早期已有合法发动动作（`usable`）和实际换牌后接出分身（`hiddenSuccess`）。
 
 ### 跨小局记忆
 

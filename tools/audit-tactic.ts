@@ -32,6 +32,7 @@ export async function audit(folder: string, name: string) {
   assert.equal(series.name, name);
   assert.equal(series.rows.length, cfg.games);
   const data = await loadMatchData([5, charId]);
+  const pairs = new Map<string, number>();
   const rows: (Game & { file: string; sha256: string; nDP: number; numCaught: number })[] = [];
   for (const [i, r] of series.rows.entries()) {
     const file = join(folder, name + '-' + i + '.rep'),
@@ -68,6 +69,10 @@ export async function audit(folder: string, name: string) {
       dealt += Math.max(0, b - other.hp);
       lost += Math.max(0, a - self.hp);
       if (other.hp < b) {
+        if (k - lastHit > 50) {
+          const pair = ownAction + ' vs ' + opponentAction;
+          pairs.set(pair, (pairs.get(pair) ?? 0) + 1);
+        }
         if (k - lastHit > 50 && charId === 5 && ownAction === 521) {
           nDP++;
           if ([200, 204, 305, 302].includes(opponentAction)) numCaught++;
@@ -108,6 +113,7 @@ export async function audit(folder: string, name: string) {
     lost: total('lost'),
     dpOpenings: total('nDP'),
     dashOr6A: total('numCaught'),
+    actionsAtOpening: Object.fromEntries([...pairs].sort((a, b) => b[1] - a[1])),
     rows,
   };
 }
@@ -119,5 +125,6 @@ if (import.meta.main) {
   if (!v.folder || !v.name) throw Error('Expected --folder test-output-directory --name candidate');
   const report = await audit(v.folder, v.name);
   if (v.out) writeFileSync(v.out, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
-  console.log({ ...report, rows: undefined });
+  const { rows: _, ...summary } = report;
+  console.log(summary);
 }
