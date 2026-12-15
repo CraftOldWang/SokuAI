@@ -79,6 +79,7 @@ tools/**
 !tools/replay-video/README.md
 docs/*
 !docs/TRAINING.md
+!docs/EXPERIMENTS.md
 !docs/OBSERVATIONS.md
 !docs/live-soku.md
 !docs/soku-training.png

@@ -2,6 +2,8 @@
 
 以下命令在仓库根目录执行。开发环境为 Node.js 24、Python 3.12、NumPy 2.1.3、PyTorch 2.11.0。先用 CPU 验证流程。
 
+选择试验方向前先看[实验记录](EXPERIMENTS.md)，其中列出了已跑的对照、失败原因和重试条件。
+
 ## 准备环境
 
 ```sh
@@ -85,6 +87,8 @@ python -m ml.train.league evolve --previous output/league/gen-01 --counter-count
 新一代的 `--main` 接收同时包含配方、检查点和 actor 的妖梦 PPO 目录。`--previous` 读取上一代的主策略、冻结历史和克星。指定 `--out` 可把各实验放进不同目录。复用已完成的阶段会核对训练计划与权重摘要。每轮最多自动挑选三个克星，先分别只练对当前妖梦，再冻结并加入对手池。可用 `--counters` 指定角色，或用 `--counters-only` 先检查克星。每名角色的训练特征顺序、身份与 `macroMode` 保存在对应配方中。同一编号的妖梦可以使用专用或通用执行器。
 
 训练数据的健康报告在 `datasets/c编号/health.json`。BC 训练会在 `anchors/c编号/bc_health.json` 保留就绪门槛和验证指标。未通过 BC 就绪门槛的策略若仅用于探索性 PPO，需要显式给出 `--experimental-bc`。原有门槛和检查结果保留。
+
+录像导出支持 `python -m ml.train.league export --characters 8 --workers 5`。每片固定十个视角，多个进程并行处理后按原顺序合并。续跑可以改变并发数，仍会核对已经完成的分片。静音模式每个角色只用一个导出进程。在同一个角色目录中，一次只启动一个导出任务。
 
 自动挑选克星时，默认只从已通过 BC 就绪检查的角色启动 PPO。可用人数不足时按实际人数运行，其他冻结陪练仍然参与对局。`--counter-count 0` 可单独开展规则脚本或镜像训练轮次，`--counters` 显式指定的角色优先。
 
