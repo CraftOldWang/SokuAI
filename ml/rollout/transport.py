@@ -20,15 +20,18 @@ from contracts import (
     RecurrentSemantics,
     action_fingerprint,
     compute_contract_fingerprint,
+    load_action_contract,
     load_worker_protocol_contract,
 )
 from ml.networks import Layout
-from ml.networks.policy import DELAYS, MACROS
 from ml.sampling import EpisodeSpec
 
 from .transitions import BufferField, Observation, Transition
 
 PROTOCOL = load_worker_protocol_contract()
+_actions = load_action_contract()
+MACROS = len(_actions.macroNames)
+DELAYS = len(_actions.delayBuckets)
 HEADER = Struct("<HHIII")
 Action = tuple[int, int, int]
 

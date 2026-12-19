@@ -34,6 +34,7 @@ import {
 } from '../../contracts/index.ts';
 
 import { layerNorm, siluInPlace, erf, gruStep } from './kernels.ts';
+import { prepareLinear8 } from './linear-simd.ts';
 
 export function verifyModelContracts(peer: ModelFingerprints) {
   for (const key of ['actionsFingerprint', 'observationFingerprint'] as const) {
@@ -415,6 +416,18 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
   const xGates = new Float32Array(w['gru.bias_ih_l0'].length);
   const hGates = new Float32Array(w['gru.bias_hh_l0'].length);
   const frameOutput = macro ? undefined : new Float32Array(hiddenDim);
+  // 共享和热更新权重必须逐次读原缓冲。仅冻结 JSON 的 float32 系数可以在装载时复制。
+  const simd =
+    process.env.SOKU_WASM_SIMD === '1' && !modelJson.packedWeights && linear === linearFlat;
+  const fastEnc = simd
+    ? prepareLinear8(w['enc.0.weight'], w['enc.0.bias'], input.length)
+    : undefined;
+  const fastIh = simd
+    ? prepareLinear8(w['gru.weight_ih_l0'], w['gru.bias_ih_l0'], encoded.length)
+    : undefined;
+  const fastHh = simd
+    ? prepareLinear8(w['gru.weight_hh_l0'], w['gru.bias_hh_l0'], hiddenDim)
+    : undefined;
 
   function normalize(value: number, mean: number, std: number) {
     // V1 inference matches the legacy JSONL worker's feature rounding.
@@ -460,10 +473,13 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
       : (oppVocab[oppAct] ?? 0);
     input.set(w['opp_act_emb.weight'][oppToken], offset + 24);
 
-    linear(input, w['enc.0.weight'], w['enc.0.bias'], encoded);
+    if (fastEnc) encoded.set(fastEnc(input));
+    else linear(input, w['enc.0.weight'], w['enc.0.bias'], encoded);
     siluInPlace(layerNorm(encoded, w['enc.1.weight'], w['enc.1.bias'], encoded));
-    linear(encoded, w['gru.weight_ih_l0'], w['gru.bias_ih_l0'], xGates);
-    linear(h, w['gru.weight_hh_l0'], w['gru.bias_hh_l0'], hGates);
+    if (fastIh) xGates.set(fastIh(encoded));
+    else linear(encoded, w['gru.weight_ih_l0'], w['gru.bias_ih_l0'], xGates);
+    if (fastHh) hGates.set(fastHh(h));
+    else linear(h, w['gru.weight_hh_l0'], w['gru.bias_hh_l0'], hGates);
     // 门顺序与 PyTorch 一致：重置门、更新门、候选状态。循环传递 hNext，输出头使用其归一化结果。
     const hNext = gruStep(xGates, hGates, h);
     const output = layerNorm(hNext, w['out_ln.weight'], w['out_ln.bias'], frameOutput);
@@ -501,6 +517,9 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
   if (!macro) return result;
   const delayInput = new Float32Array(hiddenDim + 32);
   const delayHidden = new Float32Array(w['delay_head.0.bias'].length);
+  const fastDelay = simd
+    ? prepareLinear8(w['delay_head.0.weight'], w['delay_head.0.bias'], delayInput.length)
+    : undefined;
   // This schema's observation is built from fighter, environment and action
   // features before applying the legality mask to the output heads.
   const macroMaskIndependent = genericSchema;
@@ -532,7 +551,9 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
     delayLogits(output: Float32Array, macroId: number) {
       delayInput.set(output);
       delayInput.set(w['macro_emb.weight'][macroId], hiddenDim);
-      const z = linear(delayInput, w['delay_head.0.weight'], w['delay_head.0.bias'], delayHidden);
+      const z = fastDelay
+        ? fastDelay(delayInput)
+        : linear(delayInput, w['delay_head.0.weight'], w['delay_head.0.bias'], delayHidden);
       for (let i = 0; i < z.length; i++) z[i] = z[i] * 0.5 * (1 + erf(z[i] / Math.SQRT2));
       return linear(z, w['delay_head.2.weight'], w['delay_head.2.bias']);
     },

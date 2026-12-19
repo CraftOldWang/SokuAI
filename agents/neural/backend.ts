@@ -14,6 +14,7 @@ import {
 import type { FeatureBuffers, FeatureLayout } from '../../features/index.ts';
 import type { RecurrentSemantics } from '../../contracts/index.ts';
 import { MACRO_COUNT, DELAY_COUNT, BASIC_HOLD_CADENCE } from '../../macro/vocabulary.ts';
+import { prepareLinear8 } from './linear-simd.ts';
 import type { MacroOptions } from './macro-controller.ts';
 
 /** 宏动作分数和延迟分数，后者可在选定宏编号后按需计算。 */
@@ -155,6 +156,10 @@ export class JsMacroBackend implements InferenceBackend {
         weight === 'macro_head.weight' || weight === 'delay_head.2.weight'
           ? undefined
           : new Float32Array(n);
+      if (scratch && process.env.SOKU_WASM_SIMD === '1') {
+        const fast = prepareLinear8(packed, b, width, true);
+        if (fast) return fast;
+      }
       return (x: Float32Array) => linearInterleaved(x, packed, b, scratch);
     }
     const layer = (name: string, width: number, n = w[name + '.bias']?.length) =>

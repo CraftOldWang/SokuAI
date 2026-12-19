@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { main } from '../../ml/datasets/export-macro-dataset.ts';
+
+const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+
+test('verified shards preserve serial order and rebuild only stale or corrupt parts', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'macro-shards-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const replays = [];
+  for (let i = 1; i <= 11; i++) {
+    const frameCount = 143 + i,
+      bytes = Buffer.alloc(43 + 4 * frameCount);
+    bytes.writeUInt32LE(210);
+    bytes.set([0, 1, 3, 0, 0], 10);
+    bytes[23] = 5;
+    bytes[33] = 14;
+    bytes.writeUInt32LE(i, 35);
+    bytes.writeUInt32LE(frameCount * 2, 39);
+    const file = i + '.rep';
+    await writeFile(join(root, file), bytes);
+    replays.push({
+      id: String(i),
+      set: i,
+      file,
+      characters: [0, 5],
+      ratings: [2400, 0],
+      bytes: bytes.length,
+      sha256: digest(bytes),
+      verified: { ok: true, frameCount },
+    });
+  }
+  const ids = replays.map((r) => r.id);
+  const source = JSON.stringify({ replays }),
+    manifest = join(root, 'verified.json');
+  await writeFile(manifest, source);
+  const fresh = join(root, 'fresh'),
+    cached = join(root, 'cached');
+  const log = t.mock.method(console, 'log');
+  async function run(out: string, workers: number, reused: number) {
+    log.mock.resetCalls();
+    // Synthetic idle inputs intentionally fail the constant-column health gate.
+    await assert.rejects(
+      main([
+        '--generic-macro-v3',
+        '--target-char',
+        '0',
+        '--manifest',
+        manifest,
+        '--verified-manifest-sha256',
+        digest(source),
+        '--workers',
+        String(workers),
+        '--out',
+        out,
+        ...(out === cached ? ['--resume-shards'] : []),
+      ]),
+      /health gate/,
+    );
+    assert.equal(
+      log.mock.calls.filter((c) => String(c.arguments[0]).startsWith('Reusing verified shard'))
+        .length,
+      reused,
+    );
+    if (out === fresh) return;
+    for (const name of await readdir(fresh)) {
+      if (name.endsWith('.json')) continue;
+      assert.deepEqual(await readFile(join(out, name)), await readFile(join(fresh, name)), name);
+    }
+    const episodes = async (dir: string) =>
+      JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8')).episodes;
+    const expected = await episodes(fresh);
+    assert.deepEqual(
+      expected.map((e: { replayId: string }) => e.replayId),
+      ids,
+    );
+    assert.deepEqual(await episodes(out), expected);
+  }
+  await run(fresh, 1, 0);
+  await run(join(root, 'parallel'), 2, 0);
+  await run(cached, 2, 0);
+  await run(cached, 1, 2);
+  const part = join(
+    cached,
+    (await readdir(cached)).find((n) => n.startsWith('.part-'))!,
+  );
+  const path = join(part, 'manifest.json'),
+    saved = JSON.parse(await readFile(path, 'utf8'));
+  for (const name of await readdir(fresh)) {
+    if (!name.endsWith('.json'))
+      assert.equal(saved.columns[name], digest(await readFile(join(part, name))));
+  }
+  const column = join(part, 'dense.f32'),
+    bytes = await readFile(column);
+  bytes[0] ^= 1;
+  await writeFile(column, bytes);
+  await run(cached, 2, 1);
+  await writeFile(path, JSON.stringify({ ...saved, exporterSemanticsVersion: 0 }));
+  await run(cached, 2, 1);
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), saved);
+});

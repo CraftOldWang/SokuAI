@@ -18,6 +18,7 @@ from contracts import (
     action_fingerprint,
     compute_contract_fingerprint,
 )
+from ml.atomic import publish
 
 from .encoder import StateEncoder, create_layout
 from .policy import Policy
@@ -86,7 +87,7 @@ def save_checkpoint(model: Policy, path: Path, **training: object) -> None:
         },
         temp,
     )
-    temp.replace(path)
+    publish(temp, path)
 
 
 def load_checkpoint(

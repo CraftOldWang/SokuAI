@@ -7,7 +7,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { resolve, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { advance, loadMatchData, fighting, ids } from './pressure-engine.ts';
-const { auditStep, newAudit } = await import('../audits/combat-audit.ts');
+import { auditStep, newAudit } from '../../analyzers/combat-audit.ts';
 const { forkObserver, jabDirection } = await import('./pressure-branches.ts');
 const { collectSnapshots, heldOutRows } =
   await import('../../datasets/snapshots/benchmark-snapshots.ts');

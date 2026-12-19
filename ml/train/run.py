@@ -17,6 +17,7 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
+from ml.atomic import publish
 from ml.datasets.demo_windows import DemoSampler
 from ml.networks import Policy, StateEncoder, create_layout, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
@@ -527,23 +528,7 @@ class TrainingRun:
             cuda_rng=torch.cuda.get_rng_state() if self.device.type == "cuda" else None,
             anchor=self.anchor.state_dict() if self.anchor is not None else None,
         )
-        if best:
-            if self.best_loss and self.best_loss["checkpoint_step"] == self.step:
-                _publish(folder / "last.pt", folder / "best_loss.pt")
-            if self.best_f1 and self.best_f1["checkpoint_step"] == self.step:
-                _publish(folder / "last.pt", folder / "best_f1.pt")
-            if best["checkpoint_step"] != self.step:
-                return
-            if self.best_gate:
-                _publish(folder / "last.pt", folder / "best_gate.pt")
-            selected = folder / ("best_gate.pt" if self.best_gate else "best_f1.pt")
-            _publish(selected, folder / "checkpoint.pt")
-            _publish(selected, folder / "best.pt")
-        temp = folder / "actor.json.tmp"
-        export_weights(self.model, temp)
-        temp.replace(folder / "actor.json")
-        if best:
-            _publish(folder / "actor.json", folder / "best_actor.json")
+        publish_model(folder, self.model, self.step, self.best_loss, self.best_f1, self.best_gate)
 
     def finish(self) -> Policy:
         """保存最后一次更新。"""
@@ -554,8 +539,37 @@ class TrainingRun:
         return self.model
 
 
+def publish_model(
+    folder: Path,
+    model: Policy,
+    step: int,
+    best_loss: dict[str, float] | None,
+    best_f1: dict[str, float] | None,
+    best_gate: dict[str, float] | None,
+) -> None:
+    """从已保存的更新发布策略。重复执行时不改动续训检查点。"""
+    best = best_gate or best_f1
+    if best:
+        if best_loss and best_loss["checkpoint_step"] == step:
+            _publish(folder / "last.pt", folder / "best_loss.pt")
+        if best_f1 and best_f1["checkpoint_step"] == step:
+            _publish(folder / "last.pt", folder / "best_f1.pt")
+        if best["checkpoint_step"] != step:
+            return
+        if best_gate:
+            _publish(folder / "last.pt", folder / "best_gate.pt")
+        selected = folder / ("best_gate.pt" if best_gate else "best_f1.pt")
+        _publish(selected, folder / "checkpoint.pt")
+        _publish(selected, folder / "best.pt")
+    temp = folder / "actor.json.tmp"
+    export_weights(model, temp)
+    publish(temp, folder / "actor.json")
+    if best:
+        _publish(folder / "actor.json", folder / "best_actor.json")
+
+
 def _publish(source: Path, target: Path) -> None:
     """用完整副本原子替换目标，让已发布的权重独立于后续训练。"""
     temp = target.with_suffix(target.suffix + ".tmp")
     copyfile(source, temp)
-    temp.replace(target)
+    publish(temp, target)

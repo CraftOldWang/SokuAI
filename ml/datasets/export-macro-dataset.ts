@@ -40,10 +40,21 @@ import {
 import { writeDatasetHealth } from './health.ts';
 import { selectMacroReplays } from './replay-sets.ts';
 import * as generic from '../../features/generic.ts';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { createReadStream, createWriteStream, closeSync, openSync, writeSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { endianness } from 'node:os';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -94,10 +105,15 @@ const CHUNK = 1024;
 // 各列独立连续存储，行号相同。self.f32、env.f32 的行宽取自 schema；acts.i16 每行依次存己方、对手 actionId。
 // macro_masks.u8 每个宏占一字节；delay_masks.u8 同宽，每字节的第 k 位表示该宏允许第 k 个延迟桶。
 // targets.u16 低字节为宏、高字节为延迟桶索引；flags.u8 保存监督标志，dt.u16 为该步跨越的引擎帧数。
-function columns(obsLayout: ReturnType<typeof createLayout>, cards: boolean): Columns {
+function columns(
+  obsLayout: ReturnType<typeof createLayout>,
+  cards: boolean,
+  selfDim: number,
+  envDim: number,
+): Columns {
   const files: Columns = {
-    'self.f32': [Float32Array, SELF_DIM],
-    'env.f32': [Float32Array, ENV_DIM_V2],
+    'self.f32': [Float32Array, selfDim],
+    'env.f32': [Float32Array, envDim],
     'acts.i16': [Int16Array, 2],
     'macro_masks.u8': [Uint8Array, MACRO_COUNT],
     'delay_masks.u8': [Uint8Array, MACRO_COUNT],
@@ -285,9 +301,8 @@ function addStats(to: Stats, from: Stats) {
       for (const [name, n] of Object.entries(from[k])) to[k][name] = (to[k][name] ?? 0) + n;
   }
 }
-function writer(folder: string, envDim: number, selfDim: number, files: Columns) {
-  const columns = Object.entries(files).map(([name, [Type, baseWidth]]) => {
-    const width = name === 'env.f32' ? envDim : name === 'self.f32' ? selfDim : baseWidth;
+function writer(folder: string, files: Columns) {
+  const columns = Object.entries(files).map(([name, [Type, width]]) => {
     return { width, buffer: new Type(CHUNK * width), fd: openSync(resolve(folder, name), 'w') };
   });
   let offset = 0;
@@ -404,7 +419,7 @@ async function worker(
   const selfDim = layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM);
   const obsWriter = new FeatureWriter(obsLayout);
   const dense = new Float32Array(obsLayout.denseDim + obsLayout.entityCapacity);
-  const out = writer(folder, envDim, selfDim, columns(obsLayout, hasCardTokens));
+  const out = writer(folder, columns(obsLayout, hasCardTokens, selfDim, envDim));
   const self = new Float32Array(selfDim),
     acts = new Int16Array(2);
   const common = {
@@ -578,6 +593,54 @@ async function worker(
   );
 }
 
+// 修改标签、特征或回放语义时递增，即使列的尺寸没有变化。
+const EXPORTER_SEMANTICS_VERSION = 1;
+
+async function checksum(path: string) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function shardManifest(folder: string, key: string, files: Columns) {
+  const summaryPath = resolve(folder, 'summary.json');
+  const summary = await readFile(summaryPath);
+  const steps = JSON.parse(summary.toString()).summary?.steps;
+  if (!Number.isSafeInteger(steps) || steps < 0) throw Error('Invalid shard summary');
+  const columns: Record<string, string> = {};
+  for (const [name, [Type, width]] of Object.entries(files)) {
+    const path = resolve(folder, name);
+    if ((await lstat(path)).size !== steps * width * new Type(0).BYTES_PER_ELEMENT)
+      throw Error('Invalid shard column size: ' + name);
+    columns[name] = await checksum(path);
+  }
+  return JSON.stringify({
+    exporterSemanticsVersion: EXPORTER_SEMANTICS_VERSION,
+    key,
+    summarySha256: createHash('sha256').update(summary).digest('hex'),
+    columns,
+  });
+}
+
+async function reusableShard(folder: string, key: string, files: Columns) {
+  const expected = new Set([...Object.keys(files), 'summary.json', 'manifest.json']);
+  if (
+    (await realpath(folder)) !== folder ||
+    (await readdir(folder, { withFileTypes: true })).some(
+      (f) => !f.isFile() || !expected.has(f.name),
+    )
+  )
+    throw Error('Unsafe shard directory: ' + folder);
+  try {
+    const saved = await readFile(resolve(folder, 'manifest.json'), 'utf8');
+    if (JSON.parse(saved)?.exporterSemanticsVersion !== EXPORTER_SEMANTICS_VERSION) return false;
+    return saved === (await shardManifest(folder, key, files));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
 function startWorker(
   manifest: string,
   folder: string,
@@ -662,6 +725,8 @@ export async function main(argv: string[]) {
       argv[5],
       Number(argv[6] ?? BASIC_HOLD_CADENCE),
     );
+  const resumable = argv.includes('--resume-shards');
+  argv = argv.filter((v) => v !== '--resume-shards');
   const cadenceArg = argv.indexOf('--basic-hold-cadence');
   const basicHoldCadence =
     cadenceArg < 0 ? BASIC_HOLD_CADENCE : Number(argv.splice(cadenceArg, 2)[1]);
@@ -832,6 +897,8 @@ export async function main(argv: string[]) {
         `output/ml-data/generic-macro-${genericV3 ? 'v3-' : ''}${args.targetChar}`,
       );
   }
+  if (resumable && !args.verifiedManifest)
+    throw Error('--resume-shards requires a verified training manifest');
   const { selected, skipped, heldSets } = await selectMacroReplays({
     ...args,
     featureVersion: 2,
@@ -839,7 +906,10 @@ export async function main(argv: string[]) {
   });
   const count = Math.min(args.concurrency, selected.length);
   const hasCardTokens = v4 || genericV3;
-  const names = Object.keys(columns(obsLayout, hasCardTokens));
+  const selfDim = layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM);
+  const envDim = layout?.envDim ?? (all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2);
+  const files = columns(obsLayout, hasCardTokens, selfDim, envDim);
+  const names = Object.keys(files);
   const workerSchema = genericMode
     ? `${genericV3 ? 'generic-v3:' : 'generic-'}${args.targetChar}`
     : v3 || v4
@@ -856,45 +926,76 @@ export async function main(argv: string[]) {
   if (!child.startsWith('.macro-shards-') || isAbsolute(child) || dirname(child) !== '.')
     throw new Error('Unsafe shard directory');
   try {
-    // 按回放轮流分片，同一录像的合格视角留在同一分片；全部 worker 成功后才开始合并。
-    const groups = Array.from({ length: count }, (): ExportSelection[] => []);
     const sampleStride = Math.max(1, Math.ceil(selected.length / 32));
+    // 普通导出保留原有轮转分组。已验证清单按输入顺序切片，续传时分片边界固定。
+    const groups: ExportSelection[][] = [];
+    const size = resumable ? 10 : Math.ceil(selected.length / count);
+    let perspective = 0;
     selected.forEach((entry, i) => {
-      groups[i % count].push(
-        ...perspectives([entry], args.playerFilter).map((side) => ({
-          ...side,
-          reachabilitySample: i % sampleStride === 0,
-        })),
-      );
+      for (const side of perspectives([entry], args.playerFilter)) {
+        const index = resumable
+          ? Math.floor(perspective++ / size)
+          : args.verifiedManifest
+            ? Math.floor(i / size)
+            : i % count;
+        (groups[index] ??= []).push({ ...side, reachabilitySample: i % sampleStride === 0 });
+      }
     });
-    const shards = await Promise.allSettled(
-      groups.map(async (entries, i) => {
-        const folder = resolve(temporary, `shard-${i}`);
-        const manifest = resolve(folder, 'manifest.json');
-        await mkdir(folder);
-        await writeFile(manifest, JSON.stringify(entries));
-        if (genericMode && count === 1)
-          await worker(manifest, folder, workerSchema, myonDeliveryGate, blocks, basicHoldCadence);
-        else
-          await startWorker(
-            manifest,
-            folder,
+    const folders = new Array<string>(groups.length);
+    const exportPart = async (i: number) => {
+      const serialized = JSON.stringify(groups[i]);
+      const key = createHash('sha256')
+        .update(
+          JSON.stringify([
+            args.verifiedManifest,
             workerSchema,
-            myonDeliveryGate,
-            blocks,
+            obsLayout.fingerprint,
+            modelFingerprints().actionsFingerprint,
             basicHoldCadence,
-          );
-        return folder;
-      }),
+            myonDeliveryGate,
+            serialized,
+          ]),
+        )
+        .digest('hex');
+      const cache = resolve(outDir, '.part-' + key.slice(0, 24));
+      const existing =
+        resumable &&
+        (await lstat(cache).catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
+          return null;
+        }));
+      if (existing && (await reusableShard(cache, key, files))) {
+        console.log('Reusing verified shard ' + i);
+        return cache;
+      }
+      const folder = resolve(temporary, 'shard-' + i);
+      const manifest = resolve(folder, 'manifest.json');
+      await mkdir(folder);
+      await writeFile(manifest, serialized);
+      const run = genericMode && count === 1 ? worker : startWorker;
+      await run(manifest, folder, workerSchema, myonDeliveryGate, blocks, basicHoldCadence);
+      if (!resumable) return folder;
+      await writeFile(manifest, await shardManifest(folder, key, files));
+      if (existing) await rename(cache, resolve(temporary, 'invalid-' + i));
+      await rename(folder, cache);
+      return cache;
+    };
+    let next = 0;
+    async function lane() {
+      while (next < folders.length) {
+        const i = next++;
+        folders[i] = await exportPart(i);
+      }
+    }
+    // 所有子进程退出后才能回收临时目录。
+    const lanes = await Promise.allSettled(
+      Array.from({ length: Math.min(count, folders.length) }, lane),
     );
-    const failed = shards.find((result) => result.status === 'rejected');
-    if (failed) throw failed.reason;
+    for (const result of lanes) if (result.status === 'rejected') throw result.reason;
     const total = stats(),
       episodes: EpisodeRow[] = [];
     for (const name of names) await writeFile(resolve(outDir, name), '');
-    for (const shard of shards) {
-      if (shard.status === 'rejected') throw shard.reason;
-      const folder = shard.value;
+    for (const folder of folders) {
       const { summary, episodes: rows }: { summary: Stats; episodes: EpisodeRow[] } = JSON.parse(
         await readFile(resolve(folder, 'summary.json'), 'utf8'),
       );
@@ -930,8 +1031,8 @@ export async function main(argv: string[]) {
       actionable: args.schema !== 'v1',
       myonDeliveryGate,
       featureVersion,
-      selfDim: layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM),
-      envDim: layout?.envDim ?? (all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2),
+      selfDim,
+      envDim,
       ...(hasCardTokens
         ? { macroSchema: schema, cardVocabSize: CARD_EMBED_VOCAB, handSlots: HAND_SLOTS }
         : {}),

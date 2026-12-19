@@ -6,6 +6,7 @@
 import {
   assertContractCompatible,
   contractFingerprints,
+  loadActionContract,
   verifyFingerprints,
   loadWorkerProtocolContract,
   type ContractFingerprints,
@@ -64,7 +65,9 @@ export type Telemetry = {
 };
 export type TransitionRecord = SemiMdpTransition<FeatureBuffers & { roundReset: boolean }> &
   DecisionPayload;
-const MACROS = 55;
+const actions = loadActionContract();
+const MACROS = actions.macroNames.length;
+const DELAY_MASK = (1 << actions.delayBuckets.length) - 1;
 const FLAGS = MACROS * 2 + 2;
 const TELEMETRY = 52;
 /** 用工作端和请求编号配对消息，type 决定后续载荷。 */
@@ -329,7 +332,7 @@ class Cursor {
       envId: this.u32(v?.envId),
       observation: this.observation(layout, v?.observation),
       macroMask: this.mask(1, v?.macroMask),
-      delayMask: this.mask(63, v?.delayMask),
+      delayMask: this.mask(DELAY_MASK, v?.delayMask),
       forced: this.bool(v?.forced),
       roundReset: this.bool(v?.roundReset),
     };
