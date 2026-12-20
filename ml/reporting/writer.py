@@ -8,7 +8,7 @@ import math
 from collections.abc import Mapping
 from pathlib import Path
 
-from ml.atomic import publish
+from ml.atomic import atomic_output
 
 
 def assert_reward_accounting(terms: Mapping[str, float], total: float) -> None:
@@ -42,6 +42,5 @@ class ReportWriter:
         )
         with (self.run_dir / "updates.jsonl").open("a", encoding="utf8") as out:
             out.write(line)
-        tmp = self.run_dir / "report.json.tmp"
-        tmp.write_text(line, encoding="utf8")
-        publish(tmp, self.run_dir / "report.json")
+        with atomic_output(self.run_dir / "report.json") as tmp:
+            tmp.write_text(line, encoding="utf8")

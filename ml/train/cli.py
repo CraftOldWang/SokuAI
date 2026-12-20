@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from dataclasses import replace
 from pathlib import Path
 
 from ml.datasets import BCDataset
@@ -10,6 +9,7 @@ from ml.datasets import BCDataset
 from .bc.trainer import train_updates
 from .online import train_online
 from .recipes import parse_recipe
+from .stages import runtime_recipe
 from .run import FailedBcGate, TrainingRun, resolve_device
 from .throttle import add_thread_limits, apply_threads, quiet_limits
 
@@ -52,9 +52,7 @@ def main(argv: list[str] | None = None) -> None:
     explicit_threads = args.torch_threads is not None or args.torch_interop_threads is not None
     flags = 0
     if args.quiet:
-        recipe = replace(
-            recipe, workers=min(4, recipe.workers), quietCooldownMs=recipe.quietCooldownMs or 150
-        )
+        recipe = runtime_recipe(recipe, args.quiet)
         flags = quiet_limits(resolve_device(recipe), args.torch_threads, args.torch_interop_threads)
     elif explicit_threads:
         workers = 0 if recipe.algorithm == "bc" else recipe.workers

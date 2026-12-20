@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeRng } from '../../agents/random.ts';
@@ -78,3 +79,25 @@ test('frozen v5 and generic opponents emit identical sampled inputs with SIMD', 
     else process.env.SOKU_WASM_SIMD = old;
   }
 });
+
+for (const failure of ['ENOENT', 'EACCES', 'invalid', 'Memory', 'Instance', 'missing export']) {
+  test('SIMD falls back once on ' + failure, async (t) => {
+    const { prepareLinear8: prepare } = await import(
+      '../../agents/neural/linear-simd.ts?failure=' + encodeURIComponent(failure)
+    );
+    const warn = t.mock.method(console, 'warn', () => {});
+    function fail(): never {
+      throw new Error(failure);
+    }
+    if (failure === 'Memory' || failure === 'Instance') {
+      t.mock.method(WebAssembly, failure, fail);
+    } else if (failure === 'missing export') {
+      t.mock.method(fs, 'readFileSync', () => Buffer.from('0061736d01000000', 'hex'));
+    } else {
+      t.mock.method(fs, 'readFileSync', failure === 'invalid' ? () => Buffer.alloc(2) : fail);
+    }
+    for (let i = 0; i < 2; i++)
+      assert.equal(prepare(new Float32Array(8), new Float32Array(8), 1), undefined);
+    assert.equal(warn.mock.callCount(), 1);
+  });
+}

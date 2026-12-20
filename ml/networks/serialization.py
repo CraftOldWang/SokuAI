@@ -18,7 +18,7 @@ from contracts import (
     action_fingerprint,
     compute_contract_fingerprint,
 )
-from ml.atomic import publish
+from ml.atomic import atomic_output
 
 from .encoder import StateEncoder, create_layout
 from .policy import Policy
@@ -76,18 +76,17 @@ def normalization(model: Policy) -> dict[str, list[float]]:
 
 def save_checkpoint(model: Policy, path: Path, **training: object) -> None:
     """原子写入完整参数、模型元数据和可选的续训状态。"""
-    temp = path.with_suffix(".pt.tmp")
-    torch.save(
-        {
-            **training,
-            **metadata(model),
-            **normalization(model),
-            "critic_mode": model.critic_mode,
-            "weights": model.state_dict(),
-        },
-        temp,
-    )
-    publish(temp, path)
+    with atomic_output(path) as temp:
+        torch.save(
+            {
+                **training,
+                **metadata(model),
+                **normalization(model),
+                "critic_mode": model.critic_mode,
+                "weights": model.state_dict(),
+            },
+            temp,
+        )
 
 
 def load_checkpoint(

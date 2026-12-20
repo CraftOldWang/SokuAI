@@ -6,14 +6,14 @@ import hashlib
 import json
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from shutil import copyfile
 from tempfile import mkdtemp
 from time import perf_counter, time
 from typing import Any
 
-from ml.atomic import publish
+from ml.atomic import atomic_output
 
 from .recipes import Recipe, load_recipe
 
@@ -26,11 +26,10 @@ def read(path: Path) -> dict[str, Any]:
 
 
 def write(path: Path, data: object) -> None:
-    temp = path.with_suffix(".json.tmp")
-    temp.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf8"
-    )
-    publish(temp, path)
+    with atomic_output(path) as temp:
+        temp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf8"
+        )
 
 
 def digest(path: Path) -> str:
@@ -46,9 +45,27 @@ def align_stage_log(out: Path, step: int) -> None:
         json.loads(row)["step"] != i + 1 for i, row in enumerate(lines[:step])
     ):
         raise ValueError("Training log lacks the checkpoint prefix")
+    metrics = out / "metrics.jsonl"
+    samples = metrics.read_bytes().splitlines(keepends=True) if metrics.exists() else []
+    end = updates = 0
+    for i, row in enumerate(samples, 1):
+        if updates == step:
+            break
+        if b'"train.updates"' in row:
+            try:
+                record = json.loads(row)
+            except ValueError:
+                break
+            if isinstance(record, dict) and record.get("name") == "train.updates":
+                updates += 1
+                end = i
+
     if (
         step
         and len(lines) == step
+        and lines[-1].endswith(b"\n")
+        and end == len(samples)
+        and (not samples or samples[-1].endswith(b"\n"))
         and (out / "report.json").exists()
         and (out / "report.json").read_bytes().strip() == lines[-1].strip()
     ):
@@ -64,25 +81,33 @@ def align_stage_log(out: Path, step: int) -> None:
             copyfile(out / name, backup / name)
 
     def restore(name: str, content: bytes) -> None:
-        temp = out / (name + ".restoring")
-        temp.write_bytes(content)
-        publish(temp, out / name)
+        with atomic_output(out / name) as temp:
+            temp.write_bytes(content)
 
+    if step and not lines[step - 1].endswith(b"\n"):
+        lines[step - 1] += b"\n"
     restore("updates.jsonl", b"".join(lines[:step]))
     if step:
         restore("report.json", lines[step - 1])
-    if (backup / "metrics.jsonl").exists():
-        samples = (backup / "metrics.jsonl").read_bytes().splitlines(keepends=True)
-        stops = [i + 1 for i, line in enumerate(samples) if b'"train.updates"' in line]
-        end = stops[step - 1] if step and len(stops) >= step else (len(samples) if step else 0)
+    if metrics.exists():
+        if end and not samples[end - 1].endswith(b"\n"):
+            samples[end - 1] += b"\n"
         restore("metrics.jsonl", b"".join(samples[:end]))
+
+
+def _model_hashes(folder: Path) -> dict[str, str]:
+    files = {"actor": "actor.json", "checkpoint": "checkpoint.pt"}
+    for key, name in (("best_loss", "best_loss.pt"), ("best_actor", "best_actor.json")):
+        if (folder / name).exists():
+            files[key] = name
+    return {key: digest(folder / name) for key, name in files.items()}
 
 
 def verify_frozen(folder: Path) -> None:
     saved = read(folder / "frozen.json")
-    if saved.get("actor") != digest(folder / "actor.json") or saved.get("checkpoint") != digest(
-        folder / "checkpoint.pt"
-    ):
+    hashes = _model_hashes(folder)
+    keys = ("actor", "checkpoint", "best_loss", "best_actor")
+    if any(saved.get(key) != hashes.get(key) for key in keys):
         raise ValueError(f"Frozen model changed: {folder}")
 
 
@@ -124,7 +149,7 @@ def _finalize(out: Path, saved: dict[str, Any]) -> None:
     from ml.networks.serialization import restore_model
 
     from .bc.health import write_health, write_report
-    from .run import publish_model
+    from .run import publish_actor, publish_model
 
     step = saved["step"]
     loss, f1, gate = saved.get("best_loss"), saved.get("best_f1"), saved.get("best_gate")
@@ -139,7 +164,7 @@ def _finalize(out: Path, saved: dict[str, Any]) -> None:
         selected = torch.load(out / "checkpoint.pt", map_location="cpu", weights_only=True)
         if selected["step"] != best["checkpoint_step"]:
             raise ValueError("Missing selected BC checkpoint")
-        publish_model(out, restore_model(selected), selected["step"], None, None, None)
+        publish_actor(out, restore_model(selected), selected=True)
     minimum = saved.get("min_batch_supervised_rows")
     rows = int(best["min_batch_supervised_rows"]) if best else minimum or 0
     write_health(out, best, rows, best_gate=gate, best_f1=f1)
@@ -166,6 +191,12 @@ def _finalize(out: Path, saved: dict[str, Any]) -> None:
     )
 
 
+def runtime_recipe(plan: Recipe, quiet: bool) -> Recipe:
+    if not quiet:
+        return plan
+    return replace(plan, workers=min(4, plan.workers), quietCooldownMs=plan.quietCooldownMs or 150)
+
+
 def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     """按相同方案续训，冻结后仅校验并复用。"""
     out.mkdir(parents=True, exist_ok=True)
@@ -182,6 +213,27 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
         raise ValueError(f"Existing run has no stage plan: {out}")
     else:
         write(config, asdict(plan))
+    # plan.json 仍是可直接传给 CLI 的配方，运行参数单独存档。
+    runtime = out / "runtime.json"
+    effective = runtime_recipe(plan, quiet)
+    settings = {
+        "quiet": quiet,
+        "workers": effective.workers,
+        "quietCooldownMs": effective.quietCooldownMs,
+        "torchThreads": 1 if quiet else None,
+    }
+    if runtime.exists():
+        if read(runtime) != settings:
+            raise ValueError(f"Stage --quiet or worker/throttle settings changed: {out}")
+    else:
+        snapshot = out / "recipe.snapshot.json"
+        if snapshot.exists() and (latest.exists() or timing.exists()):
+            previous_recipe = load_recipe(snapshot)
+            if (previous_recipe.workers, previous_recipe.quietCooldownMs) != (
+                effective.workers, effective.quietCooldownMs
+            ):
+                raise ValueError(f"Stage --quiet settings disagree with saved recipe: {out}")
+        write(runtime, settings)
     if marker.exists():
         verify_frozen(out)
         return
@@ -212,7 +264,7 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
                 sys.executable, "-m", "ml.train.cli", "--recipe", str(config), "--out", str(out)
             ]
             if quiet:
-                command.extend(["--quiet", "--torch-threads", "1"])
+                command.extend(["--quiet", "--torch-threads", str(settings["torchThreads"])])
             if step:
                 command.extend(["--resume", str(latest), "--override", f"updates={remaining}"])
                 if plan.algorithm == "bc" and saved.get("best_validation"):
@@ -234,8 +286,7 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     write(
         marker,
         {
-            "actor": digest(out / "actor.json"),
-            "checkpoint": digest(checkpoint),
+            **_model_hashes(out),
             "steps": plan.updates,
             "cost": cost,
             "totalCost": stage_cost(out, 0, plan.updates, elapsed),

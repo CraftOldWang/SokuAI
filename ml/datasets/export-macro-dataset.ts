@@ -51,10 +51,12 @@ import {
   readFile,
   readdir,
   realpath,
-  rename,
+  link,
   rm,
   writeFile,
 } from 'node:fs/promises';
+import fs from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { endianness } from 'node:os';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -715,6 +717,44 @@ export function summarizeAllMatchups(
   };
 }
 
+async function renameWithRetry(source: string, target: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fs.rename(source, target);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= 5 || !code || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error;
+      await delay(10 * 2 ** attempt);
+    }
+  }
+}
+
+/** 每个文件原子替换，最后发布元数据。用硬链接保留旧文件以便替换失败时回滚。 */
+export async function publishDataset(staged: string, out: string, columns: string[]) {
+  const replaced: { target: string; previous?: string }[] = [];
+  try {
+    for (const name of [...columns, 'health.json', 'meta.json']) {
+      const target = resolve(out, name);
+      const backup = resolve(staged, name + '.previous');
+      const previous = await link(target, backup).then(
+        () => backup,
+        (error) => {
+          if (error.code !== 'ENOENT') throw error;
+          return undefined;
+        },
+      );
+      await renameWithRetry(resolve(staged, name), target);
+      replaced.push({ target, previous });
+    }
+  } catch (error) {
+    for (const { target, previous } of replaced.reverse()) {
+      if (previous) await renameWithRetry(previous, target);
+      else await rm(target);
+    }
+    throw error;
+  }
+}
+
 export async function main(argv: string[]) {
   if (argv[0] === '--worker')
     return worker(
@@ -927,7 +967,8 @@ export async function main(argv: string[]) {
     throw new Error('Unsafe shard directory');
   try {
     const sampleStride = Math.max(1, Math.ceil(selected.length / 32));
-    // 普通导出保留原有轮转分组。已验证清单按输入顺序切片，续传时分片边界固定。
+    // 已验证清单按连续区间切片，按分片序号合并，保证任意 worker 数与串行导出的行序一致。
+    // 续传固定每片 10 个视角，普通未验证导出沿用轮转分组。
     const groups: ExportSelection[][] = [];
     const size = resumable ? 10 : Math.ceil(selected.length / count);
     let perspective = 0;
@@ -976,8 +1017,8 @@ export async function main(argv: string[]) {
       await run(manifest, folder, workerSchema, myonDeliveryGate, blocks, basicHoldCadence);
       if (!resumable) return folder;
       await writeFile(manifest, await shardManifest(folder, key, files));
-      if (existing) await rename(cache, resolve(temporary, 'invalid-' + i));
-      await rename(folder, cache);
+      if (existing) await renameWithRetry(cache, resolve(temporary, 'invalid-' + i));
+      await renameWithRetry(folder, cache);
       return cache;
     };
     let next = 0;
@@ -994,7 +1035,8 @@ export async function main(argv: string[]) {
     for (const result of lanes) if (result.status === 'rejected') throw result.reason;
     const total = stats(),
       episodes: EpisodeRow[] = [];
-    for (const name of names) await writeFile(resolve(outDir, name), '');
+    const merged = resolve(temporary, 'merged');
+    await mkdir(merged);
     for (const folder of folders) {
       const { summary, episodes: rows }: { summary: Stats; episodes: EpisodeRow[] } = JSON.parse(
         await readFile(resolve(folder, 'summary.json'), 'utf8'),
@@ -1002,14 +1044,15 @@ export async function main(argv: string[]) {
       // 所有列按同一分片顺序追加；局内起点加上此前分片的宏步总数，变为全局行号。
       episodes.push(...rows.map((ep) => ({ ...ep, start: ep.start + total.steps })));
       addStats(total, summary);
-      await Promise.all(
-        names.map(async (name) =>
+      const writes = await Promise.allSettled(
+        names.map((name) =>
           pipeline(
             createReadStream(resolve(folder, name)),
-            createWriteStream(resolve(outDir, name), { flags: 'a' }),
+            createWriteStream(resolve(merged, name), { flags: 'a' }),
           ),
         ),
       );
+      for (const result of writes) if (result.status === 'rejected') throw result.reason;
     }
     const elapsedMs = Math.round(performance.now() - start);
     const schema = genericMode
@@ -1081,9 +1124,9 @@ export async function main(argv: string[]) {
         if (!(error instanceof Error && 'code' in error) || error.code !== 'ENOENT') throw error;
       }
     }
-    await writeFile(resolve(outDir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
+    await writeFile(resolve(merged, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
     const health = await writeDatasetHealth(
-      outDir,
+      merged,
       obsLayout,
       total.steps,
       total.reachability,
@@ -1099,6 +1142,15 @@ export async function main(argv: string[]) {
         totalReplays: selected.length,
       },
     );
+    // 首次导出保留失败样本供排查，已有数据集则保留原版本。
+    if (!health.passed) {
+      const existing = await lstat(resolve(outDir, 'meta.json')).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (existing) throw Error('Dataset health gate #1 failed. Previous dataset retained.');
+    }
+    await publishDataset(merged, outDir, names);
     if (!health.passed) throw Error('Dataset health gate #1 failed. Inspect health.json');
     console.log('Dataset health passed (health.json)');
     console.log(

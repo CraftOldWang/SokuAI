@@ -1,15 +1,23 @@
 /** 可选的 WebAssembly SIMD 推理。权重在加载时打包，运行时只复制窄输入列。 */
-import { readFileSync } from 'node:fs';
+import fs from 'node:fs';
 import { interleaveRows } from './kernels.ts';
 
 type Multiply = (x: number, w: number, b: number, out: number, endX: number, endY: number) => void;
 let compiled: WebAssembly.Module | null | undefined;
 
+function disableSimd(error: unknown) {
+  compiled = null;
+  console.warn('WebAssembly SIMD unavailable, using JS:', String(error));
+}
+
 function simdModule() {
   if (typeof WebAssembly === 'undefined') return null;
   if (compiled !== undefined) return compiled;
-  const bytes = readFileSync(new URL('./linear.wasm', import.meta.url));
-  compiled = WebAssembly.validate(bytes) ? new WebAssembly.Module(bytes) : null;
+  try {
+    compiled = new WebAssembly.Module(fs.readFileSync(new URL('./linear.wasm', import.meta.url)));
+  } catch (error) {
+    disableSimd(error);
+  }
   return compiled;
 }
 
@@ -34,8 +42,17 @@ export function prepareLinear8(
   const bytes = 4 * (width + weights.length + 2 * rows);
   if (bytes > 0x7fffffff) return;
   const pages = Math.ceil(bytes / 65536);
-  const memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
-  const mul = new WebAssembly.Instance(module, { env: { memory } }).exports.linear8 as Multiply;
+  let memory: WebAssembly.Memory;
+  let mul: Multiply;
+  try {
+    memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
+    const { linear8 } = new WebAssembly.Instance(module, { env: { memory } }).exports;
+    if (typeof linear8 !== 'function') throw Error('Missing linear8 export');
+    mul = linear8 as Multiply;
+  } catch (error) {
+    disableSimd(error);
+    return;
+  }
   const x = new Float32Array(memory.buffer, 0, width);
   const w = new Float32Array(memory.buffer, x.byteLength, weights.length);
   const b = new Float32Array(memory.buffer, w.byteOffset + w.byteLength, rows);

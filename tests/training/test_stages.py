@@ -46,7 +46,7 @@ def test_resume_preserves_elapsed_and_checkpoint_prefix(tmp_path: Path) -> None:
         original = path.read_bytes()
         path.write_bytes(b"changed")
         with pytest.raises(ValueError, match="Frozen model changed"):
-            stages.train_stage(plan, tmp_path, False)
+            stages.train_stage(plan, tmp_path, True)
         path.write_bytes(original)
 
 
@@ -91,6 +91,7 @@ def test_finalization_retains_earlier_bc_winner(tmp_path: Path) -> None:
     stages.write(tmp_path / "plan.json", asdict(plan))
     run = TrainingRun("bc", plan, tmp_path)
     run.best_f1 = {"checkpoint_step": 1, "val_attack_f1": 0.5, "min_batch_supervised_rows": 90}
+    run.best_loss = run.best_f1
     run.step = 1
     run.writer.write(1, {"train_ms": 3.0})
     run.save()
@@ -98,10 +99,75 @@ def test_finalization_retains_earlier_bc_winner(tmp_path: Path) -> None:
     run.step = 2
     run.model.state_dict()["macro_head.bias"][0] = 42
     run.writer.write(2, {"train_ms": 4.0})
-    run.save()
+    run.best_loss = {**run.best_f1, "checkpoint_step": 2}
+    with patch("ml.train.run.publish_model", side_effect=InterruptedError), pytest.raises(
+        InterruptedError
+    ):
+        run.save()
     (tmp_path / "actor.json").unlink()
+    (tmp_path / "best_actor.json").write_bytes(b"stale")
     stages.train_stage(plan, tmp_path, False)
     assert (tmp_path / "actor.json").read_bytes() == winner
     assert stages.read(tmp_path / "bc_health.json")["checkpointStep"] == 1
     assert stages.read(tmp_path / "report.json")["step"] == 2
     stages.verify_frozen(tmp_path)
+
+    assert (tmp_path / "best_actor.json").read_bytes() == winner
+    assert (tmp_path / "best_loss.pt").read_bytes() == (tmp_path / "last.pt").read_bytes()
+    for name in ("best_actor.json", "best_loss.pt"):
+        path = tmp_path / name
+        original = path.read_bytes()
+        path.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="Frozen model changed"):
+            stages.verify_frozen(tmp_path)
+        path.unlink()
+        with pytest.raises(ValueError, match="Frozen model changed"):
+            stages.verify_frozen(tmp_path)
+        path.write_bytes(original)
+
+
+@pytest.mark.parametrize(
+    "newline,tail",
+    [(b"", b""), (b"\n", b'{"name":"rollout"}\n{"name":"train.updates"')],
+)
+def test_align_matching_report_and_unfinished_rollout(
+    tmp_path: Path, newline: bytes, tail: bytes
+) -> None:
+    log = tmp_path / "updates.jsonl"
+    metrics = tmp_path / "metrics.jsonl"
+    row = b'{"step":1}'
+    log.write_bytes(row + newline)
+    (tmp_path / "report.json").write_bytes(row)
+    complete = b'{"name":"rollout"}\n{"name":"train.updates"}\n'
+    metrics.write_bytes(complete + tail)
+    stages.align_stage_log(tmp_path, 1)
+    assert metrics.read_bytes() == complete
+    stages.align_stage_log(tmp_path, 1)
+    assert len(list(tmp_path.glob("before-resume-*"))) == 1
+    with log.open("ab") as stream:
+        stream.write(b'{"step":2}\n')
+    assert log.read_bytes() == row + b'\n{"step":2}\n'
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+def test_reject_changed_runtime_before_resume(tmp_path: Path, quiet: bool) -> None:
+    plan = replace(starter("ppo"), workers=8)
+    with patch.object(stages.subprocess, "run", side_effect=InterruptedError) as launch:
+        with pytest.raises(InterruptedError):
+            stages.train_stage(plan, tmp_path, quiet)
+        settings = stages.read(tmp_path / "runtime.json")
+        assert settings["workers"] == (4 if quiet else 8)
+        assert settings["quietCooldownMs"] == (150 if quiet else 0)
+        with pytest.raises(ValueError, match="--quiet"):
+            stages.train_stage(plan, tmp_path, not quiet)
+        launch.assert_called_once()
+
+
+def test_legacy_stage_checks_resolved_workers_before_resume(tmp_path: Path) -> None:
+    plan = replace(starter("ppo"), workers=8)
+    stages.write(tmp_path / "plan.json", asdict(plan))
+    stages.write(tmp_path / "recipe.snapshot.json", asdict(stages.runtime_recipe(plan, True)))
+    stages.write(tmp_path / "timing.json", {})
+    with pytest.raises(ValueError, match="--quiet"):
+        stages.train_stage(plan, tmp_path, False)
+    assert not (tmp_path / "runtime.json").exists()

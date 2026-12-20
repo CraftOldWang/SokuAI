@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { main } from '../../ml/datasets/export-macro-dataset.ts';
+import { main, publishDataset } from '../../ml/datasets/export-macro-dataset.ts';
 
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
@@ -83,7 +83,11 @@ test('verified shards preserve serial order and rebuild only stale or corrupt pa
   await run(fresh, 1, 0);
   await run(join(root, 'parallel'), 2, 0);
   await run(cached, 2, 0);
+  const previous = join(cached, 'health.json');
+  await writeFile(previous, '{"passed":true}');
   await run(cached, 1, 2);
+  assert.equal(await readFile(previous, 'utf8'), '{"passed":true}');
+  assert.ok(!(await readdir(cached)).some((name) => name.startsWith('.macro-shards-')));
   const part = join(
     cached,
     (await readdir(cached)).find((n) => n.startsWith('.part-'))!,
@@ -102,4 +106,34 @@ test('verified shards preserve serial order and rebuild only stale or corrupt pa
   await writeFile(path, JSON.stringify({ ...saved, exporterSemanticsVersion: 0 }));
   await run(cached, 2, 1);
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), saved);
+});
+
+test('dataset replacement retries busy files and rolls back permanent errors', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'macro-publish-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stage = await mkdtemp(join(root, 'stage-'));
+  const names = ['dense.f32', 'health.json', 'meta.json'];
+  for (const name of names) {
+    await writeFile(join(root, name), 'old');
+    await writeFile(join(stage, name), 'new');
+  }
+  const rename = fs.rename;
+  const failures = ['EPERM', 'EACCES', 'EBUSY'];
+  let attempts = 0;
+  t.mock.method(fs, 'rename', async (source: string, target: string) => {
+    const code = failures.shift();
+    if (code) {
+      assert.equal(await readFile(target, 'utf8'), 'old');
+      throw Object.assign(Error(code), { code });
+    }
+    if (target === join(root, 'meta.json')) {
+      attempts++;
+      throw Object.assign(Error('busy'), { code: 'EBUSY' });
+    }
+    return rename(source, target);
+  });
+  await assert.rejects(publishDataset(stage, root, ['dense.f32']), /busy/);
+  assert.equal(attempts, 6);
+  assert.equal(failures.length, 0);
+  for (const name of names) assert.equal(await readFile(join(root, name), 'utf8'), 'old');
 });

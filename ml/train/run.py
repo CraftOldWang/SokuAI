@@ -17,7 +17,7 @@ from torch import Tensor
 
 from metrics.cuda_timer import CudaEventTimer
 from metrics.sink import JsonlMetricSink, MetricSink
-from ml.atomic import publish
+from ml.atomic import atomic_output
 from ml.datasets.demo_windows import DemoSampler
 from ml.networks import Policy, StateEncoder, create_layout, export_weights, save_checkpoint
 from ml.networks.serialization import load_weights, restore_model
@@ -549,9 +549,10 @@ def publish_model(
 ) -> None:
     """从已保存的更新发布策略。重复执行时不改动续训检查点。"""
     best = best_gate or best_f1
+    if best_loss and best_loss["checkpoint_step"] == step:
+        latest = folder / ("last.pt" if best else "checkpoint.pt")
+        _publish(latest, folder / "best_loss.pt")
     if best:
-        if best_loss and best_loss["checkpoint_step"] == step:
-            _publish(folder / "last.pt", folder / "best_loss.pt")
         if best_f1 and best_f1["checkpoint_step"] == step:
             _publish(folder / "last.pt", folder / "best_f1.pt")
         if best["checkpoint_step"] != step:
@@ -561,15 +562,17 @@ def publish_model(
         selected = folder / ("best_gate.pt" if best_gate else "best_f1.pt")
         _publish(selected, folder / "checkpoint.pt")
         _publish(selected, folder / "best.pt")
-    temp = folder / "actor.json.tmp"
-    export_weights(model, temp)
-    publish(temp, folder / "actor.json")
-    if best:
+    publish_actor(folder, model, best is not None)
+
+
+def publish_actor(folder: Path, model: Policy, selected: bool) -> None:
+    with atomic_output(folder / "actor.json") as temp:
+        export_weights(model, temp)
+    if selected:
         _publish(folder / "actor.json", folder / "best_actor.json")
 
 
 def _publish(source: Path, target: Path) -> None:
     """用完整副本原子替换目标，让已发布的权重独立于后续训练。"""
-    temp = target.with_suffix(target.suffix + ".tmp")
-    copyfile(source, temp)
-    publish(temp, target)
+    with atomic_output(target) as temp:
+        copyfile(source, temp)
