@@ -34,6 +34,10 @@ class _Evaluation:
     macro_prediction: Tensor
     delay_prediction: Tensor
     hidden: Tensor
+    macro_ce: Tensor
+    delay_ce: Tensor
+    multi: Tensor
+    optional: Tensor
 
     def losses(self, delay_loss_weight: float) -> dict[str, Tensor]:
         """分别归一化宏动作与多选延迟，再合并训练目标。"""
@@ -78,12 +82,12 @@ def _evaluate(
             weight = weight * weight.new_tensor(recipe.classWeights)[macro]
         if recipe.waitWeight != 1:
             weight = weight * torch.where(macro == 0, recipe.waitWeight, 1.0)
-    multi = (~out.delay_logits.isneginf()).sum(-1) > 1
-    macro_nll = (cross_entropy(out.macro_logits, macro, reduction="none") * weight).sum()
-    delay_nll = (
-        cross_entropy(out.delay_logits[multi], batch.delay[valid][multi], reduction="none")
-        * weight[multi]
-    ).sum()
+    legal = ~out.delay_logits.isneginf()
+    multi = legal.sum(-1) > 1
+    macro_ce = cross_entropy(out.macro_logits, macro, reduction="none")
+    delay_ce = cross_entropy(out.delay_logits[multi], batch.delay[valid][multi], reduction="none")
+    macro_nll = (macro_ce * weight).sum()
+    delay_nll = (delay_ce * weight[multi]).sum()
     return _Evaluation(
         macro_nll,
         weight.sum(),
@@ -92,6 +96,10 @@ def _evaluate(
         out.macro_logits.argmax(-1),
         out.delay_logits.argmax(-1),
         state.detach(),
+        macro_ce,
+        delay_ce,
+        multi,
+        multi & legal[:, 0],
     )
 
 
@@ -129,6 +137,7 @@ def windows(
         lanes=recipe.bcLanes,
         steps=recipe.bcWindowSteps,
         seed=recipe.seed + cycle,
+        stateful=recipe.carry_bc_state,
         reset_round=recipe.recurrentSemantics["resetOnRound"],
         device=run.device,
         resume_at=resume_at,
@@ -154,99 +163,140 @@ def _attacks(macro: Tensor) -> Tensor:
     return (macro >= _FIRST_ATTACK) & (macro <= _LAST_ATTACK)
 
 
-def _enemy_projectiles(model: Policy, batch: BCDataset, valid: Tensor) -> Tensor | None:
-    """按契约找出有效且归属对手的弹幕槽。"""
+def _projectile_masks(
+    model: Policy, batch: BCDataset, valid: Tensor
+) -> Iterator[tuple[str, Tensor]]:
+    """Prefer active threats. Keep legacy slot counts separately when both exist."""
     layout = model.encoder.layout
-    if "projectiles" not in layout.block_ids:
-        return None
-    index = layout.block_ids.index("projectiles")
-    mask = layout.dense_dim + sum(n for _, _, n in layout.entries[:index])
-    offset = sum(t * (n or 1) for _, t, n in layout.entries[:index])
-    _, token_width, slots = layout.entries[index]
-    present = batch.dense[valid][:, mask : mask + slots] > 0
-    owners = batch.tokens[valid][:, offset : offset + slots * token_width : token_width]
-    return (present & (owners == 1)).any(-1)
+    threats = "projectile-threats" in layout.block_ids
+    if threats:
+        index = layout.block_ids.index("projectile-threats")
+        # enemy0.present is the first dense field.
+        start = sum(d * (n or 1) for d, _, n in layout.entries[:index])
+        yield "", batch.dense[..., start][valid] > 0
+    if "projectiles" in layout.block_ids:
+        index = layout.block_ids.index("projectiles")
+        mask = layout.dense_dim + sum(n for _, _, n in layout.entries[:index])
+        offset = sum(t * (n or 1) for _, t, n in layout.entries[:index])
+        _, width, slots = layout.entries[index]
+        present = batch.dense[..., mask : mask + slots][valid] > 0
+        owners = batch.tokens[..., offset : offset + slots * width : width][valid]
+        yield "legacy_" if threats else "", (present & (owners == 1)).any(-1)
+
+
+def _divide(num: float, denom: float) -> float:
+    return num / denom if denom else 0.0
+
+
+def _projectile_metrics(stats: dict[str, float], prefix: str) -> dict[str, float]:
+    metrics = {}
+    for group in ("proj", "noproj"):
+        key = prefix + group
+        count = stats.get(key + "_support", 0.0)
+        predicted = stats.get(key + "_predicted", 0.0)
+        human = stats.get(key + "_human", 0.0)
+        tp = stats.get(key + "_tp", 0.0)
+        metrics[f"val_{group}_support"] = count
+        metrics[f"val_{group}_attack_rate"] = _divide(predicted, count)
+        metrics[f"val_{group}_human_attack_rate"] = _divide(human, count)
+        metrics[f"val_{group}_attack_precision"] = _divide(tp, predicted)
+        metrics[f"val_{group}_attack_recall"] = _divide(tp, human)
+    model_ratio = _divide(metrics["val_proj_attack_rate"], metrics["val_noproj_attack_rate"])
+    human_ratio = _divide(
+        metrics["val_proj_human_attack_rate"], metrics["val_noproj_human_attack_rate"]
+    )
+    metrics["projectile_vs_noproj_attack_ratio"] = model_ratio
+    metrics["human_projectile_vs_noproj_attack_ratio"] = human_ratio
+    metrics["relative_projectile_vs_noproj_attack_ratio"] = _divide(model_ratio, human_ratio)
+    return {prefix + key: value for key, value in metrics.items()}
 
 
 @torch.no_grad()
 def validate(run: TrainingRun, dataset: BCDataset) -> dict[str, float]:
-    """汇总完整验证集的预测，延迟召回率以示范宏动作作为条件。"""
+    """Aggregate supervised decisions across windows. Delay uses the demonstrated macro."""
+    # Validation uses every labelled decision, even when repeated holds have
+    # zero training weight. Padding is masked later by pack_window.
+    dataset = replace(dataset, weights=dataset.validation_rows.float())
     _check_dataset(dataset, run.recipe)
     run.model.eval()
-    keys = (
-        "macro_nll",
-        "macro_weight",
-        "delay_nll",
-        "delay_weight",
-        "hits",
-        "count",
-        "attack_tp",
-        "attack_support",
-        "attack_predicted",
-        "nonzero_tp",
-        "nonzero_support",
-        "proj_attacks",
-        "proj_support",
-        "noproj_attacks",
-        "noproj_support",
-    )
-    totals = torch.zeros(len(keys), dtype=torch.float64, device=run.device)
+    frames = torch.tensor(load_action_contract().delayBuckets, device=run.device)
+    totals: Tensor | None = None
     state = None
     for batch, first in _validation_windows(dataset, run):
-        result = _evaluate(run.model, batch, None if first else state)
-        state = result.hidden
         valid = batch.supervised
+        result = _evaluate(run.model, batch, None if first else state, run.recipe)
+        state = result.hidden
         macro = batch.macro[valid]
+        delay = batch.delay[valid]
         attack = _attacks(macro)
         predicted = _attacks(result.macro_prediction)
-        nonzero = batch.delay[valid] != 0
-        values = [
-            result.macro_nll,
-            result.macro_weight,
-            result.delay_nll,
-            result.delay_weight,
-            (result.macro_prediction == macro).sum(),
-            valid.sum(),
-            (attack & predicted).sum(),
-            attack.sum(),
-            predicted.sum(),
-            (nonzero & (result.delay_prediction != 0)).sum(),
-            nonzero.sum(),
-        ]
-        projectiles = _enemy_projectiles(run.model, batch, valid)
-        if projectiles is not None:
-            values += [
-                (projectiles & predicted).sum(),
-                projectiles.sum(),
-                (~projectiles & predicted).sum(),
-                (~projectiles).sum(),
-            ]
-        totals[: len(values)] += torch.stack(values)
-    stats = dict(zip(keys, totals.tolist()))
-
-    def divide(num: float, denom: float) -> float:
-        return num / denom if denom else 0.0
-
-    proj_attack_rate = divide(stats["proj_attacks"], stats["proj_support"])
-    noproj_attack_rate = divide(stats["noproj_attacks"], stats["noproj_support"])
-    return {
-        "val_loss": divide(stats["macro_nll"], stats["macro_weight"])
-        + run.recipe.delayLossWeight * divide(stats["delay_nll"], stats["delay_weight"]),
-        "val_macro_acc": divide(stats["hits"], stats["count"]),
-        "val_attack_f1": divide(
-            2 * stats["attack_tp"], stats["attack_support"] + stats["attack_predicted"]
-        ),
-        "val_attack_recall": divide(stats["attack_tp"], stats["attack_support"]),
-        "val_attack_precision": divide(stats["attack_tp"], stats["attack_predicted"]),
-        "val_nonzero_delay_recall": divide(stats["nonzero_tp"], stats["nonzero_support"]),
-        "val_proj_attack_rate": proj_attack_rate,
-        "val_noproj_attack_rate": noproj_attack_rate,
-        "projectile_vs_noproj_attack_ratio": divide(proj_attack_rate, noproj_attack_rate),
-        "val_attack_support": stats["attack_support"],
+        nonzero = delay != 0
+        positive = result.delay_prediction != 0
+        hits = result.macro_prediction == macro
+        exact = result.delay_prediction == delay
+        multi, optional = result.multi, result.optional
+        values = {
+            "macro_ce": result.macro_ce.sum(),
+            "delay_ce": result.delay_ce.sum(),
+            "macro_nll": result.macro_nll,
+            "macro_weight": result.macro_weight,
+            "delay_nll": result.delay_nll,
+            "delay_weight": result.delay_weight,
+            "hits": hits.sum(),
+            "joint": (hits & exact).sum(),
+            "count": valid.sum(),
+            "attack_tp": (attack & predicted).sum(),
+            "attack_support": attack.sum(),
+            "attack_predicted": predicted.sum(),
+            "nonzero_tp": (nonzero & positive).sum(),
+            "nonzero_support": nonzero.sum(),
+            "multi": multi.sum(),
+            "exact": (multi & exact).sum(),
+            "error": ((frames[delay] - frames[result.delay_prediction]).abs() * multi).sum(),
+            "optional_tp": (optional & nonzero & positive).sum(),
+            "optional_support": (optional & nonzero).sum(),
+            "optional_predicted": (optional & positive).sum(),
+        }
+        for prefix, mask in _projectile_masks(run.model, batch, valid):
+            for group, rows in (("proj", mask), ("noproj", ~mask)):
+                key = prefix + group
+                values[key + "_support"] = rows.sum()
+                values[key + "_predicted"] = (rows & predicted).sum()
+                values[key + "_human"] = (rows & attack).sum()
+                values[key + "_tp"] = (rows & attack & predicted).sum()
+        counts = torch.stack(list(values.values())).double()
+        totals = counts if totals is None else totals + counts
+    assert totals is not None
+    stats = dict(zip(values, totals.tolist()))
+    macro_loss = _divide(stats["macro_ce"], stats["count"])
+    delay_loss = _divide(stats["delay_ce"], stats["multi"])
+    scale = run.recipe.delayLossWeight
+    metrics = {
+        "val_loss": macro_loss + scale * delay_loss,
+        "val_macro_loss": macro_loss,
+        "val_delay_loss": delay_loss,
+        "val_weighted_loss": _divide(stats["macro_nll"], stats["macro_weight"])
+        + scale * _divide(stats["delay_nll"], stats["delay_weight"]),
+        "val_macro_acc": _divide(stats["hits"], stats["count"]),
+        "val_joint_macro_delay_acc": _divide(stats["joint"], stats["count"]),
+        "val_multi_delay_support": stats["multi"],
+        "val_multi_delay_exact_acc": _divide(stats["exact"], stats["multi"]),
+        "val_delay_mae_frames": _divide(stats["error"], stats["multi"]),
+        "val_nonzero_delay_recall": _divide(stats["nonzero_tp"], stats["nonzero_support"]),
         "val_nonzero_delay_support": stats["nonzero_support"],
-        "val_proj_support": stats["proj_support"],
-        "val_noproj_support": stats["noproj_support"],
+        **_projectile_metrics(stats, ""),
     }
+    for label, key in (("attack", "attack"), ("optional_nonzero_delay", "optional")):
+        tp, support, predicted_count = (
+            stats[key + suffix] for suffix in ("_tp", "_support", "_predicted")
+        )
+        metrics[f"val_{label}_support"] = support
+        metrics[f"val_{label}_precision"] = _divide(tp, predicted_count)
+        metrics[f"val_{label}_recall"] = _divide(tp, support)
+        metrics[f"val_{label}_f1"] = _divide(2 * tp, support + predicted_count)
+    if "legacy_proj_support" in stats:
+        metrics.update(_projectile_metrics(stats, "legacy_"))
+    return metrics
 
 
 def _select(run: TrainingRun, validation: dict[str, float]) -> bool:
@@ -276,7 +326,7 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
         run.model.encoder.fit_dense(dataset.dense)
     end = run.step + run.recipe.updates
     cycle = offset = 0
-    stateful = not run.recipe.recurrentSemantics["resetOnRound"]
+    stateful = run.recipe.carry_bc_state
     carry: Tensor | None = None
     if run.sequence_cursor is not None:
         cycle, offset, saved = run.sequence_cursor
@@ -284,7 +334,7 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
             carry = saved.to(run.device)
     folder = run.writer.run_dir
     last_validation: dict[str, float] | None = None
-    has_validation = val is not None and bool(val.supervised.any())
+    has_validation = val is not None and bool(val.validation_rows.any())
 
     def report_validation() -> None:
         """验证报告保留最新指标，就绪报告使用入选时的批次覆盖。"""

@@ -74,6 +74,7 @@ def main(argv: list[str] | None = None) -> None:
             hold_cadence=recipe.holdCadence,
             macro_mode=recipe.macroMode,
             char_id=recipe.charId,
+            repeat_weight=recipe.bcRepeatWeight,
             join_rounds=not recipe.recurrentSemantics["resetOnRound"],
         )
         episodes = json.loads((root / "meta.json").read_text(encoding="utf8"))["episodes"]

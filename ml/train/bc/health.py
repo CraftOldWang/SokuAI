@@ -54,16 +54,25 @@ def evaluate_health(
     attacks = metrics.get("val_attack_support", 0) > 0
     check("val_attack_f1", 0.35, supported=attacks)
     check("val_attack_recall", 0.35, supported=attacks)
+    # Require useful positive predictions (F1) and at least half the ambiguous
+    # decisions timed exactly. Single legal buckets contribute to neither check.
     check(
-        "val_nonzero_delay_recall", 0.15, supported=metrics.get("val_nonzero_delay_support", 0) > 0
+        "val_optional_nonzero_delay_f1",
+        0.15,
+        supported=metrics.get("val_optional_nonzero_delay_support", 0) > 0,
     )
+    check("val_multi_delay_exact_acc", 0.5, supported=metrics.get("val_multi_delay_support", 0) > 0)
+    human = metrics.get("human_projectile_vs_noproj_attack_ratio", 0)
+    model = metrics.get("projectile_vs_noproj_attack_ratio", 0)
     check(
-        "projectile_vs_noproj_attack_ratio",
+        "relative_projectile_vs_noproj_attack_ratio",
         0.5,
         maximum=2.0,
+        value=model / human if human > 0 else 0,
         supported=(
-            metrics.get("val_proj_support", 0) > 0
-            and metrics.get("val_noproj_support", 0) > 0
+            human > 0
+            and metrics.get("val_proj_support", 0) >= 20
+            and metrics.get("val_noproj_support", 0) >= 20
             and metrics.get("val_noproj_attack_rate", 0) > 0
         ),
     )
@@ -86,7 +95,7 @@ def write_health(
     best_gate: Mapping[str, float] | None = None,
     best_f1: Mapping[str, float] | None = None,
 ) -> dict[str, object]:
-    """记录正式检查点的五项结果及两种选优记录。"""
+    """记录正式检查点的各项结果及两种选优记录。"""
     report = evaluate_health(validation, min_batch_rows)
     report.update(best_gate=best_gate, best_f1=best_f1)
     write_report(run_dir / "bc_health.json", report)

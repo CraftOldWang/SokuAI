@@ -54,6 +54,12 @@ class BCDataset:
         return valid
 
     @property
+    def validation_rows(self) -> Tensor:
+        """验证只按标签与强制位筛选，旧数据用正权重标记标签。"""
+        labels = self.supervision_mask if self.supervision_mask is not None else self.weights > 0
+        return labels & ~self.forced_rows
+
+    @property
     def forced_rows(self) -> Tensor:
         """旧版示范未单列强制位时，沿用无监督行作为等待跨度。"""
         if self.forced is not None:
@@ -145,12 +151,15 @@ class BCDataset:
         steps: int,
         seed: int,
         reset_round: bool,
+        stateful: bool = False,
         device: torch.device,
         resume_at: int = 0,
     ) -> Iterator[BCDataset]:
         """打乱连续窗口，将监督量相近的窗口分散到不同批次。"""
-        if not reset_round:
-            yield from self.match_windows(lanes, steps, seed, device, resume_at)
+        if stateful or not reset_round:
+            yield from self.match_windows(
+                lanes, steps, seed, device, resume_at, reset_round=reset_round
+            )
             return
         data, first, last = self.sequence_bounds(reset_round)
         pieces = (last - first + steps - 1) // steps
@@ -185,10 +194,17 @@ class BCDataset:
             yield data.pack_window(starts, ends, width, device)
 
     def match_windows(
-        self, lanes: int, steps: int, seed: int, device: torch.device, resume_at: int = 0
+        self,
+        lanes: int,
+        steps: int,
+        seed: int,
+        device: torch.device,
+        resume_at: int = 0,
+        *,
+        reset_round: bool = False,
     ) -> Iterator[BCDataset]:
-        """按整场分配通道，通道内只在换录像或视角时清空记忆。"""
-        data, begin, end = self.sequence_bounds(False)
+        """按整场或整回合分配通道，保留通道内的时间顺序。"""
+        data, begin, end = self.sequence_bounds(reset_round)
         lanes = min(lanes, len(begin))
         groups: list[list[Tensor]] = [[] for _ in range(lanes)]
         sizes = [0] * lanes
@@ -201,8 +217,13 @@ class BCDataset:
         for lane, group in enumerate(groups):
             rng.shuffle(group)
             indices[lane, : sizes[lane]] = torch.cat(group)
-        for offset in range(resume_at * steps, indices.shape[1], steps):
-            selected = indices[:, offset : offset + steps]
+        # Split the last two round windows evenly so a short tail never
+        # becomes a near-empty optimizer step. Cursor offsets count windows.
+        boundaries = [*range(0, indices.shape[1], steps), indices.shape[1]]
+        if reset_round and len(boundaries) >= 3:
+            boundaries[-2] = (boundaries[-3] + boundaries[-1] + 1) // 2
+        for index in range(resume_at, len(boundaries) - 1):
+            selected = indices[:, boundaries[index] : boundaries[index + 1]]
             batch = data.select(selected.clamp_min(0).to(begin.device), device)
             padding = (selected < 0).to(device)
             batch.weights.masked_fill_(padding, 0)
@@ -300,7 +321,9 @@ class BCDataset:
         weight = valid.float() * demo_weight
         starts = torch.zeros(n, dtype=torch.bool)
         starts[0] = True
-        repeat = (macro[1:] == macro[:-1]) & valid[:-1]
+        forced = (flags & 8).bool() if meta.get("forcedFlag") == 8 else ~valid
+        hold = valid & ~forced & (macro < actions.macroNames.index("A"))
+        repeat = (macro[1:] == macro[:-1]) & hold[1:] & hold[:-1]
         prev = None
         round_positions = position("round_index")
         for episode in meta["episodes"]:
@@ -361,7 +384,7 @@ class BCDataset:
             starts,
             macro_mode,
             valid,
-            (flags & 8).bool() if meta.get("forcedFlag") == 8 else ~valid,
+            forced,
             cadence,
             identity,
             hold_cadence,

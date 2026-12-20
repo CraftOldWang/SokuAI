@@ -113,6 +113,13 @@ class Recipe:
     macroMode: Literal["youmu", "generic"] = "youmu"
     leagueMembers: dict[str, LeagueMember] | None = None
     pfsp: bool = False
+    bcStatefulWindows: bool = False
+    bcRepeatWeight: float = 1.0
+
+    @property
+    def carry_bc_state(self) -> bool:
+        """Preserve continuous match memory for legacy recipes."""
+        return self.bcStatefulWindows or not self.recurrentSemantics["resetOnRound"]
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -158,9 +165,12 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid criticLr")
         if data["criticMode"] != "separate" and (key == "criticLr" or value != 1):
             raise ValueError(f"{key} requires criticMode 'separate'")
-    for key in ("allowFailedBcGate", "snapshotLuaFallback", "resumeWithNewMix"):
+    for key in ("bcStatefulWindows", "allowFailedBcGate", "snapshotLuaFallback", "resumeWithNewMix"):
         if type(data[key]) is not bool:
             raise ValueError("Invalid " + key)
+    repeat = data["bcRepeatWeight"]
+    if type(repeat) not in (float, int) or not 0 <= repeat <= 1:
+        raise ValueError("Invalid bcRepeatWeight")
     if data["device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("Invalid device")
     if data["deckPolicy"] not in ("default", "mainstream", "modern", "god"):

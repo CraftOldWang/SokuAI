@@ -144,13 +144,15 @@ def test_validation_counts_health_and_dashboard(tmp_path):
     assert metrics["val_noproj_attack_rate"] == 0.5
     assert metrics["projectile_vs_noproj_attack_ratio"] == 2
 
-    assert write_health(tmp_path, metrics, 64)["passed"]
+    assert not write_health(tmp_path, metrics, 64)["passed"]  # too few rows per group
+    supported = validate(run, mixed_batch([data] * 10))
+    assert write_health(tmp_path, supported, 64)["passed"]
     checks = write_health(tmp_path, {**metrics, "val_attack_f1": 0.1}, 5)["checks"]
     assert not checks["val_attack_f1"]["passed"]
     assert not checks["min_batch_supervised_rows"]["passed"]
     missing = write_health(tmp_path, None, 64)
     assert not missing["passed"]
-    assert missing["checks"]["val_nonzero_delay_recall"]["reason"] == "missing validation coverage"
+    assert missing["checks"]["val_optional_nonzero_delay_f1"]["reason"] == "missing validation coverage"
     assert load_run(tmp_path)["bc_health"] == missing
 
 
@@ -187,7 +189,7 @@ def test_gate_winner_beats_higher_f1_with_failed_projectile_ratio(tmp_path, monk
     """第二次验证只有弹幕比率失败，即使 F1 更高也保留第一次的正式权重。"""
     recipe, model, data = _validation_fixture()
     recipe = replace(recipe, updates=2, saveEvery=1, epochs=1)
-    metrics = validate(TrainingRun("bc", recipe, tmp_path, model=model), data)
+    metrics = validate(TrainingRun("bc", recipe, tmp_path, model=model), mixed_batch([data] * 10))
     a = {**metrics, "val_attack_f1": 0.37}
     b = {**metrics, "val_attack_f1": 0.39, "projectile_vs_noproj_attack_ratio": 2.01}
     candidates = iter([a, b])
@@ -211,14 +213,14 @@ def test_gate_winner_beats_higher_f1_with_failed_projectile_ratio(tmp_path, monk
         assert summary["best_f1"]["val_attack_f1"] == 0.39
     health = report["bc_health"]
     assert health["checkpointStep"] == 1 and health["passed"]
-    assert len(health["checks"]) == 5 and all(c["passed"] for c in health["checks"].values())
+    assert len(health["checks"]) == 6 and all(c["passed"] for c in health["checks"].values())
 
 
 def test_best_loss_is_independent_and_keeps_earlier_ties_on_resume(tmp_path):
     recipe, model, data = _validation_fixture()
     run = TrainingRun("bc", recipe, tmp_path, model=model)
     run.min_batch_supervised_rows = 64
-    metrics = validate(run, data)
+    metrics = validate(run, mixed_batch([data] * 10))
     for step, loss, f1, ratio in [(1, 1.3, 0.37, 1), (2, 1.1, 0.41, 0.4), (3, 0.95, 0.39, 0.4)]:
         run.step = step
         _select(
