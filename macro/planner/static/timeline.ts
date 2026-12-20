@@ -2,6 +2,8 @@ import type { BattleData, ActionSequence } from '../../../battle/types.ts';
 import { moveSequences } from '../../../battle/queries/index.ts';
 import type { PlannerFacts } from './facts.ts';
 
+import { leagueMoves } from './league-moves.ts';
+
 export const HORIZON = 24;
 export interface PoseTick {
   sequence: number;
@@ -173,7 +175,12 @@ export function buildTimeline(f: PlannerFacts, data: BattleData): StaticTimeline
   const incoming = opponent?.[f.opponentSequence % opponent.length]?.poses;
   let op = f.opponentPose,
     of = f.opponentFrame;
-  const horizon = (id >= 300 && id < 600) || (id >= 150 && id <= 166) ? HORIZON : 5;
+  const horizon =
+    f.grounded && id <= 5
+      ? Math.max(4, ...(leagueMoves[f.characterId]?.dashStart ?? [])) + 1
+      : (id >= 300 && id < 600) || (id >= 150 && id <= 166)
+        ? HORIZON
+        : 5;
   for (let i = 0; i < horizon; i++) {
     const seq = ring[s],
       old = seq?.poses[p];

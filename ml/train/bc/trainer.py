@@ -105,8 +105,12 @@ def bc_loss(model: Policy, batch: BCDataset, delay_loss_weight: float = 0.5) -> 
 
 def _check_dataset(dataset: BCDataset, recipe: Recipe) -> None:
     """校验示范与配方的动作、布局和监督约定。"""
-    if dataset.macro_mode != "youmu":
-        raise ValueError("Expected youmu BC macroMode")
+    if dataset.macro_mode != recipe.macroMode:
+        raise ValueError(f"Expected {recipe.macroMode} BC macroMode")
+    if dataset.char_id != recipe.charId:
+        raise ValueError("Dataset charId mismatch")
+    if dataset.hold_cadence != recipe.holdCadence:
+        raise ValueError("Dataset holdCadence mismatch")
     if dataset.basic_hold_cadence != recipe.basicHoldCadence:
         raise ValueError("Dataset basicHoldCadence mismatch")
     if dataset.block_ids is not None and dataset.block_ids != recipe.blockIds:
@@ -272,8 +276,12 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
         run.model.encoder.fit_dense(dataset.dense)
     end = run.step + run.recipe.updates
     cycle = offset = 0
+    stateful = not run.recipe.recurrentSemantics["resetOnRound"]
+    carry: Tensor | None = None
     if run.sequence_cursor is not None:
-        cycle, offset, _ = run.sequence_cursor
+        cycle, offset, saved = run.sequence_cursor
+        if stateful and saved.numel():
+            carry = saved.to(run.device)
     folder = run.writer.run_dir
     last_validation: dict[str, float] | None = None
     has_validation = val is not None and bool(val.supervised.any())
@@ -303,16 +311,29 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
     while run.step < end:
         for index, batch in enumerate(windows(dataset, run, cycle, offset), offset):
             count = int(batch.supervised.sum())
+            initial = carry
+            if stateful and not count:
+                with torch.no_grad():
+                    carry = _evaluate(run.model, batch, carry).hidden
+                continue
             previous_min = run.min_batch_supervised_rows
             run.min_batch_supervised_rows = (
                 count if previous_min is None else min(previous_min, count)
             )
             run.sequence_cursor = (cycle, index + 1, torch.empty(0))
 
-            def objective(batch: BCDataset = batch) -> dict[str, Tensor]:
-                return _evaluate(run.model, batch, recipe=run.recipe).losses(
-                    run.recipe.delayLossWeight
-                )
+            def objective(
+                batch: BCDataset = batch,
+                initial: Tensor | None = initial,
+                cycle: int = cycle,
+                index: int = index,
+            ) -> dict[str, Tensor]:
+                nonlocal carry
+                result = _evaluate(run.model, batch, initial, recipe=run.recipe)
+                if stateful:
+                    carry = result.hidden
+                    run.sequence_cursor = (cycle, index + 1, carry)
+                return result.losses(run.recipe.delayLossWeight)
 
             def evaluate(count: int = count) -> dict[str, float]:
                 """按保存周期和末次更新执行完整验证，记录本次检查是否通过。"""
@@ -343,6 +364,7 @@ def train_updates(run: TrainingRun, dataset: BCDataset, val: BCDataset | None = 
                 report_validation()
         cycle += 1
         offset = 0
+        carry = None
     model = run.finish()
     report_validation()
     if run.best_validation and run.best_validation["checkpoint_step"] != run.step:

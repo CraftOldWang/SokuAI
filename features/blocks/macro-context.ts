@@ -80,7 +80,8 @@ export function writeMacroContext(
 export const macroContext: FeatureBlock = {
   id: 'macro-context',
   /** 从本方技能和动作阶段填入当前宏所需的附加信息。 */
-  write({ state, side, data }, { dense }) {
-    writeMacroContext(dense, state, side, data, state.players[side].characterId !== 5);
+  write({ state, side, data, macroMode }, { dense }) {
+    const generic = macroMode ? macroMode === 'generic' : state.players[side].characterId !== 5;
+    writeMacroContext(dense, state, side, data, generic);
   },
 };

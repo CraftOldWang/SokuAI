@@ -1,7 +1,7 @@
 /** 重放训练录像并导出模型输入、经验证的宏标签、逐列健康统计。 */
 import type { PlayerState, Side, BattleState } from '../../battle/types.ts';
 import type { LabelOptions } from '../../macro/replay/labeler.ts';
-import type { ReplayArgs, Selection } from './replay-io.ts';
+import { trainingPath, type ReplayArgs, type Selection } from './replay-io.ts';
 import { inputPath } from '../../scenarios/snapshots/provenance.ts';
 type EpisodeRow = {
   start: number;
@@ -16,7 +16,7 @@ type EpisodeRow = {
   outOfRange: number;
 };
 type Stats = ReturnType<typeof stats>;
-type ExportSelection = Selection & { reachabilitySample: boolean };
+type ExportSelection = Selection & { hash?: string; reachabilitySample: boolean };
 import {
   createLayout,
   defaultBlockIds,
@@ -393,6 +393,7 @@ async function worker(
   myonDeliveryGate: boolean,
   blocks = defaultBlocks,
   basicHoldCadence: number = BASIC_HOLD_CADENCE,
+  holdCadence: number = DEFAULT_HOLD_CADENCE,
 ) {
   const obsLayout = createLayout(blocks.split(','));
   const genericMode = schema.startsWith('generic-');
@@ -434,6 +435,7 @@ async function worker(
     v5,
     exactHold: v3 || basicHoldCadence > 1,
     basicHoldCadence,
+    holdCadence,
     myonDeliveryGate,
     macroMask: new Uint8Array(MACRO_COUNT),
     delayMask: new Uint8Array(MACRO_COUNT),
@@ -459,7 +461,10 @@ async function worker(
     hasMacroDecision(state, side, masksFor(state, side, scanOptions));
   try {
     for (const item of items) {
-      const replay = parseReplayBinary(await readFile(inputPath(item.path)));
+      const raw = await readFile(item.hash ? trainingPath(item.path) : inputPath(item.path));
+      if (item.hash && createHash('sha256').update(raw).digest('hex') !== item.hash)
+        throw Error('Replay changed during export');
+      const replay = parseReplayBinary(raw);
       let state = initialize(replay, data, {});
       if (item.side !== 0 && item.side !== 1) throw Error('Invalid side');
       const side = item.side;
@@ -514,6 +519,7 @@ async function worker(
           episode.valid += Number(valid);
           episode.outOfRange += Number(acts[1] < 0 || acts[1] > 1023);
           const obs = obsWriter.write({
+            macroMode: genericMode ? 'generic' : 'youmu',
             state,
             side,
             data,
@@ -596,7 +602,7 @@ async function worker(
 }
 
 // 修改标签、特征或回放语义时递增，即使列的尺寸没有变化。
-const EXPORTER_SEMANTICS_VERSION = 1;
+const EXPORTER_SEMANTICS_VERSION = 2;
 
 async function checksum(path: string) {
   const hash = createHash('sha256');
@@ -650,6 +656,7 @@ function startWorker(
   gate: boolean,
   blocks: string,
   basicHoldCadence: number,
+  holdCadence: number,
 ) {
   return new Promise<void>((resolveWorker, reject) => {
     const processWorker = spawn(
@@ -663,6 +670,7 @@ function startWorker(
         String(gate),
         blocks,
         String(basicHoldCadence),
+        String(holdCadence),
       ],
       { stdio: 'inherit', windowsHide: true },
     );
@@ -764,6 +772,7 @@ export async function main(argv: string[]) {
       argv[4] === 'true',
       argv[5],
       Number(argv[6] ?? BASIC_HOLD_CADENCE),
+      Number(argv[7] ?? DEFAULT_HOLD_CADENCE),
     );
   const resumable = argv.includes('--resume-shards');
   argv = argv.filter((v) => v !== '--resume-shards');
@@ -772,6 +781,12 @@ export async function main(argv: string[]) {
     cadenceArg < 0 ? BASIC_HOLD_CADENCE : Number(argv.splice(cadenceArg, 2)[1]);
   if (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
     throw Error('Invalid --basic-hold-cadence');
+  const holdArg = argv.indexOf('--hold-cadence');
+  const genericRelease = argv.includes('--generic-macro-v3');
+  const holdCadence =
+    holdArg < 0 ? (genericRelease ? 1 : DEFAULT_HOLD_CADENCE) : Number(argv.splice(holdArg, 2)[1]);
+  if (holdCadence !== DEFAULT_HOLD_CADENCE && (!genericRelease || holdCadence !== 1))
+    throw Error('Invalid --hold-cadence');
   const blockArg = argv.indexOf('--blocks');
   const blocks = blockArg < 0 ? defaultBlocks : argv.splice(blockArg, 2)[1];
   const obsLayout = createLayout(blocks.split(','));
@@ -959,6 +974,7 @@ export async function main(argv: string[]) {
         : args.schema;
   const myonDeliveryGate = gate ?? (v3 || v4);
   console.log(`Selected ${selected.length} unique replays across ${count} workers`);
+  args.outDir = trainingPath(args.outDir);
   await mkdir(args.outDir, { recursive: true });
   const outDir = await realpath(args.outDir);
   const temporary = await realpath(await mkdtemp(resolve(outDir, '.macro-shards-')));
@@ -988,6 +1004,8 @@ export async function main(argv: string[]) {
       const key = createHash('sha256')
         .update(
           JSON.stringify([
+            EXPORTER_SEMANTICS_VERSION,
+            holdCadence,
             args.verifiedManifest,
             workerSchema,
             obsLayout.fingerprint,
@@ -1014,7 +1032,15 @@ export async function main(argv: string[]) {
       await mkdir(folder);
       await writeFile(manifest, serialized);
       const run = genericMode && count === 1 ? worker : startWorker;
-      await run(manifest, folder, workerSchema, myonDeliveryGate, blocks, basicHoldCadence);
+      await run(
+        manifest,
+        folder,
+        workerSchema,
+        myonDeliveryGate,
+        blocks,
+        basicHoldCadence,
+        holdCadence,
+      );
       if (!resumable) return folder;
       await writeFile(manifest, await shardManifest(folder, key, files));
       if (existing) await renameWithRetry(cache, resolve(temporary, 'invalid-' + i));
@@ -1083,7 +1109,17 @@ export async function main(argv: string[]) {
       macroCount: MACRO_COUNT,
       macroNames: MACRO_NAMES,
       delayBuckets: DELAY_BUCKETS,
-      holdCadence: DEFAULT_HOLD_CADENCE,
+      holdCadence,
+      exporterSemanticsVersion: EXPORTER_SEMANTICS_VERSION,
+      ...(args.verifiedManifest
+        ? {
+            columnSha256: Object.fromEntries(
+              await Promise.all(
+                names.map(async (name) => [name, await checksum(resolve(merged, name))]),
+              ),
+            ),
+          }
+        : {}),
       basicHoldCadence,
       ...(args.schema !== 'v1' ? { cardOnlyCadence: CARD_ONLY_CADENCE } : {}),
       forcedFlag: 8,

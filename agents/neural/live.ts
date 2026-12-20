@@ -30,12 +30,14 @@ export class LiveStateAdapter {
 
   adapt(tick: WireTick) {
     const last = this.#prior?.tick;
-    const reset =
+    const matchReset =
       !last ||
       last.frame.matchState >= MATCH_PHASE.MATCH_END ||
       (last.seq + 1) >>> 0 !== tick.seq ||
-      last.frame.round !== tick.frame.round ||
+      tick.frame.round < last.frame.round ||
+      tick.frame.round > last.frame.round + 1 ||
       last.frame.players.some((p, i) => p.character !== tick.frame.players[i].character);
+    const reset = matchReset || last.frame.round !== tick.frame.round;
     if (reset) this.#projection = new ProjectionHistory();
     const data = this.#data;
     const state = projectTick(tick, data, this.#projection);
@@ -46,6 +48,7 @@ export class LiveStateAdapter {
       ...history,
       state,
       reset,
+      matchReset,
       observationInput: (side: Side, cancelContactAge = 0): ObservationInput => ({
         state,
         side,
@@ -101,10 +104,12 @@ export class LiveRunner {
   readonly #adapter: LiveStateAdapter;
   readonly #side: Side;
   readonly #reset: () => void;
+  readonly #retainRounds: boolean;
   readonly #word: (view: FrameView) => number;
   #action?: MacroAction;
 
   constructor(policy: LivePolicy, data: BattleData, side: Side) {
+    this.#retainRounds = policy.source?.recipe.recurrentSemantics.resetOnRound === false;
     if (
       policy.arch !== 'gru_macro' ||
       policy.charId !== 5 ||
@@ -172,8 +177,10 @@ export class LiveRunner {
       return { view: undefined, reset: false, word: 0, action: undefined, input: bridgeInput(0) };
     }
     const view = this.#adapter.adapt(tick);
-    if (view.reset) this.#reset();
+    // 投影和命中历史始终按回合清空。连续的同场换局由 MacroController 重建执行器。
+    const reset = view.matchReset || (!this.#retainRounds && view.reset);
+    if (reset) this.#reset();
     const word = this.#decide(view);
-    return { view, reset: view.reset, word, action: this.#action, input: bridgeInput(word) };
+    return { view, reset, word, action: this.#action, input: bridgeInput(word) };
   }
 }

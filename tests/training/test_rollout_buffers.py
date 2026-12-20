@@ -5,7 +5,8 @@ from threading import Event, current_thread
 
 import pytest
 import torch
-from training_fixtures import LAYOUT as FIXTURE_LAYOUT, OBS, Stub
+from training_fixtures import LAYOUT as FIXTURE_LAYOUT
+from training_fixtures import OBS, Stub
 
 from ml.networks import Policy, StateEncoder, create_layout
 from ml.rollout import RolloutCollector, Shard
@@ -13,7 +14,6 @@ from ml.rollout.staging import Staging
 from ml.rollout.transitions import BufferField, Observation
 from ml.rollout.transport import MACROS, SUMMARY, Decoder, decode_result
 from ml.train.recipes import load_recipe
-
 
 LAYOUT = create_layout(load_recipe(Path("ml/train/recipes/youmu_ppo_track2_u200.json")).blockIds)
 
@@ -50,7 +50,7 @@ def _packet():
         + bytes((*masks, *delays, 1, 1))
         + pack("<fIfBBB", -0.375, 4, 0.75, 0, 1, 1)
         + raw
-        + b"\x01"
+        + b"\x01\x05"
     )
     return payload, expected, raw
 
@@ -71,7 +71,7 @@ def test_staging_packet_is_byte_exact_and_owns_results(device):
     assert row.observation == expected
     assert row.final_obs == replace(expected, forced=False, macro_mask=(), delay_mask=())
     assert (row.reward, row.discount, row.duration_frames) == (-0.375, 0.75, 4)
-    assert row.truncated and telemetry.fighting_frames == 4
+    assert row.truncated and row.outcome == "timeout" and telemetry.fighting_frames == 4
     staging = Staging(torch.device(device), 8)
     actual = staging.stage([row.observation, row.observation])
     # Queue another copy before reading actual so a reused slot does not clobber it.
@@ -106,7 +106,8 @@ def test_typed_decoder_still_rejects_invalid_packets():
         (masks + MACROS, b"\x40", "Invalid action mask"),
         (masks + MACROS + 1, b"\x00", "Invalid action mask"),
         (masks + 2 * MACROS + 1, b"\x02", "Invalid boolean"),
-        (len(packet) - 1, b"\x02", "Invalid boolean"),
+        (len(packet) - 2, b"\x02", "Invalid boolean"),
+        (len(packet) - 1, b"\x02", "Invalid terminal outcome"),
     ):
         invalid.append(
             (packet[:offset] + replacement + packet[offset + len(replacement) :], reason)

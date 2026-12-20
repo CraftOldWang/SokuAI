@@ -1,3 +1,4 @@
+import { matchOutcome } from '../outcome.ts';
 /**
  * 【env/ 对局编排层】在采样端接收请求并推进指定环境。
  * 将协议中的环境编号映射到决策环境，编码后回传同批结果。
@@ -150,13 +151,19 @@ export class WorkerRuntime implements WorkerEndpoint {
         oppInferMs += timing.p2NnMs;
       }
       if (terminated || truncated) episodesCompleted++;
+      if ((terminated || truncated) && !summary) throw Error('Terminal match missing score');
+      const outcome =
+        terminated || truncated
+          ? matchOutcome(truncated, summary!.score, summary!.doubleKO)
+          : undefined;
       if (summary) {
-        wins += Number(summary.score > 0);
-        losses += Number(summary.score < 0);
+        wins += Number(outcome === 'win');
+        losses += Number(outcome === 'loss');
         dealt += summary.dealt;
         taken += summary.taken;
       }
       transitions[i] = {
+        outcome,
         envId: action.envId,
         observation: next.observation,
         macroMask: next.masks.macroMask,

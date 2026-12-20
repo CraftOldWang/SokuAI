@@ -56,6 +56,10 @@ class BalancedCurriculum:
         """将冻结模型绑定到角色，快照行号始终指向过滤前的原池。"""
         self.rng = Random(recipe.seed)
         self.opponents = OpponentPool(recipe.opponentMix)
+        # 每代首次派发先覆盖所有冻结策略，包括低权重的卡组变体。
+        self.opening = list(recipe.leagueMembers or ())
+        if self.opening:
+            self.rng.shuffle(self.opening)
         self.difficulties = lua_difficulties(recipe.luaDifficulties)
         self.frozen = recipe.frozenOpponents
         self.characters = frozen_characters or {}
@@ -127,7 +131,7 @@ class BalancedCurriculum:
         """即时和前瞻调度使用同一个抽样顺序，统计推迟到派发时。"""
         if isinstance(self.snapshots, QuotaSnapshotSampler):
             return self._draw_quota(self.snapshots)
-        name = self.opponents.sample(self.rng)
+        name = self.opening.pop() if self.opening else self.opponents.sample(self.rng)
         difficulty = self.difficulties.sample(self.rng) if name == "lua" else None
         character: int | None = None
         if name in ("selfplay", "neural", "frozen"):

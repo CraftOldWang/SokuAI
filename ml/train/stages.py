@@ -76,6 +76,7 @@ def align_stage_log(out: Path, step: int) -> None:
         "metrics.jsonl",
         "report.json",
         "recipe.snapshot.json",
+        "league.json",
     ):
         if (out / name).is_file():
             copyfile(out / name, backup / name)
@@ -155,6 +156,9 @@ def _finalize(out: Path, saved: dict[str, Any]) -> None:
     loss, f1, gate = saved.get("best_loss"), saved.get("best_f1"), saved.get("best_gate")
     best = gate or f1
     publish_model(out, restore_model(saved), step, loss, f1, gate)
+    if saved.get("league_state") is not None:
+        state = saved["league_state"]
+        write(out / "league.json", {k: v for k, v in state.items() if k not in ("rng", "opening")})
     if saved["algorithm"] != "bc":
         return
     if best and best["checkpoint_step"] != step:

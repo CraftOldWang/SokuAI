@@ -1,6 +1,7 @@
 import type { BattleData } from '../../../battle/types.ts';
 import { skillSlots } from '../../../battle/queries/index.ts';
 import type { PlannerFacts } from './facts.ts';
+import { leagueMoves } from './league-moves.ts';
 
 // PAT records describe animations, not which input dispatches each animation.
 // Map 236 / 623 / 214 / 22 to the skill-card slot. -1 uses a motion outside
@@ -86,8 +87,9 @@ export function buildMoveTable(data: BattleData, characterId: number): MoveTable
     if (id >= 300 && id < 600) ids[id] = new Set([id]);
   }
   const normals = (list: number[]) => list.map((id) => (locks[id] === undefined ? 0 : id));
-  const ground = normals(groundNormals),
-    air = normals(airNormals);
+  const probed = leagueMoves[characterId];
+  const ground = normals(probed?.ground ?? groundNormals),
+    air = normals(probed?.air ?? airNormals);
   // Directional C aliases the neutral input in these programs even with a PAT entry.
   if (characterId === 0 || characterId === 6) ground[11] = air[11] = 0;
   if (characterId === 7) ground[8] = 0;
@@ -101,11 +103,13 @@ export function buildMoveTable(data: BattleData, characterId: number): MoveTable
       const target =
         card < 100
           ? system[card]
-          : card >= 200
-            ? card + 400
-            : 500 + (index % stride) * 20 + Math.floor(index / stride) * 5;
+          : probed
+            ? probed.cards[card]
+            : card >= 200
+              ? card + 400
+              : 500 + (index % stride) * 20 + Math.floor(index / stride) * 5;
       if (card === 12 || locks[target] !== undefined) cards.set(card, target);
-      const airborne = airCardActions[characterId]?.[card];
+      const airborne = (probed?.airCards ?? airCardActions[characterId])?.[card];
       if (airborne !== undefined && locks[airborne] !== undefined) airCards.set(card, airborne);
     }
   }
@@ -116,13 +120,13 @@ export function buildMoveTable(data: BattleData, characterId: number): MoveTable
   const table = {
     characterId,
     stride,
-    slots: slots[characterId] ?? [0, 1, 2, 3],
+    slots: probed?.slots ?? slots[characterId],
     locks,
     ground,
     air,
     cards,
     airCards,
-    farNormalDistance,
+    farNormalDistance: probed?.farNormalDistance ?? farNormalDistance,
     dashRecoveryLock,
     ids,
   };
@@ -138,6 +142,12 @@ export function skillTarget(f: PlannerFacts, t: MoveTable, m: number, ground: bo
     return level > 0 && level < 128;
   };
   const variant = alt(2) ? 2 : alt(1) ? 1 : 0;
+  const probed = leagueMoves[t.characterId];
+  if (probed) {
+    const row = variant ? variant + 1 : Number(alt(0));
+    const dispatched = probed.moveRows[row][m - 43 + (ground ? 0 : 8)];
+    return t.locks[dispatched] === undefined ? 0 : dispatched;
+  }
   let id = 500 + slot * 20 + variant * 5 + ((m - 43) & 1);
   // The C motion aliases the B action for these variants. B owns the action
   // in the generic vocabulary.

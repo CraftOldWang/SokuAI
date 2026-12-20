@@ -83,7 +83,11 @@ def test_mixed_opponents_share_one_round_trip() -> None:
         }
     )
     actions = [(4, 0, 0), (2, 1, 0), (7, 2, 0)]
-    reply = [Mock(env_id=lane) for lane, _, _ in actions]
+    reply = [
+        Mock(env_id=4, terminated=True, truncated=False, outcome="win"),
+        Mock(env_id=2, terminated=True, truncated=False, outcome="double-ko"),
+        Mock(env_id=7, terminated=False, truncated=True, outcome="timeout"),
+    ]
     client.receive.return_value = reply
 
     worker.submit(actions)
@@ -92,6 +96,10 @@ def test_mixed_opponents_share_one_round_trip() -> None:
     client.receive.assert_called_once_with()
     assert worker.telemetry is client.telemetry
     fresh, snapshot = ("lua:hard", False), ("lua:normal", True)
+    assert worker.results["win"] == {fresh: 1}
+    assert worker.results["timeout"] == {fresh: 1}
+    assert worker.results["double-ko"] == {snapshot: 1}
+    assert not worker.results["loss"]
     assert worker.episodes == {fresh: 2, snapshot: 2}
     assert worker.decisions == {fresh: 2, snapshot: 1}
     assert worker.fighting_frames[fresh] == pytest.approx(20 / 3)

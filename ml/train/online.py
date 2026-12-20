@@ -4,16 +4,18 @@ import json
 import subprocess
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
 
+from ml.atomic import atomic_output
 from ml.networks import Policy, export_weights
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
-from ml.rollout.transitions import Observation, Transition, TransitionBatch
+from ml.rollout.transitions import OUTCOMES, Observation, Transition, TransitionBatch
 from ml.rollout.transport import Action
 from ml.rollout.workers import WorkerClient
 from ml.sampling import EpisodeSpec
+from ml.sampling.league import League
 from ml.sampling.opponents import OpponentAssignment
 
 from .curricula import BalancedCurriculum
@@ -33,8 +35,10 @@ type _Opponent = tuple[str, bool]
 class _OpponentWorker(WorkerClient):
     """整批收发一次。按对手和起点精确统计局数、决策数，按本批决策占比估算战斗帧。"""
 
-    def __init__(self, client: WorkerClient):
+    def __init__(self, client: WorkerClient, league: League | None = None):
         self.client = client
+        self.league = league
+        self.results: dict[str, Counter[_Opponent]] = {k: Counter() for k in OUTCOMES}
         self.layout = client.layout
         self.semantics = client.semantics
         self.telemetry = None
@@ -62,6 +66,13 @@ class _OpponentWorker(WorkerClient):
         counts: Counter[_Opponent] = Counter()
         for row in reply:
             key = self.active[row.env_id]
+            if row.terminated or row.truncated:
+                outcome = row.outcome
+                if outcome is None:
+                    raise ValueError("Missing opponent outcome")
+                self.results[outcome][key] += 1
+                if self.league is not None:
+                    self.league.record(key[0], outcome)
             self.decisions[key] += 1
             counts[key] += 1
 
@@ -79,11 +90,13 @@ class _OpponentWorker(WorkerClient):
 def _opponent_metrics(workers: list[_OpponentWorker]) -> dict[str, float]:
     metrics: dict[str, float] = {}
     names = sorted({name for worker in workers for name, _ in worker.episodes})
-    for metric, counters in (
+    series: list[tuple[str, Sequence[Mapping[_Opponent, float]]]] = [
         ("episodes", [w.episodes for w in workers]),
         ("decisions", [w.decisions for w in workers]),
         ("fighting_frames", [w.fighting_frames for w in workers]),
-    ):
+    ]
+    series.extend((key, [w.results[key] for w in workers]) for key in OUTCOMES)
+    for metric, counters in series:
         for name in names:
             fresh = sum(c[name, False] for c in counters)
             restored = sum(c[name, True] for c in counters)
@@ -98,6 +111,10 @@ def online_curriculum(
 ) -> tuple[BalancedCurriculum, list[str]]:
     """由场景层解析旧版来源标签。课程与 worker 共用原池行号，避免过滤后错位。"""
     args = [
+        "--learner-char",
+        str(recipe.charId),
+        "--macro-mode",
+        recipe.macroMode,
         "--deck-policy",
         recipe.deckPolicy,
         "--opponent-temperature",
@@ -108,9 +125,16 @@ def online_curriculum(
         recipe.youmuPlannerMode,
         "--basic-hold-cadence",
         str(recipe.basicHoldCadence),
+        "--hold-cadence",
+        str(recipe.holdCadence),
         "--damage-taken-weight",
         str(recipe.damageTakenWeight),
     ]
+    if recipe.leagueMembers:
+        profiles = {k: asdict(v) for k, v in recipe.leagueMembers.items()}
+        args.extend(
+            ["--league-members", json.dumps(profiles, ensure_ascii=False, separators=(",", ":"))]
+        )
     rows: list[dict[str, str]] = []
     characters: dict[str, int] = {}
     block_counts: dict[str, int] = {}
@@ -144,10 +168,14 @@ def online_curriculum(
             )
         )
         rows, characters = metadata["rows"], metadata["characters"]
+        if any(int(row["targetChar"]) != recipe.charId for row in rows):
+            raise ValueError("Snapshot learner charId mismatch")
         block_counts = metadata["blockCounts"]
         pool_sha = metadata["poolSha"]
         if recipe.snapshotPoolPath and not rows:
             raise ValueError("Empty training pool")
+    if recipe.leagueMembers:
+        characters.update({k: v.charId for k, v in recipe.leagueMembers.items()})
     return BalancedCurriculum(recipe, rows, characters, block_counts, pool_sha=pool_sha), args
 
 
@@ -162,6 +190,20 @@ def train_online(
     if r.algorithm == "grpo" and count % r.groupSize:
         raise ValueError("workers * envsPerWorker must be divisible by groupSize")
     curriculum, worker_args = online_curriculum(replace(r, seed=r.seed + run.step), creationflags)
+    league = (
+        League(r.leagueMembers, r.opponentMix, r.pfsp, run.league_state)
+        if r.leagueMembers
+        else None
+    )
+    if league:
+        curriculum.opponents = league.pool()
+        if run.league_state:
+            pending = run.league_state.get("opening", [])
+            if len(pending) != len(set(pending)) or not set(pending) <= league.members.keys():
+                raise ValueError("Invalid league opening schedule")
+            curriculum.opening = list(pending)
+        if run.league_state and not run.lookahead_state:
+            curriculum.rng.setstate(run.league_state["rng"])
     if run.quota_state is not None:
         curriculum.restore_quota(run.quota_state, new_mix=r.resumeWithNewMix)
     actor = run.writer.run_dir / "actor.json"
@@ -183,6 +225,19 @@ def train_online(
         """只有重置、采集均成功后才发布累计对手和快照统计。"""
         metrics = curriculum.snapshots.metrics()
         metrics.update(_opponent_metrics(workers))
+        if league:
+            curriculum.opponents = league.pool()
+            metrics.update({"pfsp_probability." + k: v for k, v in league.weights().items()})
+            run.league_state = {
+                **league.state_dict(),
+                "rng": curriculum.rng.getstate(),
+                "opening": curriculum.opening.copy(),
+            }
+            path = run.writer.run_dir / "league.json"
+            with atomic_output(path) as pending:
+                pending.write_text(
+                    json.dumps(league.state_dict(), ensure_ascii=False, indent=2), encoding="utf8"
+                )
         batch.metrics.update(metrics)
         for key, value in metrics.items():
             run.sink.observe("rollout." + key, value)
@@ -200,7 +255,7 @@ def train_online(
         worker_args=[*worker_args, "--external-reset"],
         creationflags=creationflags,
     ) as pool:
-        workers = [_OpponentWorker(client) for client in pool.clients]
+        workers = [_OpponentWorker(client, league) for client in pool.clients]
         pool.clients[:] = workers
         if r.algorithm == "ppo":
             lookahead = None

@@ -40,7 +40,16 @@ test('the observation registry specifies dense values, tokens and masked entity 
 
 test('the worker contract specifies a versioned header and semi-MDP transitions', () => {
   const protocol = loadWorkerProtocolContract();
-  assert.equal(protocol.schemaVersion, 6);
+  assert.equal(protocol.schemaVersion, 7);
+  assert.equal(protocol.recurrentSemantics.resetOnRound, true);
+  assert.equal(
+    protocol.packets.step.fields.at(-1)?.encoding,
+    '(envId:u32,macroId:u16,delayBucket:u16)[]',
+  );
+  assert.equal(
+    protocol.semiMdpTransition.at(-1)?.encoding,
+    'episode-end:uint8:1=win,2=loss,3=draw,4=double-ko,5=timeout',
+  );
   assert.deepEqual(
     protocol.packets.hello.fields.map(({ name }) => name),
     [
@@ -73,7 +82,15 @@ test('the worker contract specifies a versioned header and semi-MDP transitions'
   assert.equal(typeof protocol.recurrentSemantics.observeForcedSpan, 'boolean');
   assert.deepEqual(
     protocol.semiMdpTransition.map(({ name }) => name),
-    ['reward', 'durationFrames', 'discount', 'terminated', 'truncated', 'finalObservation'],
+    [
+      'reward',
+      'durationFrames',
+      'discount',
+      'terminated',
+      'truncated',
+      'finalObservation',
+      'outcome',
+    ],
   );
 });
 

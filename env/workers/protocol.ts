@@ -63,8 +63,9 @@ export type Telemetry = {
   oppPlanMs: number;
   oppInferMs: number;
 };
+const OUTCOMES = ['win', 'loss', 'draw', 'double-ko', 'timeout'] as const;
 export type TransitionRecord = SemiMdpTransition<FeatureBuffers & { roundReset: boolean }> &
-  DecisionPayload;
+  DecisionPayload & { outcome?: (typeof OUTCOMES)[number] };
 const actions = loadActionContract();
 const MACROS = actions.macroNames.length;
 const DELAY_MASK = (1 << actions.delayBuckets.length) - 1;
@@ -359,8 +360,19 @@ class Cursor {
           roundReset: this.bool(v?.finalObservation?.roundReset),
         }
       : null;
+    // 比赛结束时追加一个字节，普通步保持定长。
+    if (v && (terminated || truncated) !== (v.outcome !== undefined))
+      throw Error('Missing or unexpected outcome');
+    let outcome;
+    if (terminated || truncated) {
+      if (v) this.bytes.writeUInt8(1 + OUTCOMES.indexOf(v.outcome!), this.offset);
+      outcome = OUTCOMES[this.bytes.readUInt8(this.offset++) - 1];
+      if (!outcome || (outcome === 'timeout') !== truncated)
+        throw Error('Invalid terminal outcome');
+    }
     return {
       ...decision,
+      ...(outcome ? { outcome } : {}),
       reward,
       durationFrames,
       discount,
@@ -390,7 +402,13 @@ export function encodePacket(packet: Packet, layout: FeatureLayout = createLayou
             : 4 +
               TELEMETRY +
               packet.transitions.reduce(
-                (n, t) => n + 19 + FLAGS + size + (t.finalObservation ? size + 1 : 0),
+                (n, t) =>
+                  n +
+                  19 +
+                  FLAGS +
+                  size +
+                  (t.finalObservation ? size + 1 : 0) +
+                  Number(t.terminated || t.truncated),
                 0,
               );
   const c = new Cursor(Buffer.alloc(HEADER + payload));

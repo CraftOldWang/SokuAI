@@ -38,11 +38,15 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
     enc = model.encoder
     cadence = model.basic_hold_cadence
     options = {"basicHoldCadence": cadence} if cadence != 1 else {}
+    if model.macro_mode == "generic":
+        options["charId"] = model.char_id
+        if model.hold_cadence != 4:
+            options["holdCadence"] = model.hold_cadence
     identity = compute_contract_fingerprint(
         {
             "arch": "gru_macro",
             "hiddenDim": enc.hidden_dim,
-            "macroMode": "youmu",
+            "macroMode": model.macro_mode,
             **options,
             "layoutFingerprint": enc.layout.fingerprint,
             **contracts,
@@ -57,7 +61,7 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
         "recipe": {
             "blockIds": list(enc.layout.block_ids),
             "layoutFingerprint": enc.layout.fingerprint,
-            "macroMode": "youmu",
+            "macroMode": model.macro_mode,
             **options,
             "recurrentSemantics": enc.semantics,
             "embeddings": [
@@ -117,7 +121,12 @@ def restore_model(
     ):
         raise ValueError("Contract fingerprint mismatch")
     recipe = data["recipe"]
+    if recipe.get("macroMode") == "generic" and type(recipe.get("charId")) is not int:
+        raise ValueError("Generic model metadata requires charId")
     cadence = recipe.get("basicHoldCadence", 1)
+    hold = recipe.get("holdCadence", 4)
+    if type(hold) is not int or hold not in (1, 4):
+        raise ValueError("Invalid holdCadence")
     if type(cadence) is not int or cadence < 1:
         raise ValueError("Invalid basicHoldCadence")
     layout = create_layout(tuple(recipe["blockIds"]))
@@ -147,12 +156,15 @@ def restore_model(
                 recipe["recurrentSemantics"],
             ),
             critic_mode=critic_mode,
+            char_id=recipe.get("charId", 5),
+            macro_mode=recipe["macroMode"],
         )
     if not initialize_critic and model.critic_mode != critic_mode:
         raise ValueError(
             f"Checkpoint critic mode mismatch: saved {critic_mode}, requested {model.critic_mode}"
         )
     model.basic_hold_cadence = cadence
+    model.hold_cadence = hold
     expected = _metadata(model, expected_fingerprints)
     if "basicHoldCadence" in recipe:
         expected["recipe"]["basicHoldCadence"] = cadence

@@ -68,15 +68,18 @@ def _stock(payload, layout, ids):
     for env_id in ids:
         obs = reader.decision(env_id)
         reward, dt, discount = RESULT.unpack(reader.take(RESULT.size))
+        terminated, truncated = reader.boolean(), reader.boolean()
+        final = reader.observation(final=True) if reader.boolean() else None
         row = Transition(
             env_id,
             obs,
             reward,
             dt,
             discount,
-            reader.boolean(),
-            reader.boolean(),
-            reader.observation(final=True) if reader.boolean() else None,
+            terminated,
+            truncated,
+            final,
+            reader.outcome() if (terminated or truncated) and final is not None else None,
         )
         row.validate()
         rows.append(row)
@@ -105,11 +108,25 @@ def _decision(layout, i, env_id):
     return pack("<I", env_id) + _observation(layout, i) + masks + delays + flags
 
 
-def _packet(layout, ids, *, mixed=False):
+def _packet(layout, ids, *, mixed=False, code=1):
     completed = 2 if mixed else 0
     data = bytearray(pack("<I", len(ids)))
     data.extend(
-        SUMMARY.pack(4.75, completed, completed // 2, 0, 12, 13, 3, 1, 2, 0.5, len(ids), 24, 26)
+        SUMMARY.pack(
+            4.75,
+            completed,
+            int(mixed and code == 1),
+            int(mixed and code == 2),
+            12,
+            13,
+            3,
+            1,
+            2,
+            0.5,
+            len(ids),
+            24,
+            26,
+        )
     )
     for i, env_id in enumerate(ids):
         terminated, truncated = mixed and i == 0, mixed and i == 2
@@ -119,6 +136,7 @@ def _packet(layout, ids, *, mixed=False):
         if terminated or truncated:
             data.extend(_observation(layout, i + 100))
             data.append(truncated)
+            data.append(code if terminated else 5)
     return bytes(data)
 
 
@@ -151,12 +169,19 @@ def test_nonterminal(count, layout):
         _check_obs(row.observation, ref.observation)
 
 
-def test_mixed_terminal_and_truncated():
+@pytest.mark.parametrize(("code", "result"), enumerate(("win", "loss", "draw", "double-ko"), 1))
+def test_mixed_terminal_and_truncated(code: int, result: str) -> None:
     ids = IDS[:4]
-    payload = _packet(ROUTE2, ids, mixed=True)
+    payload = _packet(ROUTE2, ids, mixed=True, code=code)
     rows, stats = decode_result(payload, ROUTE2, ids)
     expected, telemetry = _stock(payload, ROUTE2, ids)
     assert (rows, stats) == (expected, telemetry)
+    assert [r.outcome for r in rows] == [result, None, "timeout", None]
+    assert rows[2].truncated
+    broken = bytearray(payload)
+    broken[12:16] = pack("<I", int(code != 1))
+    with pytest.raises(ValueError, match="Inconsistent worker outcomes"):
+        decode_result(bytes(broken), ROUTE2, ids)
     for row, ref in zip(rows, expected, strict=True):
         _check_obs(row.observation, ref.observation)
         if ref.final_obs is not None:

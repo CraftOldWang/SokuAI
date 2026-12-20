@@ -9,8 +9,8 @@ from ml.datasets import BCDataset
 from .bc.trainer import train_updates
 from .online import train_online
 from .recipes import parse_recipe
-from .stages import runtime_recipe
 from .run import FailedBcGate, TrainingRun, resolve_device
+from .stages import runtime_recipe
 from .throttle import add_thread_limits, apply_threads, quiet_limits
 
 
@@ -68,7 +68,13 @@ def main(argv: list[str] | None = None) -> None:
     if recipe.algorithm == "bc":
         root = Path(recipe.datasetPath)
         data = BCDataset.load(
-            root, block_ids=recipe.blockIds, basic_hold_cadence=recipe.basicHoldCadence
+            root,
+            block_ids=recipe.blockIds,
+            basic_hold_cadence=recipe.basicHoldCadence,
+            hold_cadence=recipe.holdCadence,
+            macro_mode=recipe.macroMode,
+            char_id=recipe.charId,
+            join_rounds=not recipe.recurrentSemantics["resetOnRound"],
         )
         episodes = json.loads((root / "meta.json").read_text(encoding="utf8"))["episodes"]
         train = data.partition(episodes, "train", recipe.seed)

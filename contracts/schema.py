@@ -123,6 +123,7 @@ WireEncoding: TypeAlias = Literal[
     "(envId:u32,bytes:u32,EpisodeSpec:utf8-json)[]",
     "(envId:u32,decisionPayload)[]",
     "(envId:u32,macroId:u16,delayBucket:u16)[]",
+    "episode-end:uint8:1=win,2=loss,3=draw,4=double-ko,5=timeout",
     "(envId:u32,decisionPayload,semiMdpTransition)[]",
     "observation",
     "bool[55]",
@@ -150,7 +151,7 @@ class PacketSpec(TypedDict):
 class WorkerProtocolContract:
     """汇总小端包头、握手规则、循环状态约定和每次决策的转移格式。"""
 
-    schemaVersion: Literal[6]
+    schemaVersion: Literal[7]
     decisionPayload: tuple[WireField, ...]
     byteOrder: Literal["little-endian"]
     header: tuple[WireField, ...]
@@ -200,9 +201,9 @@ def load_observation_contract() -> ObservationContract:
 
 def load_worker_protocol_contract() -> WorkerProtocolContract:
     """读取 worker-protocol.json，将包头和转移字段按协议顺序保存为元组。"""
-    document = _read_contract("worker-protocol.json", 6)
+    document = _read_contract("worker-protocol.json", 7)
     return WorkerProtocolContract(
-        schemaVersion=6,
+        schemaVersion=7,
         decisionPayload=tuple(cast(list[WireField], document["decisionPayload"])),
         byteOrder=cast(Literal["little-endian"], document["byteOrder"]),
         header=tuple(cast(list[WireField], document["header"])),

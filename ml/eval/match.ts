@@ -124,6 +124,7 @@ export async function simulate(
         const basePlayer = createAgent(policy, {
           side: 0,
           youmuPlannerMode: args.youmuPlannerMode,
+          opponentPlannerMode: args.opponentPlannerMode,
           rng: makeRng(seed * 9973),
           actionRepeat:
             args.actionRepeat ?? (policy.arch === 'gru_macro' ? 1 : policy.actionRepeat),

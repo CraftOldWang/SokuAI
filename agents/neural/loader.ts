@@ -64,8 +64,10 @@ export function decodeMacroModel(source: ModelSource) {
   const {
     blockIds,
     basicHoldCadence,
+    holdCadence,
     layoutFingerprint,
     macroMode,
+    charId,
     recurrentSemantics: s,
     embeddings,
   } = source.recipe;
@@ -84,6 +86,12 @@ export function decodeMacroModel(source: ModelSource) {
     (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
   )
     throw Error('Invalid basicHoldCadence');
+  if (
+    holdCadence !== undefined &&
+    holdCadence !== 4 &&
+    (macroMode !== 'generic' || holdCadence !== 1)
+  )
+    throw Error('Invalid holdCadence');
   const layout = createLayout(blockIds, layoutFingerprint);
   const { actionsFingerprint, observationFingerprint } = source.fingerprints ?? {};
   if (typeof actionsFingerprint !== 'string') throw Error('Missing contract fingerprint');
@@ -104,6 +112,8 @@ export function decodeMacroModel(source: ModelSource) {
         arch: source.arch,
         hiddenDim: source.hiddenDim,
         macroMode,
+        ...(charId !== undefined ? { charId } : {}),
+        ...(holdCadence !== undefined && holdCadence !== 4 ? { holdCadence } : {}),
         ...(basicHoldCadence && basicHoldCadence !== 1 ? { basicHoldCadence } : {}),
         layoutFingerprint,
         actionsFingerprint,
@@ -112,6 +122,14 @@ export function decodeMacroModel(source: ModelSource) {
       source.modelFingerprint,
     );
   }
+  if (
+    macroMode === 'generic'
+      ? charId === undefined || !Number.isInteger(charId) || charId < 0 || charId >= 20
+      : charId !== undefined && charId !== 5
+  )
+    throw Error('Invalid recipe charId');
+  if ('charId' in source && source.charId !== (charId ?? 5))
+    throw Error('Conflicting recipe charId');
   if (source.schemaVersion === 2) checkEmbeddings(source, layout);
   return new JsMacroBackend(source, layout);
 }

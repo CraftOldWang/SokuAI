@@ -83,7 +83,8 @@ def test_relative_and_aliased_dependencies() -> None:
 
 
 def test_shared_training_stages_do_not_require_the_league_entrypoint() -> None:
-    file = ROOT / "ml/train/stages.py"
-    tree = ast.parse(file.read_text(encoding="utf-8-sig"), filename=str(file))
-    for line, target in dependencies(tree, "ml.train"):
-        assert not within(target, "ml.train.league"), f"{file}:{line} -> {target}"
+    for name in ("stages", "admission", "run", "online"):
+        file = ROOT / "ml" / "train" / f"{name}.py"
+        tree = ast.parse(file.read_text(encoding="utf-8-sig"), filename=str(file))
+        for line, target in dependencies(tree, "ml.train"):
+            assert not within(target, "ml.train.league"), f"{file}:{line} -> {target}"

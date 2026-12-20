@@ -42,6 +42,7 @@ interface Options extends MacroCallbacks {
   temp?: number;
   delayTemp?: number;
   youmuPlannerMode?: PlannerMode;
+  opponentPlannerMode?: PlannerMode;
 }
 
 /** 按模型配方建立玩家并绑定本方，逐帧调用时同步记录决策。 */
@@ -72,6 +73,7 @@ export function recipeDriver(source: ModelSource, options: Options) {
   const agent = new NeuralFrameAgent(decodeMacroModel(source), {
     rng,
     youmuPlannerMode: options.youmuPlannerMode,
+    opponentPlannerMode: options.opponentPlannerMode,
     onOutcome: onMacroOutcome
       ? (state, outcome) => onMacroOutcome(side, state, outcome)
       : undefined,

@@ -29,6 +29,16 @@ import {
 } from '../../env/index.ts';
 import { rewardFromRecipe } from './rewards/index.ts';
 
+type LeagueMember = {
+  path: string;
+  charId: number;
+  role: string;
+  temperature: number;
+  delayTemperature?: number | null;
+  deck?: number[] | null;
+  plannerMode?: PlannerMode | null;
+};
+
 /** 从对局配置解析对手，神经对手使用独立的推理状态。 */
 async function opponentFor(
   { opponent, difficulty }: EpisodeSpec,
@@ -76,9 +86,13 @@ async function main() {
   const { values } = parseArgs({
     options: {
       'worker-id': { type: 'string' },
+      'learner-char': { type: 'string', default: '5' },
+      'macro-mode': { type: 'string', default: 'youmu' },
       blocks: { type: 'string' },
       rewards: { type: 'string' },
       'basic-hold-cadence': { type: 'string' },
+      'hold-cadence': { type: 'string' },
+      'league-members': { type: 'string' },
       'damage-taken-weight': { type: 'string' },
       gamma: { type: 'string' },
       horizon: { type: 'string' },
@@ -100,6 +114,30 @@ async function main() {
     },
   });
   const opponentPlannerMode = values['opponent-planner-mode'];
+  const profiles: Record<string, LeagueMember> = JSON.parse(values['league-members'] ?? '{}');
+  for (const entry of Object.values(profiles)) {
+    if (
+      !entry.path?.endsWith('.json') ||
+      !Number.isInteger(entry.charId) ||
+      entry.charId < 0 ||
+      entry.charId > 19 ||
+      ![entry.temperature, entry.delayTemperature ?? entry.temperature].every(
+        (x) => Number.isFinite(x) && x >= 0,
+      ) ||
+      !['static', 'forecast'].includes(entry.plannerMode ?? 'forecast')
+    )
+      throw Error('Invalid league member');
+  }
+  const learnerChar = Number(values['learner-char']);
+  const macroMode = values['macro-mode'];
+  if (
+    !Number.isInteger(learnerChar) ||
+    learnerChar < 0 ||
+    learnerChar >= 20 ||
+    (macroMode !== 'youmu' && macroMode !== 'generic') ||
+    (macroMode === 'youmu' && learnerChar !== 5)
+  )
+    throw Error('Invalid learner character or macro mode');
   if (opponentPlannerMode !== 'forecast' && opponentPlannerMode !== 'static')
     throw Error('Invalid opponent planner mode');
   const youmuPlannerMode = values['youmu-planner-mode'];
@@ -114,8 +152,13 @@ async function main() {
     const characters: Record<string, number> = {};
     const blockCounts: Record<string, number> = {};
     for (const path of JSON.parse(values['opponent-paths'] ?? '[]') as string[]) {
-      const model = await readJson<{ recipe?: { blockIds?: string[] }; charId?: number }>(path);
-      const id = model.recipe ? 5 : (model.charId ?? 5);
+      const model = await readJson<{
+        recipe?: { blockIds?: string[]; charId?: number; macroMode?: string };
+        charId?: number;
+      }>(path);
+      if (model.recipe?.macroMode === 'generic' && model.recipe.charId === undefined)
+        throw Error('Missing opponent character');
+      const id = model.recipe ? (model.recipe.charId ?? 5) : (model.charId ?? 5);
       if (!Number.isInteger(id) || id < 0 || id >= 20) throw Error('Invalid opponent character');
       characters[path] = id;
       blockCounts[path] = model.recipe?.blockIds?.length ?? 0;
@@ -161,6 +204,9 @@ async function main() {
     throw Error('Invalid worker options');
   const layout = createLayout((values.blocks ?? '').split(','));
   const basicHoldCadence = Number(values['basic-hold-cadence'] ?? 1);
+  const holdCadence = Number(values['hold-cadence'] ?? 4);
+  if (holdCadence !== 4 && (macroMode !== 'generic' || holdCadence !== 1))
+    throw Error('Invalid holdCadence');
   const damageTakenWeight = Number(values['damage-taken-weight'] ?? 1);
   if (!Number.isSafeInteger(basicHoldCadence) || basicHoldCadence < 1)
     throw RangeError('Invalid basicHoldCadence');
@@ -180,8 +226,9 @@ async function main() {
     deckPolicy,
     pool,
     sourceTypes.find((s) => s === values['source-type']),
+    learnerChar,
   );
-  const freshMatch = createTrainingSampler(deckPolicy);
+  const freshMatch = createTrainingSampler(deckPolicy, undefined, undefined, learnerChar);
   const matches = new Map<string, ReturnType<typeof loadMatchData>>();
   const worker = new WorkerRuntime(id, new Map(), layout, semantics, undefined, async (spec) => {
     const timing = { advanceMs: 0, p1PlanMs: 0, p2MaskMs: 0, p2NnMs: 0 };
@@ -189,27 +236,38 @@ async function main() {
       values['snapshot-lua-fallback'] && spec.opponent === 'lua' && spec.anchor != null
         ? (pool?.rows[Number(spec.anchor)]?.opponent ?? 5)
         : 5;
-    const rival = await opponentFor(
-      spec,
-      temperature,
-      timing,
-      opponentPlannerMode,
-      youmuPlannerMode,
-      luaCharacter,
-    );
+    const profile = Object.hasOwn(profiles, spec.opponent) ? profiles[spec.opponent] : undefined;
+    const rival = profile
+      ? await buildFrozenOpponent(inputPath(profile.path), {
+          temperature: profile.temperature,
+          delayTemperature: profile.delayTemperature ?? profile.temperature,
+          profiler: timing,
+          opponentPlannerMode: profile.plannerMode ?? opponentPlannerMode,
+          youmuPlannerMode,
+        })
+      : await opponentFor(
+          spec,
+          temperature,
+          timing,
+          opponentPlannerMode,
+          youmuPlannerMode,
+          luaCharacter,
+        );
     const { opponent } = rival;
     const neural = 'charId' in rival;
     const charId = neural ? rival.charId : luaCharacter;
+    if (profile && charId !== profile.charId) throw Error('League member character mismatch');
     // 空索引表示课程明确选择新开局，指定索引必须按原池行号成功恢复。
     const { reset, characters, side } =
       spec.anchor == null
         ? freshMatch(spec.seed, null, neural, charId)
         : sample(spec.seed, spec.anchor, neural, charId);
+    if (reset.kind === 'match' && profile?.deck) reset.scenario.p2Deck = profile.deck;
     if (reset.kind === 'snapshot') {
       const row = reset.pool.rows[reset.index];
       if (
-        characters[side] !== 5 ||
-        (row.targetChar ?? 5) !== 5 ||
+        characters[side] !== learnerChar ||
+        (row.targetChar ?? 5) !== learnerChar ||
         ((neural || spec.opponent === 'lua') && characters[1 - side] !== charId)
       )
         throw Error('Snapshot character mismatch');
@@ -221,8 +279,12 @@ async function main() {
     const data = await matches.get(key)!;
     const env = new MacroEnv({
       data,
+      charId: learnerChar,
+      macroMode,
+      opponentPlannerMode,
       youmuPlannerMode,
       basicHoldCadence,
+      holdCadence,
       layout,
       semantics,
       gamma,

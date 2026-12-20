@@ -63,7 +63,7 @@ export async function decodeModel(model: Record<string, any>) {
     return {
       arch: source.arch,
       source,
-      charId: model.charId ?? 5,
+      charId: backend.options.charId ?? 5,
       version: model.version ?? 'recipe-v1',
       actionRepeat: 1,
       featureVersion: 1,
@@ -160,6 +160,7 @@ export function createAgent(
         temp,
         delayTemp,
         youmuPlannerMode,
+        opponentPlannerMode,
         onMacro,
         onMacroOutcome,
         charId: policy.charId,

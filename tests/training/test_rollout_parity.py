@@ -4,7 +4,8 @@ from threading import Event
 
 import pytest
 import torch
-from training_fixtures import OBS, Stub, WIDTH, TOKENS
+from training_fixtures import OBS, TOKENS, WIDTH, Stub
+
 from ml.networks import Policy, StateEncoder
 from ml.rollout import Observation, RolloutCollector, Shard, SubprocessWorkerPool, Transition
 from ml.sampling import EpisodeSpec
@@ -428,3 +429,25 @@ def test_real_workers_preserve_trajectories_and_refill_with_reordered_lanes(
         assert_same_batch(reference, actual)
         assert actual.metrics["advance_ms"] > 0
         assert 1 <= actual.metrics["worker_imbalance_ratio"] <= 2
+
+
+@pytest.mark.parametrize("reset", [True, False])
+def test_ppo_carries_only_until_match_boundary(reset: bool) -> None:
+    class RoundThenMatch(Stub):
+        def receive(self) -> list[Transition]:
+            if self.tick == 1:
+                return [Transition(0, replace(OBS, round_start=True), 0, 1, 1)]
+            return [Transition(0, OBS, 0, 1, 0, True, False, OBS, "double-ko")]
+
+    model = Policy(
+        StateEncoder(
+            starter("ppo").blockIds, 8, {"resetOnRound": reset, "observeForcedSpan": False}
+        )
+    )
+    collector = RolloutCollector(model, [Shard(RoundThenMatch(0), {0: OBS})], 1)
+    batch = collector.collect(3)
+    first = model.infer(batch.dense[0], batch.tokens[0])
+    continued = model.infer(batch.dense[0], batch.tokens[0], first.hidden)
+    torch.testing.assert_close(batch.value[1], first.value if reset else continued.value)
+    torch.testing.assert_close(batch.value[2], first.value)
+    assert batch.reset[1:, 0].tolist() == [reset, True]

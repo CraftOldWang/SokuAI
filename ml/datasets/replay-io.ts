@@ -32,9 +32,25 @@ export interface Selection {
 }
 // Replay parsing and selection shared by macro exporters and analysis.
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, resolve, parse, sep, join } from 'node:path';
 import { readBenchmarkExclusions, readPartition } from '../../scenarios/snapshots/provenance.ts';
+
+/** Reject protected components and links before opening a training input or output. */
+export function trainingPath(file: string) {
+  const path = inputPath(file);
+  let base = parse(path).root;
+  const parts = path.slice(base.length).split(sep);
+  if (parts.some((p) => /^held-out[ .]*$/i.test(p))) throw Error('Protected training path');
+  for (const part of parts) {
+    base = join(base, part);
+    const entry = lstatSync(base, { throwIfNoEntry: false });
+    if (!entry) break;
+    if (entry.isSymbolicLink()) throw Error('Linked training path');
+  }
+  return path;
+}
 
 const repo = resolve(import.meta.dirname, '../..');
 export const DEFAULT_REPLAY_ROOT = resolve(repo, 'data/web-collect-rep');
@@ -163,7 +179,7 @@ export async function selectCharacterReplays(
     heldRows: ManifestRow[] = [],
     heldSizes: Set<number> | undefined;
   if (args.verifiedManifest) {
-    const data = await readFile(inputPath(args.manifest));
+    const data = await readFile(trainingPath(args.manifest));
     if (createHash('sha256').update(data).digest('hex') !== args.verifiedManifest) {
       throw Error('Verified training manifest SHA-256 mismatch');
     }
@@ -221,7 +237,7 @@ export async function selectCharacterReplays(
       );
     });
     if (!sides.length) continue;
-    const path = fileOf(row);
+    const path = args.verifiedManifest ? trainingPath(fileOf(row)) : fileOf(row);
     if (args.verifiedManifest && (await stat(inputPath(path))).size !== row.bytes) {
       throw Error('Verified training replay size mismatch: ' + row.id);
     }

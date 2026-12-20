@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 6,
+  "schemaVersion": 7,
   "byteOrder": "little-endian",
   "header": [
     { "name": "schemaVersion", "encoding": "uint16" },
@@ -87,6 +87,7 @@
     { "name": "discount", "encoding": "float32" },
     { "name": "terminated", "encoding": "bool" },
     { "name": "truncated", "encoding": "bool" },
-    { "name": "finalObservation", "encoding": "optional-observation-with-roundReset" }
+    { "name": "finalObservation", "encoding": "optional-observation-with-roundReset" },
+    { "name": "outcome", "encoding": "episode-end:uint8:1=win,2=loss,3=draw,4=double-ko,5=timeout" }
   ]
 }

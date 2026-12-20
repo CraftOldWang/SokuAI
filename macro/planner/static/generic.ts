@@ -1,4 +1,5 @@
 import { cardTarget } from './cards.ts';
+import { leagueMoves } from './league-moves.ts';
 import type { BattleData, BattleState, Side } from '../../../battle/types.ts';
 import { fromEgoWord } from '../../../battle/queries/index.ts';
 import type { MacroPlan } from '../../../contracts/index.ts';
@@ -38,7 +39,10 @@ function recipe(f: PlannerFacts, m: number) {
   } else if (m <= 39) w = world(normal[m - 28]);
   else if (m <= 42) {
     w = world(8 | (16 << (m - 40)));
-    if (f.actionId !== 200) return [world(136), w];
+    if (f.actionId !== 200) {
+      const startup = leagueMoves[f.characterId]?.dashStart[m - 40] ?? 1;
+      return [world(136), ...Array<number>(Math.max(0, startup - 1)).fill(world(8)), w];
+    }
   } else if (m <= 50) {
     const [x, y, z] = motions[(m - 43) >> 1];
     return [world(x), world(y), world(z | (m % 2 ? 32 : 64))];
@@ -110,7 +114,8 @@ function target(f: PlannerFacts, t: MoveTable, tick: PoseTick, m: number, offset
     }
     if (tick.lowRise || f.airDashCount >= (f.weather === 10 ? 3 : 2) || (lock > 5 && !high))
       return 0;
-    if (m >= 13) return 214;
+    // 诹访子向下飞行会进入 218/219，当前飞行宏只接收 214。
+    if (m >= 13) return leagueMoves[c]?.downFlight === false && m <= 15 ? 0 : 214;
     const dash = m + 191;
     return id === dash && sequence < 2 ? 0 : dash;
   }
@@ -126,6 +131,8 @@ function target(f: PlannerFacts, t: MoveTable, tick: PoseTick, m: number, offset
   }
   if (ground !== f.grounded) return 0;
   let move = (ground ? t.ground : t.air)[m - 28];
+  if (c === 5 && ground && m === 30 && Math.abs(f.relativeX + f.relativeSpeedX * offset) > 80)
+    move = 311;
   if (!move) return 0;
   if (m >= 40) return ground ? move : 0;
   if (!contact) return 0;
@@ -253,7 +260,7 @@ export function planGenericStatic(f: PlannerFacts, t: MoveTable, timeline: Stati
         )
           continue;
         if (m >= 40 && m <= 42 && id !== 200) {
-          const first = ticks[index - 1];
+          const first = ticks[index - words.length + 1];
           if (!first?.cancel || first.lock > 5 || !first.grounded || first.turned) continue;
         }
         if (tick.contactTick >= offset && tick.contactTick >= 0 && !tick.released) continue;

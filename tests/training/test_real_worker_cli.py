@@ -53,7 +53,7 @@ def cli(algorithm: str, out: Path, *options: str, variant: str = "v1") -> list[s
 )
 def test_two_persistent_workers(tmp_path: Path, route2: bool, static: bool) -> None:
     """验证常驻进程按新版协议返回两路战斗帧。"""
-    assert PROTOCOL.schemaVersion == 6
+    assert PROTOCOL.schemaVersion == 7
     ids = (
         load_recipe(Path("ml/train/recipes/youmu_bc_route2.json")).blockIds
         if route2
@@ -98,6 +98,7 @@ def test_two_persistent_workers(tmp_path: Path, route2: bool, static: bool) -> N
             assert [r.env_id for r in rows] == [7, 8]
             for r in rows:
                 assert r.duration_frames == 1 and r.discount == pytest.approx(0.9)
+                assert r.outcome == "timeout"
                 assert r.truncated and r.final_obs and r.observation.round_start
                 assert not r.final_obs.round_start
                 assert len(r.observation.macro_mask) == 55
@@ -489,12 +490,15 @@ def test_replay_export_bc_and_grpo(tmp_path: Path) -> None:
     policy = load_checkpoint(grouped / "checkpoint.pt")
     torch.testing.assert_close(bc.value_head.weight, policy.value_head.weight)
     ties = json.loads((grouped / "report.json").read_text())["metrics"]["tie_rate"]
+    assert isinstance(bc.macro_head.weight, torch.Tensor)
+    assert isinstance(policy.macro_head.weight, torch.Tensor)
     assert torch.equal(bc.macro_head.weight, policy.macro_head.weight) == (ties == 1)
 
 
 def test_online_sources_and_non_mirror_resets(tmp_path: Path) -> None:
     import hashlib
     from dataclasses import replace
+
     from ml.train.online import online_curriculum
 
     path = tmp_path / "mixed.json"

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
+from random import Random
 from typing import Literal
 
 import torch
@@ -38,6 +40,8 @@ class BCDataset:
     supervision_mask: Tensor | None = None
     forced: Tensor | None = None
     basic_hold_cadence: int = 1
+    char_id: int = 5
+    hold_cadence: int = 4
 
     @property
     def supervised(self) -> Tensor:
@@ -102,6 +106,8 @@ class BCDataset:
             optional(self.supervision_mask),
             optional(self.forced),
             self.basic_hold_cadence,
+            self.char_id,
+            self.hold_cadence,
         )
 
     def sequence_bounds(self, reset_round: bool) -> tuple[BCDataset, Tensor, Tensor]:
@@ -143,6 +149,9 @@ class BCDataset:
         resume_at: int = 0,
     ) -> Iterator[BCDataset]:
         """打乱连续窗口，将监督量相近的窗口分散到不同批次。"""
+        if not reset_round:
+            yield from self.match_windows(lanes, steps, seed, device, resume_at)
+            return
         data, first, last = self.sequence_bounds(reset_round)
         pieces = (last - first + steps - 1) // steps
         sequence = torch.arange(len(first), device=first.device).repeat_interleave(pieces)
@@ -175,13 +184,43 @@ class BCDataset:
                 ends = torch.cat((ends, missing))
             yield data.pack_window(starts, ends, width, device)
 
+    def match_windows(
+        self, lanes: int, steps: int, seed: int, device: torch.device, resume_at: int = 0
+    ) -> Iterator[BCDataset]:
+        """按整场分配通道，通道内只在换录像或视角时清空记忆。"""
+        data, begin, end = self.sequence_bounds(False)
+        lanes = min(lanes, len(begin))
+        groups: list[list[Tensor]] = [[] for _ in range(lanes)]
+        sizes = [0] * lanes
+        rng = Random(seed)
+        for i in (end - begin).argsort(descending=True, stable=True).tolist():
+            lane = sizes.index(min(sizes))
+            groups[lane].append(torch.arange(int(begin[i]), int(end[i])))
+            sizes[lane] += int(end[i] - begin[i])
+        indices = torch.full((lanes, max(sizes)), -1, dtype=torch.long)
+        for lane, group in enumerate(groups):
+            rng.shuffle(group)
+            indices[lane, : sizes[lane]] = torch.cat(group)
+        for offset in range(resume_at * steps, indices.shape[1], steps):
+            selected = indices[:, offset : offset + steps]
+            batch = data.select(selected.clamp_min(0).to(begin.device), device)
+            padding = (selected < 0).to(device)
+            batch.weights.masked_fill_(padding, 0)
+            assert batch.episode_start is not None
+            batch.episode_start.masked_fill_(padding, False)
+            batch.forced = batch.forced_rows | padding
+            yield batch
+
     @classmethod
     def load(
         cls,
         path: Path,
         *,
         macro_mode: Literal["youmu", "generic"] = "youmu",
+        char_id: int | None = None,
         basic_hold_cadence: int = 1,
+        hold_cadence: int = 4,
+        join_rounds: bool = False,
         repeat_weight: float = 1.0,
         demo_weight: float = 1.0,
         block_ids: Sequence[str] | None = None,
@@ -195,13 +234,21 @@ class BCDataset:
         if meta.get("actionsFingerprint") != fingerprints()["actionsFingerprint"]:
             raise ValueError("Incompatible BC actionsFingerprint")
         actions = load_action_contract()
+        identity = meta.get("charId", 5 if macro_mode == "youmu" else None)
+        if (
+            type(identity) is not int
+            or not 0 <= identity < 20
+            or (char_id is not None and identity != char_id)
+            or (macro_mode == "youmu" and identity != 5)
+        ):
+            raise ValueError("Incompatible BC charId")
         cadence = meta.get("basicHoldCadence", actions.basicHoldCadence)
         if type(cadence) is not int or cadence < 1 or cadence != basic_hold_cadence:
             raise ValueError("Incompatible BC basicHoldCadence")
         for key, expected in (
             ("macroNames", list(actions.macroNames)),
             ("delayBuckets", list(actions.delayBuckets)),
-            ("holdCadence", actions.defaultHoldCadence),
+            ("holdCadence", hold_cadence),
             ("cardOnlyCadence", actions.cardOnlyCadence),
         ):
             if key in meta and meta[key] != expected:
@@ -220,10 +267,20 @@ class BCDataset:
         if n < 1 or split not in ("all", "train", "val"):
             raise ValueError("Empty dataset or invalid split")
 
+        hashes = meta.get("columnSha256")
+        if hashes is not None and (
+            not isinstance(hashes, dict) or meta.get("exporterSemanticsVersion") != 2
+        ):
+            raise ValueError("Incompatible BC exporter semantics")
+
         def column(name: str, dtype: torch.dtype, width: int = 1) -> Tensor:
             file = path / name
             if file.stat().st_size != n * width * dtype.itemsize:
                 raise ValueError("Invalid column " + name)
+            if hashes is not None:
+                with file.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != hashes.get(name):
+                        raise ValueError("BC column hash mismatch: " + name)
             if not width:
                 return torch.empty((n, 0), dtype=dtype)
             data = torch.from_file(str(file), size=n * width, dtype=dtype)
@@ -244,8 +301,23 @@ class BCDataset:
         starts = torch.zeros(n, dtype=torch.bool)
         starts[0] = True
         repeat = (macro[1:] == macro[:-1]) & valid[:-1]
+        prev = None
+        round_positions = position("round_index")
         for episode in meta["episodes"]:
-            starts[episode["start"]] = True
+            same_match = bool(
+                join_rounds
+                and round_positions is not None
+                and prev is not None
+                and all(
+                    k in episode and episode[k] == prev.get(k)
+                    for k in ("replayId", "side", "group")
+                )
+                and episode.get("round") == prev.get("round", -2) + 1
+                and episode["start"] == prev["start"] + prev["length"]
+                and int(round_positions[episode["start"]]) != int(round_positions[prev["start"]])
+            )
+            starts[episode["start"]] = not same_match
+            prev = episode
             if episode["start"] > 0:
                 repeat[episode["start"] - 1] = False
         weight[1:][repeat] *= repeat_weight
@@ -281,7 +353,7 @@ class BCDataset:
             macro,
             delay,
             weight,
-            position("round_index"),
+            round_positions,
             position("frame_index"),
             macro_mask,
             delay_mask,
@@ -291,6 +363,8 @@ class BCDataset:
             valid,
             (flags & 8).bool() if meta.get("forcedFlag") == 8 else ~valid,
             cadence,
+            identity,
+            hold_cadence,
         )
         return dataset.partition(meta["episodes"], split, seed)
 
@@ -314,7 +388,13 @@ class BCDataset:
 def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = None) -> BCDataset:
     if (
         not sources
-        or len({(s.block_ids, s.macro_mode, s.basic_hold_cadence) for s in sources}) != 1
+        or len(
+            {
+                (s.block_ids, s.macro_mode, s.char_id, s.hold_cadence, s.basic_hold_cadence)
+                for s in sources
+            }
+        )
+        != 1
     ):
         raise ValueError("Expected compatible BC sources")
     scales = [1.0] * len(sources) if weights is None else weights
@@ -323,7 +403,7 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
     merged: dict[str, Tensor | None] = {}
     for field in fields(BCDataset):
         key = field.name
-        if key in ("block_ids", "macro_mode", "basic_hold_cadence"):
+        if key in ("block_ids", "macro_mode", "char_id", "basic_hold_cadence", "hold_cadence"):
             continue
         values = [getattr(s, key) for s in sources]
         if key == "episode_start":
@@ -379,4 +459,6 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         merged["supervision_mask"],
         merged["forced"],
         sources[0].basic_hold_cadence,
+        sources[0].char_id,
+        sources[0].hold_cadence,
     )

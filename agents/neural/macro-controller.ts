@@ -31,6 +31,7 @@ import {
 } from '../../macro/index.ts';
 import type { AgentContext, FrameView } from '../frame-agent.ts';
 import { isFighting } from '../../battle/queries/index.ts';
+import { genericStaticMask } from '../../macro/planner/static/generic.ts';
 
 export const defaultSemantics = Object.freeze(loadWorkerProtocolContract().recurrentSemantics);
 export type PlannerMode = 'forecast' | 'static';
@@ -46,9 +47,11 @@ export interface MacroOptions {
   layout?: FeatureLayout;
   semantics?: RecurrentSemantics;
   macroMode?: 'generic' | 'youmu';
+  charId?: number;
   youmuPlannerMode?: PlannerMode;
+  opponentPlannerMode?: PlannerMode;
   onOutcome?: (state: BattleState, outcome: MacroState) => void;
-  /** 其他持续动作的节奏。基础动作和续按前冲每帧结束。 */
+  /** 蓄力和飞行使用 holdCadence，基础动作和续按前冲使用 basicHoldCadence。 */
   holdCadence?: number;
   basicHoldCadence?: number;
 }
@@ -91,13 +94,16 @@ export class MacroController {
   /** 绑定本方和特征布局，并通知观察器开始新的一局。 */
   constructor(context: AgentContext, options: MacroOptions = {}, observer?: RecurrentObserver) {
     this.#context = context;
+    if (options.charId !== undefined && options.charId !== context.charId)
+      throw Error('Recipe character mismatch');
     this.layout = options.layout ?? createLayout();
     this.#writer = new FeatureWriter(this.layout);
     this.semantics = options.semantics ?? defaultSemantics;
     this.#generic =
       (options.macroMode ?? (context.charId === 5 ? 'youmu' : 'generic')) === 'generic';
     if (!this.#generic && context.charId !== 5) throw Error('Youmu executor requires character 5');
-    const plannerMode = this.#generic ? 'forecast' : (options.youmuPlannerMode ?? 'forecast');
+    const plannerMode =
+      (this.#generic ? options.opponentPlannerMode : options.youmuPlannerMode) ?? 'forecast';
     if (plannerMode !== 'forecast' && plannerMode !== 'static')
       throw RangeError('Invalid Youmu planner mode');
     this.#observer = observer;
@@ -127,6 +133,7 @@ export class MacroController {
       side,
       data,
       hitHistory,
+      macroMode: this.#generic ? 'generic' : 'youmu',
       youmuPlannerMode: this.#settings.plannerMode,
       cancelContactAge: this.#clock(state, side),
     });
@@ -161,7 +168,9 @@ export class MacroController {
     this.#clock(state, side);
     if (this.#executor.needsDecision(state)) {
       const masks = this.#generic
-        ? extractGenericMacroMasks(state, side, settings)
+        ? settings.plannerMode === 'static'
+          ? genericStaticMask(state, side, settings.data)
+          : extractGenericMacroMasks(state, side, settings)
         : settings.plannerMode === 'static'
           ? planYoumuStaticFromState(state, side, settings.data, settings)
           : extractYoumuMacroMasks(state, side, settings);

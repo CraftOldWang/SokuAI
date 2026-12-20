@@ -13,6 +13,7 @@ export interface ObservationInput {
   data: BattleData;
   cancelContactAge?: number;
   youmuPlannerMode?: 'forecast' | 'static';
+  macroMode?: 'youmu' | 'generic';
   /** 截至当前帧的命中和跨身历史。单帧查询可省略。 */
   hitHistory?: HitHistorySnapshot;
 }

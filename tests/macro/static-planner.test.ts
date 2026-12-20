@@ -10,8 +10,8 @@ import { genericStaticMask, planGenericStatic } from '../../macro/planner/static
 import { createGenericMacroExecutor } from '../../macro/executor/generic.ts';
 import { DELAY_BUCKETS } from '../../macro/vocabulary.ts';
 
-const rivals = [0, 2, 6, 7, 13];
-const data = await loadMatchData([5, ...rivals]);
+const rivals = Array.from({ length: 20 }, (_, id) => id);
+const data = await loadMatchData(rivals);
 
 test('facts retain only values and allow a round trip through a live adapter', () => {
   const state = startMatch(data, 5, 8, 14, 2),
@@ -133,4 +133,27 @@ test('real stance change, exhausted dash count and low spirit constrain the air 
   assert.equal(masks.macroMask.slice(11, 21).some(Boolean), false);
   assert.equal(masks.macroMask.slice(34, 51).some(Boolean), false);
   assert.deepEqual(masks.macroMask, extractMacroMasks(state, 0, { data }).macroMask);
+});
+
+test('charge and flight release independently of basic movement cadence', () => {
+  for (const holdCadence of [1, 4])
+    for (const m of [0, 13, 53]) {
+      const state = startMatch(data, 13, 7, 14, 5);
+      const executor = createGenericMacroExecutor({
+        data,
+        side: 0,
+        plannerMode: 'static',
+        holdCadence,
+        basicHoldCadence: 4,
+      });
+      const plans = [...genericStaticMask(state, 0, data).plans];
+      plans[m] = [{ hold: true }];
+      executor.startMacro(state, m, 0, plans);
+      const expected = m === 0 ? 4 : holdCadence;
+      for (let t = 1; t <= expected; t++) {
+        executor.nextWord(state);
+        state.frame++;
+        assert.equal(executor.needsDecision(state), t === expected);
+      }
+    }
 });

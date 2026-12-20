@@ -81,6 +81,10 @@ test('verified shards preserve serial order and rebuild only stale or corrupt pa
     assert.deepEqual(await episodes(out), expected);
   }
   await run(fresh, 1, 0);
+  const meta = JSON.parse(await readFile(join(fresh, 'meta.json'), 'utf8'));
+  assert.equal(meta.holdCadence, 1);
+  assert.equal(meta.columnSha256['dense.f32'], digest(await readFile(join(fresh, 'dense.f32'))));
+  assert.equal(meta.exporterSemanticsVersion, 2);
   await run(join(root, 'parallel'), 2, 0);
   await run(cached, 2, 0);
   const previous = join(cached, 'health.json');

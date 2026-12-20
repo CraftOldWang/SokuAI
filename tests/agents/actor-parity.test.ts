@@ -222,6 +222,7 @@ test('frozen opponents accept the Youmu v4 schema and reject unknown schemas', a
 });
 
 for (const file of [
+  'output/route3/runs/ppo_r3_p1/actor.json',
   'models/youmu_ppo_macro_v4_3_final.json',
   'models/youmu_ppo_macro_v5_1_final.json',
   'models/youmu_ppo_macro_v5_3_final.json',

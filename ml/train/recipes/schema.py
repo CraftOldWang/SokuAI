@@ -16,6 +16,7 @@ from contracts import RecurrentSemantics, load_action_contract, load_worker_prot
 from ml.datasets.demo_windows import POOLS
 from ml.networks import create_layout
 from ml.sampling import OpponentPool, lua_difficulties
+from ml.sampling.league import LeagueMember, parse_roster
 
 Algorithm = Literal["bc", "ppo", "grpo"]
 AdamWBackend = Literal["scalar", "foreach", "fused"]
@@ -106,7 +107,12 @@ class Recipe:
     demoMacroClassWeights: DemoMacroClassWeights | None = None
     demoBurnInSteps: int = 10
     basicHoldCadence: int = 1
+    holdCadence: int = 4
     damageTakenWeight: float = 1.0
+    charId: int = 5
+    macroMode: Literal["youmu", "generic"] = "youmu"
+    leagueMembers: dict[str, LeagueMember] | None = None
+    pfsp: bool = False
 
 
 def parse_recipe(data: object) -> Recipe:
@@ -132,6 +138,12 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + key)
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
+    if type(data["charId"]) is not int or not 0 <= data["charId"] < 20:
+        raise ValueError("Invalid charId")
+    if data["macroMode"] not in ("youmu", "generic") or (
+        data["macroMode"] == "youmu" and data["charId"] != 5
+    ):
+        raise ValueError("Incompatible macroMode and charId")
     if data["criticMode"] not in ("shared", "separate"):
         raise ValueError("Invalid criticMode")
     if data["criticMode"] == "separate" and data["algorithm"] != "ppo":
@@ -220,6 +232,16 @@ def parse_recipe(data: object) -> Recipe:
         ):
             raise ValueError("Invalid " + k)
     OpponentPool(data["opponentMix"])
+    if type(data["pfsp"]) is not bool or (data["pfsp"] and data["leagueMembers"] is None):
+        raise ValueError("PFSP requires leagueMembers")
+    if data["leagueMembers"] is not None:
+        if (
+            data["algorithm"] != "ppo"
+            or data["snapshotPoolPath"]
+            or data["snapshotSamplingMode"] != "with_replacement"
+        ):
+            raise ValueError("League members require fresh-match PPO with replacement")
+        data["leagueMembers"] = parse_roster(data["leagueMembers"], data["opponentMix"])
     lua_difficulties(data["luaDifficulties"])
     weights = data["classWeights"]
     if not isinstance(weights, list) or (
@@ -249,6 +271,7 @@ def parse_recipe(data: object) -> Recipe:
         "seed",
         "demoSeed",
         "basicHoldCadence",
+        "holdCadence",
         "demoBatchSize",
         "demoBurnInSteps",
         "batchSize",
@@ -277,6 +300,12 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + k)
     if data["demoCoef"] > 0 and (data["algorithm"] != "ppo" or not data["demoPath"].strip()):
         raise ValueError("Positive demoCoef requires PPO and demoPath")
+    if type(data["holdCadence"]) is not int or data["holdCadence"] not in (
+        (1, 4) if data["macroMode"] == "generic" else (4,)
+    ):
+        raise ValueError("Invalid holdCadence")
+    if data["macroMode"] == "generic" and data["demoCoef"]:
+        raise ValueError("Youmu combo demos require youmu macroMode")
     classes = data["demoMacroClassWeights"]
     if classes is not None:
         if (

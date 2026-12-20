@@ -179,6 +179,8 @@ class TrainingRun:
         self.model = model or Policy(
             StateEncoder(recipe.blockIds, recipe.hiddenDim, recipe.recurrentSemantics),
             critic_mode=recipe.criticMode,
+            char_id=recipe.charId,
+            macro_mode=recipe.macroMode,
         )
         enc = self.model.encoder
         if (
@@ -186,6 +188,7 @@ class TrainingRun:
             or enc.semantics != recipe.recurrentSemantics
             or enc.hidden_dim != recipe.hiddenDim
             or self.model.critic_mode != recipe.criticMode
+            or (self.model.char_id, self.model.macro_mode) != (recipe.charId, recipe.macroMode)
         ):
             raise ValueError("Policy is incompatible with recipe")
         if resume:
@@ -200,6 +203,9 @@ class TrainingRun:
                 initialize_critic=algorithm == "ppo" and initial.get("algorithm") == "bc",
             )
         self.model.basic_hold_cadence = recipe.basicHoldCadence
+        if (resume or initial is not None) and self.model.hold_cadence != recipe.holdCadence:
+            raise ValueError("Checkpoint holdCadence mismatch")
+        self.model.hold_cadence = recipe.holdCadence
         self.model.to(self.device)
         self.model.encoder.gru.flatten_parameters()
         if self.model.critic_encoder is not None:
@@ -253,6 +259,7 @@ class TrainingRun:
         self.sequence_cursor: tuple[int, int, Tensor] | None = None
         self.lookahead_state: LookaheadState | None = None
         self.quota_state: QuotaCurriculumState | None = None
+        self.league_state: dict[str, Any] | None = None
         self.anchor: Policy | None = None
         self.anchor_hidden: Tensor | None = None
         self.demo_sampler: DemoSampler | None = None
@@ -303,6 +310,9 @@ class TrainingRun:
             if recipe.lookaheadBlockSize:
                 self.lookahead_state = data.get("lookahead")
             self.quota_state = data.get("snapshot_quota")
+            self.league_state = data.get("league_state")
+            if self.league_state is not None and not recipe.leagueMembers:
+                raise ValueError("Expected leagueMembers for league resume")
             if self.quota_state is not None and bool(recipe.lookaheadBlockSize) != bool(
                 data.get("lookahead")
             ):
@@ -518,6 +528,7 @@ class TrainingRun:
             sequence_cursor=self.sequence_cursor,
             **({"lookahead": self.lookahead_state} if self.lookahead_state is not None else {}),
             **({"snapshot_quota": self.quota_state} if self.quota_state is not None else {}),
+            **({"league_state": self.league_state} if self.league_state is not None else {}),
             **({"demo_sampler": self.demo_sampler.state_dict()} if self.demo_sampler else {}),
             algorithm=self.recipe.algorithm,
             opponent_planner_mode=self.recipe.opponentPlannerMode,

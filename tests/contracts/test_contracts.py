@@ -87,7 +87,16 @@ def test_loads_all_three_contracts() -> None:
     observation = load_observation_contract()
     protocol = load_worker_protocol_contract()
     assert actions.schemaVersion == observation.schemaVersion == 1
-    assert protocol.schemaVersion == 6
+    assert protocol.schemaVersion == 7
+    assert protocol.recurrentSemantics["resetOnRound"] is True
+    assert (
+        protocol.packets["step"]["fields"][-1]["encoding"]
+        == "(envId:u32,macroId:u16,delayBucket:u16)[]"
+    )
+    assert (
+        protocol.semiMdpTransition[-1]["encoding"]
+        == "episode-end:uint8:1=win,2=loss,3=draw,4=double-ko,5=timeout"
+    )
     assert [f["name"] for f in protocol.packets["hello"]["fields"]] == [
         "actionsFingerprint",
         "layoutFingerprint",
@@ -138,6 +147,7 @@ def test_loads_all_three_contracts() -> None:
         "terminated",
         "truncated",
         "finalObservation",
+        "outcome",
     ]
 
 

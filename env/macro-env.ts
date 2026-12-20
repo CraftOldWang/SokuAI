@@ -24,7 +24,7 @@ export interface DecisionTransition extends SemiMdpTransition<
 > {
   /** 自动重置时为新局的首个决策点。 */
   readonly next: Decision;
-  readonly summary?: { score: number; dealt: number; taken: number };
+  readonly summary?: { doubleKO?: boolean; score: number; dealt: number; taken: number };
   readonly combat?: { fightingFrames: number; damageDealt: number; damageTaken: number };
 }
 /** 策略只在可选宏动作时交互，两次决策间隔可变。 */
@@ -130,6 +130,7 @@ export class MacroEnv implements DecisionEnv {
         : null;
       const summary = finalObservation
         ? {
+            doubleKO: after.players.every((p) => p.hp <= 0),
             score: terminated
               ? after.players[side].roundsWon - after.players[1 - side].roundsWon
               : 0,

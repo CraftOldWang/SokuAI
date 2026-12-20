@@ -210,13 +210,14 @@ export function createTrainingSampler(
   deckPolicy: Exclude<DeckPolicy, 'empty'>,
   pool?: Pick<SnapshotPool, 'rows' | 'at' | 'sample' | 'targetChar'>,
   sourceType?: SourceType,
+  learnerChar = 5,
 ) {
   const indices = pool?.rows.flatMap((row, i) => (row.sourceType === sourceType ? [i] : []));
   if (indices && !indices.length) throw Error('No matching sourceType');
   return (seed: number, anchor?: string | null, neural = false, opponentChar = 5) => {
     if (!pool || !indices) {
       if (anchor != null) throw Error('Snapshot anchor requires a pool');
-      const scenario = youmuMatchScenario(deckPolicy, neural, opponentChar);
+      const scenario = youmuMatchScenario(deckPolicy, neural, opponentChar, learnerChar);
       return {
         characters: scenario.characters,
         side: 0 as const,
