@@ -28,6 +28,8 @@ interface Split {
   valSets: string[];
 }
 interface BCMeta {
+  denseDtype?: 'f16' | 'f32';
+  denseFile?: string;
   basicHoldCadence?: number;
   macroMode: string;
   blockIds: string[];
@@ -191,8 +193,13 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
   const validity = existsSync(file('validity.u8'))
     ? column('validity.u8', layout.entityCapacity)
     : null;
-  const denseWidth = 4 * (layout.denseDim + (validity ? 0 : layout.entityCapacity));
-  const dense = column('dense.f32', denseWidth),
+  const dtype = meta.denseDtype ?? 'f32';
+  const denseFile = meta.denseFile ?? 'dense.' + dtype;
+  if ((dtype !== 'f16' && dtype !== 'f32') || denseFile !== 'dense.' + dtype)
+    throw Error('Invalid BC dense format');
+  const denseWidth =
+    (dtype === 'f16' ? 2 : 4) * (layout.denseDim + (validity ? 0 : layout.entityCapacity));
+  const dense = column(denseFile, denseWidth),
     tokens = column('tokens.i32', 4 * layout.tokenDim);
   const frames = column('frame_index.u32', 4),
     rounds = column('round_index.u32', 4);
@@ -261,6 +268,12 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
     }
     function observations(i: number) {
       let row = floats.subarray(i * denseWidth, (i + 1) * denseWidth);
+      if (dtype === 'f16') {
+        const view = new DataView(row.buffer, row.byteOffset, row.length);
+        const decoded = new Float32Array(row.length / 2);
+        for (let j = 0; j < decoded.length; j++) decoded[j] = view.getFloat16(2 * j, true);
+        row = Buffer.from(decoded.buffer);
+      }
       if (valid) {
         const start = i * layout.entityCapacity;
         const values = Float32Array.from(valid.subarray(start, start + layout.entityCapacity));

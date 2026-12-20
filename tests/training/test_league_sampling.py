@@ -176,24 +176,32 @@ def test_evolve_admits_only_frozen_paired_results(
     import argparse
 
     from ml.train import league
-    from ml.train.stages import digest, read, write
+    from ml.train.stages import digest, input_hashes, read, write
 
     source = tmp_path / "source"
-    write_snapshot(starter("ppo"), source)
+    write_snapshot(replace(starter("ppo"), omitProjectileOwnerEmb=True), source)
     (source / "actor.json").write_text("target")
+    (source / "checkpoint.pt").write_bytes(b"initial weights")
 
     def freeze(out: Path) -> None:
+        recipe = load_recipe(out / "recipe.snapshot.json")
+        write(out / "plan.json", asdict(recipe))
+        inputs = input_hashes(recipe)
+        write(out / "plan.inputs.json", inputs)
         (out / "actor.json").write_text(out.name)
         (out / "checkpoint.pt").write_bytes(b"checkpoint")
         write(
             out / "frozen.json",
-            {"actor": digest(out / "actor.json"), "checkpoint": digest(out / "checkpoint.pt")},
+            {
+                "actor": digest(out / "actor.json"),
+                "checkpoint": digest(out / "checkpoint.pt"),
+                "inputSha256": inputs,
+            },
         )
 
     anchor = tmp_path / "anchors/c1"
     plan = replace(starter("bc"), charId=1, macroMode="generic")
     write_snapshot(plan, anchor)
-    write(anchor / "plan.json", asdict(plan))
     write(anchor / "bc_health.json", {"passed": True})
     freeze(anchor)
     monkeypatch.setattr(league, "anchor_deck", lambda *_: list(range(20)))
@@ -247,6 +255,64 @@ def test_evolve_admits_only_frozen_paired_results(
             min_decisive_rate=0.8,
         )
     )
+    assert load_recipe(tmp_path / "gen-01/main/plan.json").omitProjectileOwnerEmb
     pool = read(tmp_path / "gen-01/pool.json")
     assert ("exploiter-01-1" in pool["members"]) == admitted
     assert pool["trials"]["1"]["counts"]["win"] == wins
+
+
+def test_league_compact_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    import sys
+
+    from ml.train import league
+    from ml.train.stages import digest, write
+
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    manifest = manifests / "char-1.json"
+    write(manifest, {})
+    info = {"id": 1, "file": manifest.name, "sha256": digest(manifest), "count": 1}
+    write(manifests / "index.json", {"characters": [info]})
+    blocks = "self,actions,move-timing,projectile-threats"
+    options = [
+        "--planner",
+        "static",
+        "--dense-dtype",
+        "f16",
+        "--skip-legacy-v5",
+        "--blocks",
+        blocks,
+    ]
+    dest = tmp_path / "datasets/c1"
+    meta = {
+        "selectionManifestSha256": info["sha256"],
+        "charId": 1,
+        "totalReplays": 1,
+        "emptyPerspectives": [],
+        "totalMacroSteps": 10,
+        "valid": 10,
+        "exporterSemanticsVersion": 3,
+        "planner": "static",
+        "denseDtype": "f16",
+        "legacyV5": False,
+        "blockIds": blocks.split(","),
+        "macroMode": "generic",
+        "columnSha256": {"dense.f16": "pin"},
+    }
+
+    def export(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert command[command.index("--planner") : command.index("--out")] == options
+        dest.mkdir()
+        write(dest / "meta.json", meta)
+        write(dest / "health.json", {"passed": True})
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(league.subprocess, "run", export)
+    args = ["league", "export", "--root", str(tmp_path), "--characters", "1", *options]
+    monkeypatch.setattr(sys, "argv", args)
+    league.main()
+    write(dest / "meta.json", {**meta, "exporterSemanticsVersion": 2})
+    args[1] = "anchors"
+    with pytest.raises(ValueError, match="exported perspectives"):
+        league.main()

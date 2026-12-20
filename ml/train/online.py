@@ -5,16 +5,19 @@ import subprocess
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import torch
 
 from metrics.sink import MetricSink
 from ml.atomic import atomic_output
-from ml.networks import Policy, export_weights
+from ml.networks import Policy
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
 from ml.rollout.actor import frozen_actor
 from ml.rollout.transitions import OUTCOMES, Observation, Transition, TransitionBatch
@@ -29,7 +32,7 @@ from .curricula.balanced import LookaheadSchedule
 from .grpo import trainer as grpo
 from .ppo import trainer as ppo
 from .recipes import Recipe
-from .run import TrainingRun
+from .run import TrainingRun, publish_actor
 from .throttle import apply_threads
 
 WORKER_SCRIPT = Path(__file__).with_name("worker_cli.ts")
@@ -220,11 +223,14 @@ def _overlap(
     report: Callable[[TransitionBatch], TransitionBatch],
     events: _RolloutEvents,
     abort: Callable[[], None],
+    snapshot: Path | None,
 ) -> None:
     """One speculative rollout. Only the consumed curriculum and RNG reach checkpoints."""
     r = run.recipe
     inference_actor = collector.model
-    stream = torch.cuda.Stream(device=run.device) if run.device.type == "cuda" else None
+    stream = None
+    if run.device.type == "cuda":
+        stream = torch.cuda.Stream(device=run.device)  # type: ignore[no-untyped-call]
     generator = collector.generator = torch.Generator(device=run.device)
     generator.manual_seed(r.seed)
     if run.rollout_rng is not None:
@@ -257,6 +263,10 @@ def _overlap(
                     # The preceding optimizer and collector have both finished.
                     if index:
                         inference_actor.load_state_dict(run.model.state_dict())
+                        # Refresh only between collections, before the next publication.
+                        if snapshot is not None:
+                            with atomic_output(snapshot) as pending:
+                                copyfile(run.writer.run_dir / "actor.json", pending)
                     handoff()
                     future = executor.submit(collect)
                 ppo.optimize(run, batch, update_started=started)
@@ -296,8 +306,9 @@ def train_online(
     if run.quota_state is not None:
         curriculum.restore_quota(run.quota_state, new_mix=r.resumeWithNewMix)
     actor = run.writer.run_dir / "actor.json"
-    if "selfplay" in r.opponentMix and not r.frozenOpponents:
-        export_weights(run.model, actor)
+    dynamic = "selfplay" in r.opponentMix and not r.frozenOpponents
+    if dynamic:
+        publish_actor(run.writer.run_dir, run.model, selected=False)
 
     def resolve(spec: EpisodeSpec) -> EpisodeSpec:
         """将自博弈名称绑定到本次训练导出的模型。"""
@@ -333,17 +344,25 @@ def train_online(
         run.quota_state = curriculum.quota_state_dict()
         return batch
 
-    with SubprocessWorkerPool(
-        r.workers,
-        run.model.encoder.layout,
-        rewards=r.rewardTerms,
-        gamma=r.gamma,
-        horizon=r.horizonFrames,
-        semantics=r.recurrentSemantics,
-        worker_script=WORKER_SCRIPT,
-        worker_args=[*worker_args, "--external-reset"],
-        creationflags=creationflags,
-    ) as pool:
+    with (
+        ExitStack() as resources,
+        SubprocessWorkerPool(
+            r.workers,
+            run.model.encoder.layout,
+            rewards=r.rewardTerms,
+            gamma=r.gamma,
+            horizon=r.horizonFrames,
+            semantics=r.recurrentSemantics,
+            worker_script=WORKER_SCRIPT,
+            worker_args=[*worker_args, "--external-reset"],
+            creationflags=creationflags,
+        ) as pool,
+    ):
+        snapshot = None
+        if dynamic and r.asyncRolloutOverlap:
+            folder = resources.enter_context(TemporaryDirectory(dir=run.writer.run_dir))
+            snapshot = actor = Path(folder) / "selfplay_actor.json"
+            copyfile(run.writer.run_dir / "actor.json", snapshot)
         workers = [_OpponentWorker(client, league) for client in pool.clients]
         pool.clients[:] = workers
         if r.algorithm == "ppo":
@@ -393,7 +412,7 @@ def train_online(
                 refill_slots=dispatch if lookahead else None,
             ) as collector:
                 if events is not None:
-                    _overlap(run, collector, consume, events, pool.close)
+                    _overlap(run, collector, consume, events, pool.close, snapshot)
                 else:
                     for _ in range(r.updates):
                         started = perf_counter()

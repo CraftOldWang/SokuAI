@@ -632,7 +632,7 @@ async function worker(
 }
 
 // 修改标签、特征或回放语义时递增，即使列的尺寸没有变化。
-const EXPORTER_SEMANTICS_VERSION = 2;
+const EXPORTER_SEMANTICS_VERSION = 3;
 
 async function checksum(path: string) {
   const hash = createHash('sha256');

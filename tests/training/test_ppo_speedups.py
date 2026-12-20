@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, replace
 from itertools import pairwise
 from pathlib import Path
@@ -144,6 +145,48 @@ def _recipe():
         asyncRolloutOverlap=True,
         criticMode="separate",
     )
+
+
+def test_overlap_pins_dynamic_selfplay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recipe = replace(_recipe(), workers=1, opponentMix={"selfplay": 1}, freshStartRatio=1.0)
+    run = TrainingRun("ppo", recipe, tmp_path)
+    reset = online._OpponentWorker.reset
+    optimize = trainer.optimize
+    collect = RolloutCollector.collect
+    published = [Event(), Event()]
+    rollout = -1
+    checked: set[int] = set()
+
+    def start(collector: RolloutCollector, steps: int) -> TransitionBatch:
+        nonlocal rollout
+        rollout += 1
+        return collect(collector, steps)
+
+    pinned: list[Path] = []
+    versions: list[bytes] = []
+
+    def inspect(worker: online._OpponentWorker, episodes: Mapping[int, EpisodeSpec]) -> Any:
+        path = Path(next(iter(episodes.values())).opponent.removeprefix("neural:"))
+        assert path != tmp_path / "actor.json"
+        pinned.append(path)
+        if rollout > 0:
+            assert published[rollout - 1].wait(10)
+            assert path.read_bytes() == versions[rollout - 1]
+            checked.add(rollout)
+        return reset(worker, episodes)
+
+    def update(r: TrainingRun, batch: TransitionBatch, **kwargs: Any) -> None:
+        versions.append((tmp_path / "actor.json").read_bytes())
+        optimize(r, batch, **kwargs)
+        if r.step <= len(published):
+            published[r.step - 1].set()
+
+    monkeypatch.setattr(RolloutCollector, "collect", start)
+    monkeypatch.setattr(online._OpponentWorker, "reset", inspect)
+    monkeypatch.setattr(trainer, "optimize", update)
+    online.train_online(run, 0)
+    assert checked == {1, 2} and versions[0] != versions[1]
+    assert all(not path.exists() for path in pinned)
 
 
 def test_overlap_ownership_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

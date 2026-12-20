@@ -42,7 +42,8 @@ class BufferField[T: (int, float)](Sequence[T]):
         return cast(T, self.values[index].item())
 
     def __iter__(self) -> Iterator[T]:
-        return iter(self.values.tolist())
+        values: list[T] = self.values.tolist()
+        return iter(values)
 
     def __add__[U: (int, float)](self, other: Sequence[U]) -> tuple[T | U, ...]:
         return tuple(self) + tuple(other)

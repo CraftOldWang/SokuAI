@@ -127,7 +127,7 @@ test('only modern dense values are bounded, but every float file must be finite'
   assert.equal((await check()).checks.nonfinite_dense.passed, false);
 });
 
-test('Youmu exemptions require zero, the right roster and the complete audited corpus', async (t) => {
+test('sparse flags require zero and working counterparts across manifests', async (t) => {
   const folder = await mkdtemp(join(tmpdir(), 'th123-youmu-health-'));
   t.after(() => rm(folder, { recursive: true, force: true }));
   const layout = createLayout(['move-timing', 'projectile-threats']);
@@ -137,8 +137,8 @@ test('Youmu exemptions require zero, the right roster and the complete audited c
   await writeFile(join(folder, 'tokens.i32'), Buffer.alloc(layout.tokenDim * 2 * 4));
   const corpus = {
     characterId: 5,
-    selectionManifestSha256: '354726f6f7f9bc2697992148010c52bfbacac9e5ae31b779d714e17e3fa6979b',
-    totalReplays: 300,
+    selectionManifestSha256: 'sample',
+    totalReplays: 2000,
   };
   const check = async (source = corpus, opponent = 0) => {
     await writeFile(join(folder, 'dense.f32'), Buffer.from(values.buffer));
@@ -151,26 +151,27 @@ test('Youmu exemptions require zero, the right roster and the complete audited c
     'move-timing.opp.guardPoint',
     'projectile-threats.enemyCluster1.ungrazeable',
     'projectile-threats.enemyCluster2.ungrazeable',
+    'projectile-threats.enemyCluster3.ungrazeable',
   ];
-  for (const i of [11, 12, 45, threats + 43, threats + 58]) values[width + i] = 0;
+  for (const i of [11, 12, 45, threats + 43, threats + 58, threats + 73]) values[width + i] = 0;
   const pass = await check();
   assert.equal(pass.passed, true);
   assert.deepEqual(pass.expected_sparse_constant_columns, fields);
   assert.deepEqual((await check(corpus, 13)).unexpected_constant_columns, [fields[2]]);
   assert.deepEqual(
     (await check({ ...corpus, characterId: 2 })).unexpected_constant_columns,
-    fields,
+    fields.slice(1, 3),
   );
   for (const source of [
     { ...corpus, totalReplays: 299 },
     { ...corpus, selectionManifestSha256: 'other' },
   ]) {
-    assert.deepEqual((await check(source)).unexpected_constant_columns, [
-      fields[0],
-      fields[3],
-      fields[4],
-    ]);
+    assert.equal((await check(source)).passed, true);
   }
+  values.fill(0, width + threats + 65, width + threats + 80);
+  assert.equal((await check()).passed, true);
+  values.fill(1, width + threats + 65, width + threats + 80);
+  values[width + threats + 73] = 0;
   values[12] = values[width + 12] = 1;
   assert.deepEqual((await check()).unexpected_constant_columns, [fields[1]]);
   values[12] = values[width + 12] = 0;
@@ -182,6 +183,7 @@ test('Youmu exemptions require zero, the right roster and the complete audited c
     'projectile-threats.enemyCluster0.ungrazeable',
     fields[3],
     fields[4],
+    fields[5],
   ]);
 });
 

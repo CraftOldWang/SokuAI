@@ -19,6 +19,17 @@ from ml.networks.policy import DELAYS, MACROS
 
 from .replay_split import grouped_split
 
+EXPORTER_SEMANTICS_VERSION = 3
+SUSTAINED_HOLDS = {
+    "WAIT",
+    "WALK_FORWARD",
+    "BACK_HIGH_GUARD",
+    "CROUCH",
+    "LOW_GUARD",
+    "HOLD_CHARGE",
+    *(f"FLY_{direction}" for direction in "12346789"),
+}
+
 
 @dataclass
 class BCDataset:
@@ -217,10 +228,10 @@ class BCDataset:
         for lane, group in enumerate(groups):
             rng.shuffle(group)
             indices[lane, : sizes[lane]] = torch.cat(group)
-        # Split the last two round windows evenly so a short tail never
+        # Split the last two windows evenly so a short tail never
         # becomes a near-empty optimizer step. Cursor offsets count windows.
         boundaries = [*range(0, indices.shape[1], steps), indices.shape[1]]
-        if reset_round and len(boundaries) >= 3:
+        if len(boundaries) >= 3:
             boundaries[-2] = (boundaries[-3] + boundaries[-1] + 1) // 2
         for index in range(resume_at, len(boundaries) - 1):
             selected = indices[:, boundaries[index] : boundaries[index + 1]]
@@ -290,8 +301,10 @@ class BCDataset:
             raise ValueError("Empty dataset or invalid split")
 
         hashes = meta.get("columnSha256")
-        if hashes is not None and (
-            not isinstance(hashes, dict) or meta.get("exporterSemanticsVersion") != 2
+        version = meta.get("exporterSemanticsVersion")
+        if (hashes is not None and not isinstance(hashes, dict)) or (
+            (hashes is not None or "exporterSemanticsVersion" in meta)
+            and version != EXPORTER_SEMANTICS_VERSION
         ):
             raise ValueError("Incompatible BC exporter semantics")
 
@@ -323,7 +336,8 @@ class BCDataset:
         starts = torch.zeros(n, dtype=torch.bool)
         starts[0] = True
         forced = (flags & 8).bool() if meta.get("forcedFlag") == 8 else ~valid
-        hold = valid & ~forced & (macro < actions.macroNames.index("A"))
+        sustained = torch.tensor([name in SUSTAINED_HOLDS for name in actions.macroNames])
+        hold = valid & ~forced & sustained[macro]
         repeat = (macro[1:] == macro[:-1]) & hold[1:] & hold[:-1]
         prev = None
         round_positions = position("round_index")

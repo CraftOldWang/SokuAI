@@ -10,7 +10,7 @@ import { loadHumanBC } from '../../ml/datasets/combo/human-bc.ts';
 import { DEMO_POOLS } from '../../ml/datasets/combo/human-opportunities.ts';
 import { sha256 } from '../../scenarios/snapshots/provenance.ts';
 
-function fixture(t: TestContext, packed = true) {
+function fixture(t: TestContext, packed = true, compact = false) {
   const dataset = mkdtempSync(join(tmpdir(), 'combo-demos-'));
   t.after(() => rmSync(dataset, { recursive: true, force: true }));
   const options = {
@@ -23,6 +23,7 @@ function fixture(t: TestContext, packed = true) {
   const layout = createLayout(['self', 'actions', 'projectiles']);
   const macroCount = loadActionContract().macroNames.length;
   const meta = {
+    ...(compact ? { denseDtype: 'f16', denseFile: 'dense.f16' } : {}),
     blockIds: layout.blockIds,
     layoutFingerprint: layout.fingerprint,
     macroMode: 'youmu',
@@ -61,7 +62,8 @@ function fixture(t: TestContext, packed = true) {
   }
   macros[7 * macroCount + 1] = 0;
   delays[8 * macroCount + 1] = 1;
-  put('dense.f32', dense);
+  if (compact) put('dense.f16', Float16Array.from(dense));
+  else put('dense.f32', dense);
   put('tokens.i32', tokens);
   if (packed) {
     put('macro_masks.u8', macros);
@@ -78,9 +80,13 @@ function fixture(t: TestContext, packed = true) {
   return { options, meta, replays, put, layout };
 }
 
-for (const packed of [true, false])
-  test('BC train windows round-trip ' + (packed ? 'packed' : 'split') + ' columns', async (t) => {
-    const { options, layout, meta, put } = fixture(t, packed);
+for (const [packed, compact] of [
+  [true, true],
+  [true, false],
+  [false, false],
+])
+  test('BC train windows ' + (compact ? 'f16' : packed ? 'packed' : 'split'), async (t) => {
+    const { options, layout, meta, put } = fixture(t, packed, compact);
     const basicHoldCadence = packed ? 4 : 1;
     if (packed) {
       put('meta.json', JSON.stringify({ ...meta, basicHoldCadence }));

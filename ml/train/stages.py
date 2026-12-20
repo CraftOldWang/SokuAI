@@ -104,8 +104,27 @@ def _model_hashes(folder: Path) -> dict[str, str]:
     return {key: digest(folder / name) for key, name in files.items()}
 
 
+def input_hashes(plan: Recipe) -> dict[str, str]:
+    files = {path: Path(path) for path in plan.frozenOpponents}
+    for member in (plan.leagueMembers or {}).values():
+        files[member.path] = Path(member.path)
+    if plan.datasetPath:
+        meta = Path(plan.datasetPath) / "meta.json"
+        files[str(meta)] = meta
+    if plan.initWeights:
+        files[plan.initWeights] = Path(plan.initWeights)
+    try:
+        return {key: digest(path) for key, path in files.items()}
+    except OSError as error:
+        raise ValueError(f"Missing stage input: {error.filename}") from error
+
+
 def verify_frozen(folder: Path) -> None:
     saved = read(folder / "frozen.json")
+    inputs = input_hashes(load_recipe(folder / "plan.json"))
+    pins = folder / "plan.inputs.json"
+    if not pins.exists() or read(pins) != inputs or saved.get("inputSha256") != inputs:
+        raise ValueError(f"Frozen stage inputs changed or unpinned: {folder}")
     hashes = _model_hashes(folder)
     keys = ("actor", "checkpoint", "best_loss", "best_actor")
     if any(saved.get(key) != hashes.get(key) for key in keys):
@@ -209,7 +228,10 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     timing = out / "timing.json"
     log = out / "updates.jsonl"
     checkpoint = out / "checkpoint.pt"
-    latest = out / "last.pt" if plan.algorithm == "bc" and (out / "last.pt").exists() else checkpoint
+    latest = (
+        out / "last.pt" if plan.algorithm == "bc" and (out / "last.pt").exists() else checkpoint
+    )
+    pins = out / "plan.inputs.json"
     if config.exists():
         if load_recipe(config) != plan:
             raise ValueError(f"New plan requires a new stage directory: {out}")
@@ -217,6 +239,14 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
         raise ValueError(f"Existing run has no stage plan: {out}")
     else:
         write(config, asdict(plan))
+    inputs = input_hashes(plan)
+    if pins.exists():
+        if read(pins) != inputs:
+            raise ValueError(f"Stage inputs changed: {out}")
+    elif marker.exists() or (inputs and any(p.exists() for p in (log, latest, timing))):
+        raise ValueError(f"Existing stage has unpinned inputs: {out}")
+    else:
+        write(pins, inputs)
     # plan.json 仍是可直接传给 CLI 的配方，运行参数单独存档。
     runtime = out / "runtime.json"
     effective = runtime_recipe(plan, quiet)
@@ -234,7 +264,8 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
         if snapshot.exists() and (latest.exists() or timing.exists()):
             previous_recipe = load_recipe(snapshot)
             if (previous_recipe.workers, previous_recipe.quietCooldownMs) != (
-                effective.workers, effective.quietCooldownMs
+                effective.workers,
+                effective.quietCooldownMs,
             ):
                 raise ValueError(f"Stage --quiet settings disagree with saved recipe: {out}")
         write(runtime, settings)
@@ -265,7 +296,13 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     try:
         if remaining:
             command = [
-                sys.executable, "-m", "ml.train.cli", "--recipe", str(config), "--out", str(out)
+                sys.executable,
+                "-m",
+                "ml.train.cli",
+                "--recipe",
+                str(config),
+                "--out",
+                str(out),
             ]
             if quiet:
                 command.extend(["--quiet", "--torch-threads", str(settings["torchThreads"])])
@@ -287,10 +324,13 @@ def train_stage(plan: Recipe, out: Path, quiet: bool) -> None:
     cost = stage_cost(out, step, plan.updates, segment)
     cost["segmentElapsedSeconds"] = segment
     cost["cumulativeElapsedSeconds"] = elapsed
+    if input_hashes(plan) != inputs:
+        raise ValueError(f"Stage inputs changed during training: {out}")
     write(
         marker,
         {
             **_model_hashes(out),
+            "inputSha256": inputs,
             "steps": plan.updates,
             "cost": cost,
             "totalCost": stage_cost(out, 0, plan.updates, elapsed),

@@ -1,9 +1,19 @@
 import { loadMatchData } from '../../battle/engine.ts';
+import { episodeRng } from '../../env/reset/sampler.ts';
 import { Episode } from '../../env/episode.ts';
 import { buildFrozenOpponent } from '../../env/opponents.ts';
 import { youmuMatchScenario } from '../../scenarios/decks/index.ts';
 import { inputPath } from '../../scenarios/snapshots/provenance.ts';
 import { matchOutcome } from '../../env/outcome.ts';
+
+// Recreate the same three streams for both seats of a pair.
+export function pairedStreams(pair: number) {
+  return {
+    match: Math.floor(episodeRng(pair, 'admission/match')() * 2 ** 32),
+    candidate: episodeRng(pair, 'admission/candidate'),
+    target: episodeRng(pair, 'admission/target'),
+  };
+}
 
 export async function pairedMatches(
   candidate: string,
@@ -18,9 +28,18 @@ export async function pairedMatches(
   const rows = [];
   for (let i = 0; i < pairs; i++)
     for (const side of [0, 1] as const) {
+      const streams = pairedStreams(seed + i);
       const options = { opponentPlannerMode: planner, youmuPlannerMode: 'static' as const };
-      const a = await buildFrozenOpponent(inputPath(candidate), { ...options, temperature: 0.6 });
-      const b = await buildFrozenOpponent(inputPath(target), { ...options, temperature: 0.55 });
+      const a = await buildFrozenOpponent(inputPath(candidate), {
+        ...options,
+        rng: streams.candidate,
+        temperature: 0.6,
+      });
+      const b = await buildFrozenOpponent(inputPath(target), {
+        ...options,
+        rng: streams.target,
+        temperature: 0.55,
+      });
       if (a.charId !== char || b.charId !== 5) throw Error('Unexpected paired actor');
       const env = new Episode({
         data,
@@ -30,8 +49,8 @@ export async function pairedMatches(
         retainFrames: false,
       });
       const scenario = youmuMatchScenario('mainstream', true, side ? char : 5, side ? 5 : char);
-      env.reset({ kind: 'match', seed: seed + i, side, scenario });
-      a.opponent.reset({ data, side, charId: char, seed: seed + i });
+      env.reset({ kind: 'match', seed: streams.match, side, scenario });
+      a.opponent.reset({ data, side, charId: char, seed: streams.match });
       for (;;) {
         const step = env.step(a.opponent.step(env.view));
         if (!step.finalObservation) continue;

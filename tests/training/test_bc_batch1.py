@@ -191,6 +191,28 @@ def test_round_memory_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     torch.testing.assert_close(saved, states[-1])
 
 
+def test_match_tail_preserves_supervision_and_resume() -> None:
+    n = 257
+    data = BCDataset(
+        torch.zeros(n, 1),
+        torch.empty(n, 0, dtype=torch.long),
+        torch.zeros(n, dtype=torch.long),
+        torch.zeros(n, dtype=torch.long),
+        torch.ones(n),
+        frame_index=torch.arange(n),
+        episode_start=torch.arange(n) == 0,
+    )
+    device = torch.device("cpu")
+    batches = list(data.match_windows(1, 128, 7, device, reset_round=False))
+    assert [int(b.supervised.sum()) for b in batches] == [128, 65, 64]
+    assert torch.equal(
+        torch.cat([b.frame_index.flatten() for b in batches if b.frame_index is not None]),
+        torch.arange(n),
+    )
+    last = next(data.match_windows(1, 128, 7, device, resume_at=2))
+    torch.testing.assert_close(last.frame_index, batches[-1].frame_index)
+
+
 def test_hold_repeat_and_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = json.loads(json.dumps(asdict(starter("bc"))))
     del raw["bcStatefulWindows"], raw["bcRepeatWeight"]
@@ -206,28 +228,32 @@ def test_hold_repeat_and_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             parse_recipe({**raw, key: value})
     recipe = parse_recipe({**raw, "bcRepeatWeight": 0.5, "bcStatefulWindows": True})
     layout = create_layout(("self",))
-    macros = [0, 0, 1, 1, 27, 27, 28, 28, 51, 51, 54, 54, 0, 0, 0, 0]
+    # Exercise both occurrences of every action, then a boundary and a forced hold.
+    macros = [i for i in range(MACROS) for _ in range(2)] + [0] * 4
     n = len(macros)
-    meta = dict(
-        blockIds=layout.block_ids,
-        macroMode="youmu",
-        actionsFingerprint=fingerprints()["actionsFingerprint"],
-        layoutFingerprint=layout.fingerprint,
-        totalMacroSteps=n,
-        macroCount=MACROS,
-        delayBuckets=list(range(16)),
-        forcedFlag=8,
-        episodes=[{"start": 0, "group": 1}, {"start": 13, "group": 1}],
-    )
+    meta = {
+        "blockIds": layout.block_ids,
+        "macroMode": "youmu",
+        "actionsFingerprint": fingerprints()["actionsFingerprint"],
+        "layoutFingerprint": layout.fingerprint,
+        "totalMacroSteps": n,
+        "macroCount": MACROS,
+        "delayBuckets": list(range(16)),
+        "forcedFlag": 8,
+        "episodes": [{"start": 0, "group": 1}, {"start": n - 3, "group": 1}],
+    }
     (tmp_path / "meta.json").write_text(json.dumps(meta))
     (tmp_path / "dense.f32").write_bytes(bytes(n * layout.dense_dim * 4))
     (tmp_path / "tokens.i32").write_bytes(b"")
     (tmp_path / "targets.u16").write_bytes(b"".join(i.to_bytes(2, "little") for i in macros))
-    (tmp_path / "flags.u8").write_bytes(bytes([1] * 14 + [9, 1]))
+    (tmp_path / "flags.u8").write_bytes(bytes([1] * (n - 2) + [9, 1]))
     (tmp_path / "macro_masks.u8").write_bytes(bytes([1]) * MACROS * n)
     (tmp_path / "delay_masks.u16").write_bytes(bytes([1, 0]) * MACROS * n)
     data = BCDataset.load(tmp_path, repeat_weight=recipe.bcRepeatWeight)
-    assert data.weights.tolist() == [1, 0.5, 1, 0.5, 1, 0.5] + [1] * 10
+    expected = [1.0] * n
+    for hold in (*range(5), *range(13, 21), 53):
+        expected[2 * hold + 1] = 0.5
+    assert data.weights.tolist() == expected
     config = tmp_path / "recipe.json"
     config.write_text(
         json.dumps({**raw, "blockIds": ["self"], "datasetPath": str(tmp_path), "device": "cpu"})

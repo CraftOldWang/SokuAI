@@ -104,13 +104,13 @@ def test_windows_join_only_contiguous_rounds_of_one_player(tmp_path: Path):
         for p in tmp_path.iterdir()
         if p.suffix != ".json"
     }
-    meta["exporterSemanticsVersion"] = 2
+    meta["exporterSemanticsVersion"] = 3
     (tmp_path / "meta.json").write_text(json.dumps(meta))
     assert len(BCDataset.load(tmp_path)) == n
     (tmp_path / "flags.u8").write_bytes(bytes(n))
     with pytest.raises(ValueError, match="hash mismatch"):
         BCDataset.load(tmp_path)
-    meta["exporterSemanticsVersion"] = 1
+    meta["exporterSemanticsVersion"] = 2
     (tmp_path / "meta.json").write_text(json.dumps(meta))
     with pytest.raises(ValueError, match="exporter semantics"):
         BCDataset.load(tmp_path)

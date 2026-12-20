@@ -9,6 +9,46 @@ from ml.train.recipes import starter
 from ml.train.run import TrainingRun
 
 
+def test_stage_rejects_replaced_inputs(tmp_path: Path) -> None:
+    data = tmp_path / "dataset"
+    data.mkdir()
+    paths = [data / "meta.json", tmp_path / "init.pt", tmp_path / "a.json", tmp_path / "b.json"]
+    for path in paths:
+        path.write_bytes(b"original")
+    plan = replace(
+        starter("ppo"),
+        updates=1,
+        datasetPath=str(data),
+        initWeights=str(paths[1]),
+        frozenOpponents=tuple(map(str, paths[2:])),
+    )
+    out = tmp_path / "run"
+
+    def train(command: list[str], *, check: bool) -> None:
+        stages.write(out / "report.json", {"step": 1})
+        stages.write(out / "actor.json", {})
+        (out / "checkpoint.pt").write_bytes(b"model")
+        (out / "updates.jsonl").write_text('{"step":1,"metrics":{"update_wall_ms":1}}')
+
+    with patch.object(stages.subprocess, "run", train):
+        stages.train_stage(plan, out, False)
+    stages.verify_frozen(out)
+    assert stages.read(out / "frozen.json")["inputSha256"] == {
+        str(path): stages.digest(path) for path in paths
+    }
+    for path in paths:
+        path.write_bytes(b"replaced")
+        with pytest.raises(ValueError, match="inputs changed"):
+            stages.verify_frozen(out)
+        with pytest.raises(ValueError, match="inputs changed"):
+            stages.train_stage(plan, out, False)
+        path.write_bytes(b"original")
+    (out / "frozen.json").unlink()
+    paths[0].write_bytes(b"changed before resume")
+    with pytest.raises(ValueError, match="inputs changed"):
+        stages.train_stage(plan, out, False)
+
+
 def test_resume_preserves_elapsed_and_checkpoint_prefix(tmp_path: Path) -> None:
     plan = replace(starter("ppo"), device="cpu", hiddenDim=8, updates=2)
     run = TrainingRun("ppo", plan, tmp_path)
@@ -22,10 +62,16 @@ def test_resume_preserves_elapsed_and_checkpoint_prefix(tmp_path: Path) -> None:
         if run.step == 1:
             run.writer.write(2, {"frames": 999.0})
             raise InterruptedError
-        assert command[-4:] == ["--resume", str(tmp_path / "checkpoint.pt"), "--override", "updates=1"]
+        assert command[-4:] == [
+            "--resume",
+            str(tmp_path / "checkpoint.pt"),
+            "--override",
+            "updates=1",
+        ]
 
-    with patch.object(stages.subprocess, "run", segment), patch.object(
-        stages, "perf_counter", side_effect=[1, 4, 100, 105]
+    with (
+        patch.object(stages.subprocess, "run", segment),
+        patch.object(stages, "perf_counter", side_effect=[1, 4, 100, 105]),
     ):
         with pytest.raises(InterruptedError):
             stages.train_stage(plan, tmp_path, True)
@@ -100,8 +146,9 @@ def test_finalization_retains_earlier_bc_winner(tmp_path: Path) -> None:
     run.model.state_dict()["macro_head.bias"][0] = 42
     run.writer.write(2, {"train_ms": 4.0})
     run.best_loss = {**run.best_f1, "checkpoint_step": 2}
-    with patch("ml.train.run.publish_model", side_effect=InterruptedError), pytest.raises(
-        InterruptedError
+    with (
+        patch("ml.train.run.publish_model", side_effect=InterruptedError),
+        pytest.raises(InterruptedError),
     ):
         run.save()
     (tmp_path / "actor.json").unlink()

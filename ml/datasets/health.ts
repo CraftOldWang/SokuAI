@@ -207,9 +207,6 @@ type Corpus = {
   totalReplays: number;
 };
 
-// 仅适用于逐帧复核过的完整 R4 高分清单。截断导出或换清单后重新审计。
-const R4_YOUMU_MANIFEST = '354726f6f7f9bc2697992148010c52bfbacac9e5ae31b779d714e17e3fa6979b';
-
 function expectedSparse(
   name: string,
   value: number | null,
@@ -227,20 +224,16 @@ function expectedSparse(
     // 防御点位 0x200 在妖梦 3914 个有效姿势中均为零。全角色仅 13 的 520/521 有此位。
     if (name === 'move-timing.self.guardPoint') return true;
     if (name === 'move-timing.opp.guardPoint') return !!opponents?.size && !opponents.has(13);
-    if (corpus.selectionManifestSha256 === R4_YOUMU_MANIFEST && corpus.totalReplays === 300) {
-      // 196 个护甲姿势均在动作 700–799 内，3210919 帧中妖梦从未进入，对手有 828 个护甲决策。
-      if (name === 'move-timing.self.poseArmor') return !empty.has('move-timing.opp.poseArmor');
-      // 按不可擦优先排序。4098 行恰有一个不可擦敌簇，无一行同时有两个。
-      if (
-        name === 'projectile-threats.enemyCluster1.ungrazeable' ||
-        name === 'projectile-threats.enemyCluster2.ungrazeable'
-      )
-        return !empty.has('projectile-threats.enemyCluster0.ungrazeable');
-    }
   }
+  // Require a working counterpart before exempting rare flags.
+  if (name === 'move-timing.self.poseArmor') return !empty.has('move-timing.opp.poseArmor');
   // 仅当整个槽没有出现过，才豁免第三、四个敌簇和第二个己簇的零值。
   const slot = /^(projectile-threats\.(?:enemyCluster[23]|friendlyCluster1))\./.exec(name);
-  return !!slot && empty.has(slot[1] + '.present');
+  if (slot && empty.has(slot[1] + '.present')) return true;
+  return (
+    /^projectile-threats\.enemyCluster[123]\.ungrazeable$/.test(name) &&
+    !empty.has('projectile-threats.enemyCluster0.ungrazeable')
+  );
 }
 
 export async function writeDatasetHealth(

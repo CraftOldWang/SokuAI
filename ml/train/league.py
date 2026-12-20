@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
+from ml.datasets.bc_dataset import EXPORTER_SEMANTICS_VERSION
 from ml.datasets.replay_split import grouped_split
 from ml.networks import load_checkpoint, save_checkpoint
 from ml.networks.policy import MACROS
@@ -90,7 +91,7 @@ def train_anchors(args: argparse.Namespace) -> None:
         meta = read(data / "meta.json")
         health = read(data / "health.json")
         if (
-            meta.get("exporterSemanticsVersion") != 2
+            meta.get("exporterSemanticsVersion") != EXPORTER_SEMANTICS_VERSION
             or not meta.get("columnSha256")
             or digest(args.root / "manifests" / f"char-{char}.json")
             != meta["selectionManifestSha256"]
@@ -157,8 +158,13 @@ def export_anchors(args: argparse.Namespace) -> None:
             "4",
             "--workers",
             str(1 if args.quiet else args.workers),
+            "--planner",
+            args.planner,
+            "--dense-dtype",
+            args.dense_dtype,
+            *(["--skip-legacy-v5"] if args.skip_legacy_v5 else []),
             "--blocks",
-            "self,environment,actions,cards,projectiles,macro-context",
+            args.blocks,
             "--out",
             str(dest),
         ]
@@ -179,7 +185,12 @@ def export_anchors(args: argparse.Namespace) -> None:
             continue
         meta = read(dest / "meta.json")
         if (
-            meta.get("selectionManifestSha256") != info["sha256"]
+            meta.get("exporterSemanticsVersion") != EXPORTER_SEMANTICS_VERSION
+            or meta.get("planner") != args.planner
+            or meta.get("denseDtype") != args.dense_dtype
+            or meta.get("legacyV5") != (not args.skip_legacy_v5)
+            or meta.get("blockIds") != args.blocks.split(",")
+            or meta.get("selectionManifestSha256") != info["sha256"]
             or meta.get("charId") != char
             or meta["totalReplays"] != info["count"]
             or meta["emptyPerspectives"]
@@ -210,6 +221,7 @@ def online(
         charId=prior.charId,
         macroMode=prior.macroMode,
         blockIds=prior.blockIds,
+        omitProjectileOwnerEmb=prior.omitProjectileOwnerEmb,
         basicHoldCadence=prior.basicHoldCadence,
         holdCadence=prior.holdCadence,
         recurrentSemantics=prior.recurrentSemantics,
@@ -496,6 +508,9 @@ def main() -> None:
         help="On refit, carry the main GRU within each match",
     )
     p.add_argument("--device", choices=("cuda", "cpu", "auto"), default="auto")
+    p.add_argument("--dense-dtype", choices=("f16", "f32"), default="f32")
+    p.add_argument("--skip-legacy-v5", action="store_true")
+    p.add_argument("--blocks", default="self,environment,actions,cards,projectiles,macro-context")
     p.add_argument("--planner", choices=("forecast", "static"), default="forecast")
     p.add_argument(
         "--seed", type=int, help="Base seed (default 7). On refit, override the main seed directly"
