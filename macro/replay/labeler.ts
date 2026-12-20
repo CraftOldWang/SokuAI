@@ -29,6 +29,7 @@ export interface ReplayEvent {
 /** 注入角色对应的执行器和事件分类器，复用同一套回放匹配流程。 */
 export interface LabelOptions {
   basicHoldCadence?: number;
+  plannerMode?: 'static' | 'forecast';
   executor: (options: { side: Side; data: BattleData; actionable: boolean }) => MacroExecutor;
   labelEvent: (before: PlayerState, after: PlayerState) => ReplayEvent | null;
 }
@@ -49,7 +50,11 @@ export function createReplayReachability(executor: MacroExecutor) {
   let previousBasic = false;
   return {
     counts,
-    inspect(tape: Tape, label: Pick<Sample, 'macro' | 'bucket' | 'dt' | 'reason'>) {
+    inspect(
+      tape: Tape,
+      label: Pick<Sample, 'macro' | 'bucket' | 'dt' | 'reason'>,
+      plans?: MacroMasks['plans'],
+    ) {
       const state = tape.get(0)!.state;
       const ready = executor.needsDecision(state);
       const valid = label.reason === null;
@@ -61,7 +66,8 @@ export function createReplayReachability(executor: MacroExecutor) {
           if (!ready) counts.missedAfterBasic++;
         }
       }
-      if (valid && ready) executor.startMacro(state, label.macro, DELAY_BUCKETS[label.bucket]);
+      if (valid && ready)
+        executor.startMacro(state, label.macro, DELAY_BUCKETS[label.bucket], plans);
       previousBasic = valid && isBasicHold(label.macro);
       for (let i = 0; i < label.dt && executor.status().active; i++) {
         const frame = tape.get(i)!.state;
@@ -255,11 +261,12 @@ function tryCommand(
   due: number,
   bucket: number,
   actionable: boolean,
+  plans?: MacroMasks['plans'],
 ) {
   const start = tape.get(0)!.state;
   const executor = tape.options.executor;
   const probe = executor({ ...tape.options, side, data, actionable });
-  probe.startMacro(start, event.macro!, DELAY_BUCKETS[bucket]);
+  probe.startMacro(start, event.macro!, DELAY_BUCKETS[bucket], plans);
   let exact = true;
   // The reference pass is cheap and rejects timing mismatches before cloning engine states.
   for (let i = 0; i < due; i++) {
@@ -277,7 +284,7 @@ function tryCommand(
   if (exact) return null;
 
   const runner = executor({ ...tape.options, side, data, actionable });
-  runner.startMacro(start, event.macro!, DELAY_BUCKETS[bucket]);
+  runner.startMacro(start, event.macro!, DELAY_BUCKETS[bucket], plans);
   let branch = start,
     before = start;
   for (let i = 0; i < due; i++) {
@@ -304,10 +311,17 @@ function tryCommand(
     : 'branch-event-mismatch';
 }
 
-function tryHold(tape: Tape, side: Side, data: BattleData, macro: number, actionable: boolean) {
+function tryHold(
+  tape: Tape,
+  side: Side,
+  data: BattleData,
+  macro: number,
+  actionable: boolean,
+  plans?: MacroMasks['plans'],
+) {
   const state = tape.get(0)!.state;
   const executor = tape.options.executor({ ...tape.options, side, data, actionable });
-  executor.startMacro(state, macro);
+  executor.startMacro(state, macro, 0, plans);
   let branch = state,
     reason = null;
   // 按可操作时机标注时，遇到新指令、转向或物理状态分歧就截取已匹配前缀；首帧即分歧则保留失败原因。
@@ -374,6 +388,7 @@ function matchDecision(
   actionable: boolean,
 ) {
   const state = tape.get(0)!.state;
+  const plans = tape.options.plannerMode === 'static' ? masks.plans : undefined;
   let first = null,
     due = 0,
     dash = null,
@@ -428,6 +443,7 @@ function matchDecision(
             candidate.due,
             bucket,
             actionable,
+            plans,
           );
           if (!reason) return { macro, bucket, dt: candidate.due, reason: null, command: true };
           if (!commandReason || reason.startsWith('branch')) commandReason = reason;
@@ -439,7 +455,7 @@ function matchDecision(
   let fallback: Sample | undefined, firstHoldFailure;
   for (const macro of holdChoices(state, side, human)) {
     if (macro === null || !masks.macroMask[macro]) continue;
-    const choice = tryHold(tape, side, data, macro, actionable);
+    const choice = tryHold(tape, side, data, macro, actionable, plans);
     fallback ??= { ...choice, macro, bucket: 0, command: false };
     if (!choice.reason) return { ...choice, macro, bucket: 0, command: false };
     firstHoldFailure ??= choice.reason;

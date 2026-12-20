@@ -38,6 +38,8 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
     enc = model.encoder
     cadence = model.basic_hold_cadence
     options = {"basicHoldCadence": cadence} if cadence != 1 else {}
+    if enc.omit_projectile_owner_emb:
+        options["omitProjectileOwnerEmb"] = True
     if model.macro_mode == "generic":
         options["charId"] = model.char_id
         if model.hold_cadence != 4:
@@ -154,6 +156,7 @@ def restore_model(
                 tuple(recipe["blockIds"]),
                 data["hiddenDim"],
                 recipe["recurrentSemantics"],
+                omit_projectile_owner_emb=recipe.get("omitProjectileOwnerEmb", False),
             ),
             critic_mode=critic_mode,
             char_id=recipe.get("charId", 5),

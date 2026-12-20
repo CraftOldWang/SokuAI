@@ -154,6 +154,8 @@ class StateEncoder(nn.Module):
         block_ids: tuple[str, ...],
         hidden_dim: int = 64,
         semantics: RecurrentSemantics | None = None,
+        *,
+        omit_projectile_owner_emb: bool = False,
     ):
         """按布局和嵌入维度确定输入宽度，未指定循环规则时采用工作进程协议的约定。"""
         super().__init__()
@@ -166,7 +168,22 @@ class StateEncoder(nn.Module):
         )
         self.register_buffer("denseMean", torch.zeros(self.layout.dense_dim))
         self.register_buffer("denseStd", torch.ones(self.layout.dense_dim))
-        self.groups = embedding_groups(self.layout)
+        if type(omit_projectile_owner_emb) is not bool or (
+            omit_projectile_owner_emb and "projectiles" not in block_ids
+        ):
+            raise ValueError("Invalid omitProjectileOwnerEmb")
+        self.omit_projectile_owner_emb = omit_projectile_owner_emb
+        # Wire and dataset tokens retain the owner slots even when projection skips them.
+        offsets: list[int] = []
+        groups: list[EmbeddingGroup] = []
+        offset = 0
+        for group in embedding_groups(self.layout):
+            if not (omit_projectile_owner_emb and group.name == "owner_emb"):
+                offsets.append(offset)
+                groups.append(group)
+            offset += group.count
+        self.groups = tuple(groups)
+        self.token_offsets = tuple(offsets)
         self.embeddings = nn.ModuleDict(
             {g.name: nn.Embedding(g.rows, g.width, padding_idx=0) for g in self.groups}
         )
@@ -189,7 +206,15 @@ class StateEncoder(nn.Module):
             or dense.size(1) != self.layout.dense_dim + self.layout.capacity
         ):
             raise ValueError("Invalid training dense shape")
-        std, mean = torch.std_mean(dense[:, : self.layout.dense_dim], dim=0, correction=0)
+        values = dense[:, : self.layout.dense_dim]
+        if dense.dtype == torch.float16 and values.size(1):
+            # Bound the temporary float32 allocation even for multi-million row datasets.
+            width = max(1, 8_388_608 // len(values))
+            chunks = (values[:, i : i + width] for i in range(0, values.size(1), width))
+            stats = [torch.std_mean(chunk.float(), dim=0, correction=0) for chunk in chunks]
+            std, mean = (torch.cat(parts) for parts in zip(*stats))
+        else:
+            std, mean = torch.std_mean(values, dim=0, correction=0)
         if not (mean.isfinite().all() and std.isfinite().all()):
             raise ValueError("Non-finite training data")
         self.denseMean.copy_(mean)
@@ -203,14 +228,14 @@ class StateEncoder(nn.Module):
         """一次投影全部时间步和环境，保留输入的前导维度。"""
         d = self.layout.dense_dim
         # 训练中未出现的角色独热位在验证时可能从 0 变为 1，限幅可避免放大到 1000。
+        if dense.dtype == torch.float16:
+            dense = dense.float()
         normalized = (dense[..., :d] - self.denseMean) / self.denseStd
         parts = [normalized.clamp(-10, 10), dense[..., d:]]
-        start = 0
-        for group in self.groups:
+        for start, group in zip(self.token_offsets, self.groups):
             ids = tokens[..., start : start + group.count]
             ids = ids.masked_fill((ids < 0) | (ids >= group.rows), 0)
             parts.append(self.embeddings[group.name](ids).flatten(-2))
-            start += group.count
         inputs = torch.cat(parts, dim=-1)
         projected: Tensor = self.enc(inputs)
         return projected

@@ -47,13 +47,13 @@ function checkEmbeddings(source: ModelSource, layout: FeatureLayout) {
       group('self_card_emb', tokens / 2, 257, 8);
       group('opp_card_emb', tokens / 2, 257, 8);
     } else if (block.id === 'projectiles') {
-      group('owner_emb', tokens, 3, 8);
+      if (!source.recipe.omitProjectileOwnerEmb) group('owner_emb', tokens, 3, 8);
     } else if (block.id === 'move-timing') {
       group('action_category_emb', 2, 18, 8);
       group('character_action_emb', 2, 40961, 8);
     }
   }
-  if (index !== layout.tokenDim) throw Error('Unknown token block');
+  if (index !== source.recipe.embeddings.length) throw Error('Unknown token block');
 }
 /** 检查指纹、记忆规则和布局后构造可直接推理的后端。 */
 export function decodeMacroModel(source: ModelSource) {
@@ -63,6 +63,7 @@ export function decodeMacroModel(source: ModelSource) {
     throw Error('Unsupported model schema');
   const {
     blockIds,
+    omitProjectileOwnerEmb,
     basicHoldCadence,
     holdCadence,
     layoutFingerprint,
@@ -74,6 +75,11 @@ export function decodeMacroModel(source: ModelSource) {
   if (
     !Array.isArray(blockIds) ||
     !blockIds.length ||
+    (omitProjectileOwnerEmb !== undefined &&
+      (omitProjectileOwnerEmb !== true ||
+        source.schemaVersion !== 2 ||
+        !blockIds.includes('projectiles') ||
+        'owner_emb.weight' in source.weights)) ||
     typeof layoutFingerprint !== 'string' ||
     !Array.isArray(embeddings) ||
     !['generic', 'youmu'].includes(macroMode) ||
@@ -111,6 +117,7 @@ export function decodeMacroModel(source: ModelSource) {
       computeContractFingerprint({
         arch: source.arch,
         hiddenDim: source.hiddenDim,
+        ...(omitProjectileOwnerEmb ? { omitProjectileOwnerEmb } : {}),
         macroMode,
         ...(charId !== undefined ? { charId } : {}),
         ...(holdCadence !== undefined && holdCadence !== 4 ? { holdCadence } : {}),

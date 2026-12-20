@@ -1,4 +1,13 @@
+/// <reference lib="es2025.float16" />
 /** 重放训练录像并导出模型输入、经验证的宏标签、逐列健康统计。 */
+import { planYoumuStaticFromState } from '../../macro/planner/static/youmu.ts';
+import { genericStaticMask } from '../../macro/planner/static/generic.ts';
+type ExportFormat = {
+  legacyV5: boolean;
+  denseDtype: 'f32' | 'f16';
+  planner: 'forecast' | 'static';
+};
+const defaults: ExportFormat = { legacyV5: true, denseDtype: 'f32', planner: 'forecast' };
 import type { PlayerState, Side, BattleState } from '../../battle/types.ts';
 import type { LabelOptions } from '../../macro/replay/labeler.ts';
 import { trainingPath, type ReplayArgs, type Selection } from './replay-io.ts';
@@ -23,9 +32,10 @@ import {
   FeatureWriter,
   rawNonfiniteCount,
 } from '../../features/index.ts';
-import { modelFingerprints } from '../../contracts/index.ts';
+import { modelFingerprints, type MacroMasks } from '../../contracts/index.ts';
 const defaultBlocks = defaultBlockIds.join(',');
-type Column = Int32Array | Float32Array | Int16Array | Uint8Array | Uint16Array | Uint32Array;
+type Column =
+  Float16Array | Int32Array | Float32Array | Int16Array | Uint8Array | Uint16Array | Uint32Array;
 type Columns = Record<string, [new (n: number) => Column, number]>;
 type Options = ReplayArgs & { outDir: string; schema: string; concurrency: number };
 // 链路 2｜从 .rep 重放双方输入，在决策点提取特征、合法掩码和逆推标签。每行对应一个宏步，dt 记录其跨度。
@@ -112,23 +122,30 @@ function columns(
   cards: boolean,
   selfDim: number,
   envDim: number,
+  format: ExportFormat,
 ): Columns {
-  const files: Columns = {
+  const legacy: Columns = {
     'self.f32': [Float32Array, selfDim],
     'env.f32': [Float32Array, envDim],
     'acts.i16': [Int16Array, 2],
+  };
+  const files: Columns = {
+    ...(format.legacyV5 ? legacy : {}),
     'macro_masks.u8': [Uint8Array, MACRO_COUNT],
     'delay_masks.u8': [Uint8Array, MACRO_COUNT],
     'targets.u16': [Uint16Array, 1],
     'flags.u8': [Uint8Array, 1],
     'dt.u16': [Uint16Array, 1],
-    'dense.f32': [Float32Array, obsLayout.denseDim + obsLayout.entityCapacity],
+    ['dense.' + format.denseDtype]: [
+      format.denseDtype === 'f16' ? Float16Array : Float32Array,
+      obsLayout.denseDim + obsLayout.entityCapacity,
+    ],
     'tokens.i32': [Int32Array, obsLayout.tokenDim],
     'round_index.u32': [Uint32Array, 1],
     'frame_index.u32': [Uint32Array, 1],
   };
   // 妖梦 v4/v5 和通用 v3 另写 self_card_ids.bin、opp_card_ids.bin，每侧每行按手牌顺序存五个小端 uint16。
-  if (!cards) return files;
+  if (!cards || !format.legacyV5) return files;
   return {
     ...files,
     'self_card_ids.bin': [Uint16Array, HAND_SLOTS],
@@ -394,6 +411,7 @@ async function worker(
   blocks = defaultBlocks,
   basicHoldCadence: number = BASIC_HOLD_CADENCE,
   holdCadence: number = DEFAULT_HOLD_CADENCE,
+  format: ExportFormat = defaults,
 ) {
   const obsLayout = createLayout(blocks.split(','));
   const genericMode = schema.startsWith('generic-');
@@ -407,9 +425,17 @@ async function worker(
   const hasCardTokens = genericV3 || v4;
   const all = genericMode || v3 || schema === 'all',
     actionable = schema !== 'v1';
-  if (hasCardTokens && endianness() !== 'LE')
-    throw new Error('Macro card export requires little-endian typed arrays');
-  const masksFor = genericMode ? generic.extractMacroMasks : extractMacroMasks;
+  if ((hasCardTokens || format.denseDtype === 'f16') && endianness() !== 'LE')
+    throw new Error('Macro export requires little-endian typed arrays');
+  const masksFor =
+    format.planner === 'static'
+      ? (state: BattleState, side: Side, options: typeof maskOptions) =>
+          genericMode
+            ? genericStaticMask(state, side, data)
+            : planYoumuStaticFromState(state, side, data, options)
+      : genericMode
+        ? generic.extractMacroMasks
+        : extractMacroMasks;
   const featuresFor = genericMode ? generic.extractMacroExtraFeatures : extractMacroExtraFeatures;
   const items: ExportSelection[] = JSON.parse(await readFile(inputPath(manifestPath), 'utf8'));
   const summary = stats(),
@@ -422,11 +448,13 @@ async function worker(
   const selfDim = layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM);
   const obsWriter = new FeatureWriter(obsLayout);
   const dense = new Float32Array(obsLayout.denseDim + obsLayout.entityCapacity);
-  const out = writer(folder, columns(obsLayout, hasCardTokens, selfDim, envDim));
+  const out = writer(folder, columns(obsLayout, hasCardTokens, selfDim, envDim, format));
   const self = new Float32Array(selfDim),
     acts = new Int16Array(2);
   const common = {
     data,
+    plannerMode: format.planner,
+    youmuPlannerMode: format.planner,
     generic: genericMode,
     charId,
     actionable,
@@ -499,7 +527,7 @@ async function worker(
         };
         do {
           if (v3) maskOptions.cancelContactAge = clock(state, side);
-          const masks = masksFor(state, side, maskOptions);
+          const masks: MacroMasks = masksFor(state, side, maskOptions);
           const p = state.players[side];
           const forced =
             actionable &&
@@ -509,30 +537,32 @@ async function worker(
             ? { macro: 0, bucket: 0, command: false, ...forcedSpan(tape, side, hasChoice) }
             : inverse(tape, side, data, masks, actionable);
           const { valid, cancel, multiple, flags, target } = encodeMacroStep(label, masks);
-          reachability?.inspect(tape, label);
+          reachability?.inspect(tape, label, format.planner === 'static' ? masks.plans : undefined);
           const before = rawNonfiniteCount();
-          self.set(extractSelfFeaturesV2(state, side, data));
-          self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
-          const env = macroEnvFeatures(state, side, envDim, data);
-          acts[0] = p.actionId;
-          acts[1] = state.players[1 - side].actionId;
+          const row: (number | Column)[] = [];
+          const oppAction = state.players[1 - side].actionId;
+          if (format.legacyV5) {
+            self.set(extractSelfFeaturesV2(state, side, data));
+            self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
+            acts[0] = p.actionId;
+            acts[1] = oppAction;
+            row.push(self, macroEnvFeatures(state, side, envDim, data), acts);
+          }
           episode.valid += Number(valid);
-          episode.outOfRange += Number(acts[1] < 0 || acts[1] > 1023);
+          episode.outOfRange += Number(oppAction < 0 || oppAction > 1023);
           const obs = obsWriter.write({
             macroMode: genericMode ? 'generic' : 'youmu',
             state,
             side,
             data,
             cancelContactAge: maskOptions.cancelContactAge,
+            youmuPlannerMode: format.planner,
             hitHistory: tape.hitHistory,
           });
           dense.set(obs.dense);
           summary.rawNonfiniteBeforeSanitization += rawNonfiniteCount() - before;
           dense.set(obs.validityMask, obsLayout.denseDim);
-          const row: (number | Column)[] = [
-            self,
-            env,
-            acts,
+          row.push(
             masks.macroMask,
             masks.delayMask,
             target,
@@ -542,8 +572,8 @@ async function worker(
             obs.tokens,
             label.roundIndex,
             label.frameIndex,
-          ];
-          if (hasCardTokens) {
+          );
+          if (format.legacyV5 && hasCardTokens) {
             const { selfCards, oppCards } = extractHandCardTokens(state, side);
             row.push(selfCards, oppCards);
           }
@@ -657,6 +687,7 @@ function startWorker(
   blocks: string,
   basicHoldCadence: number,
   holdCadence: number,
+  format: ExportFormat,
 ) {
   return new Promise<void>((resolveWorker, reject) => {
     const processWorker = spawn(
@@ -671,6 +702,7 @@ function startWorker(
         blocks,
         String(basicHoldCadence),
         String(holdCadence),
+        JSON.stringify(format),
       ],
       { stdio: 'inherit', windowsHide: true },
     );
@@ -738,9 +770,26 @@ async function renameWithRetry(source: string, target: string) {
 }
 
 /** 每个文件原子替换，最后发布元数据。用硬链接保留旧文件以便替换失败时回滚。 */
-export async function publishDataset(staged: string, out: string, columns: string[]) {
+export async function publishDataset(
+  staged: string,
+  out: string,
+  columns: string[],
+  obsolete: string[] = [],
+) {
   const replaced: { target: string; previous?: string }[] = [];
   try {
+    // Move retired columns into staging so a failed format switch can restore them.
+    for (const name of obsolete) {
+      const target = resolve(out, name);
+      const previous = resolve(staged, name + '.previous');
+      try {
+        if (!(await lstat(target)).isFile()) throw Error('Expected dataset column ' + name);
+        await renameWithRetry(target, previous);
+        replaced.push({ target, previous });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
     for (const name of [...columns, 'health.json', 'meta.json']) {
       const target = resolve(out, name);
       const backup = resolve(staged, name + '.previous');
@@ -773,7 +822,22 @@ export async function main(argv: string[]) {
       argv[5],
       Number(argv[6] ?? BASIC_HOLD_CADENCE),
       Number(argv[7] ?? DEFAULT_HOLD_CADENCE),
+      argv[8] ? JSON.parse(argv[8]) : defaults,
     );
+  const format = { ...defaults, legacyV5: !argv.includes('--skip-legacy-v5') };
+  argv = argv.filter((v) => v !== '--skip-legacy-v5');
+  const dtype = argv.indexOf('--dense-dtype');
+  if (dtype >= 0) {
+    const value = argv.splice(dtype, 2)[1];
+    if (value !== 'f32' && value !== 'f16') throw Error('Invalid --dense-dtype');
+    format.denseDtype = value;
+  }
+  const planner = argv.indexOf('--planner');
+  if (planner >= 0) {
+    const value = argv.splice(planner, 2)[1];
+    if (value !== 'forecast' && value !== 'static') throw Error('Invalid --planner');
+    format.planner = value;
+  }
   const resumable = argv.includes('--resume-shards');
   argv = argv.filter((v) => v !== '--resume-shards');
   const cadenceArg = argv.indexOf('--basic-hold-cadence');
@@ -963,7 +1027,7 @@ export async function main(argv: string[]) {
   const hasCardTokens = v4 || genericV3;
   const selfDim = layout?.selfDim ?? (genericV3 ? GENERIC_MACRO_V3_SELF_DIM : SELF_DIM);
   const envDim = layout?.envDim ?? (all ? GENERIC_MACRO_ENV_DIM : ENV_DIM_V2);
-  const files = columns(obsLayout, hasCardTokens, selfDim, envDim);
+  const files = columns(obsLayout, hasCardTokens, selfDim, envDim, format);
   const names = Object.keys(files);
   const workerSchema = genericMode
     ? `${genericV3 ? 'generic-v3:' : 'generic-'}${args.targetChar}`
@@ -986,14 +1050,14 @@ export async function main(argv: string[]) {
     // 已验证清单按连续区间切片，按分片序号合并，保证任意 worker 数与串行导出的行序一致。
     // 续传固定每片 10 个视角，普通未验证导出沿用轮转分组。
     const groups: ExportSelection[][] = [];
-    const size = resumable ? 10 : Math.ceil(selected.length / count);
+    const shardSize = 10;
     let perspective = 0;
     selected.forEach((entry, i) => {
       for (const side of perspectives([entry], args.playerFilter)) {
         const index = resumable
-          ? Math.floor(perspective++ / size)
+          ? Math.floor(perspective++ / shardSize)
           : args.verifiedManifest
-            ? Math.floor(i / size)
+            ? Math.floor((i * count) / selected.length)
             : i % count;
         (groups[index] ??= []).push({ ...side, reachabilitySample: i % sampleStride === 0 });
       }
@@ -1005,6 +1069,7 @@ export async function main(argv: string[]) {
         .update(
           JSON.stringify([
             EXPORTER_SEMANTICS_VERSION,
+            format,
             holdCadence,
             args.verifiedManifest,
             workerSchema,
@@ -1040,6 +1105,7 @@ export async function main(argv: string[]) {
         blocks,
         basicHoldCadence,
         holdCadence,
+        format,
       );
       if (!resumable) return folder;
       await writeFile(manifest, await shardManifest(folder, key, files));
@@ -1091,6 +1157,8 @@ export async function main(argv: string[]) {
           ? 'youmu-allchar-macro-v2'
           : `youmu-mirror-macro-${args.schema}`;
     const meta = {
+      ...format,
+      denseFile: 'dense.' + format.denseDtype,
       blockIds: obsLayout.blockIds,
       macroMode: genericMode ? 'generic' : 'youmu',
       actionsFingerprint: modelFingerprints().actionsFingerprint,
@@ -1111,7 +1179,7 @@ export async function main(argv: string[]) {
       delayBuckets: DELAY_BUCKETS,
       holdCadence,
       exporterSemanticsVersion: EXPORTER_SEMANTICS_VERSION,
-      ...(args.verifiedManifest
+      ...(args.verifiedManifest || format.denseDtype === 'f16'
         ? {
             columnSha256: Object.fromEntries(
               await Promise.all(
@@ -1166,10 +1234,7 @@ export async function main(argv: string[]) {
       obsLayout,
       total.steps,
       total.reachability,
-      {
-        self: meta.selfDim,
-        env: meta.envDim,
-      },
+      format.legacyV5 ? { self: meta.selfDim, env: meta.envDim } : undefined,
       total.rawNonfiniteBeforeSanitization,
       new Set(episodes.map((ep) => ep.oppChar)),
       {
@@ -1177,6 +1242,7 @@ export async function main(argv: string[]) {
         selectionManifestSha256: args.verifiedManifest,
         totalReplays: selected.length,
       },
+      format.denseDtype,
     );
     // 首次导出保留失败样本供排查，已有数据集则保留原版本。
     if (!health.passed) {
@@ -1186,7 +1252,11 @@ export async function main(argv: string[]) {
       });
       if (existing) throw Error('Dataset health gate #1 failed. Previous dataset retained.');
     }
-    await publishDataset(merged, outDir, names);
+    const obsolete = [
+      ...Object.keys(columns(obsLayout, true, selfDim, envDim, defaults)),
+      'dense.f16',
+    ].filter((name) => !(name in files));
+    await publishDataset(merged, outDir, names, obsolete);
     if (!health.passed) throw Error('Dataset health gate #1 failed. Inspect health.json');
     console.log('Dataset health passed (health.json)');
     console.log(

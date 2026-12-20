@@ -35,6 +35,7 @@ export type Tensor = number[] | number[][] | Float32Array;
 /** 随模型保存的输入顺序、嵌入表、宏模式和记忆规则。 */
 export interface MacroRecipe {
   blockIds: readonly string[];
+  omitProjectileOwnerEmb?: boolean;
   layoutFingerprint: string;
   macroMode: 'generic' | 'youmu';
   charId?: number;
@@ -122,10 +123,16 @@ export class JsMacroBackend implements InferenceBackend {
     };
     if (!Number.isSafeInteger(h) || h < 1) throw Error('Invalid GRU hidden size');
     const { denseDim: d, entityCapacity: capacity, tokenDim } = layout;
-    if (recipe.embeddings.length !== tokenDim) throw Error('Token embedding layout mismatch');
+    const tokenIndices = layout.entries.flatMap(({ block, tokens, tokenOffset }) =>
+      recipe.omitProjectileOwnerEmb && block.id === 'projectiles'
+        ? []
+        : Array.from({ length: tokens }, (_, i) => tokenOffset + i),
+    );
+    if (recipe.embeddings.length !== tokenIndices.length)
+      throw Error('Token embedding layout mismatch');
     // Keep one packed array per table, including the 40,961 character/action rows.
     const tables = new Map<string, ReturnType<typeof embeddingTable>>();
-    const embeddings = recipe.embeddings.map(({ table, vocab }) => {
+    const embeddings = recipe.embeddings.map(({ table, vocab }, i) => {
       if (!tables.has(table)) tables.set(table, embeddingTable(w[table], table));
       const packed = tables.get(table)!;
       if (
@@ -133,7 +140,7 @@ export class JsMacroBackend implements InferenceBackend {
         Object.values(vocab).some((id) => !Number.isInteger(id) || id < 0 || id >= packed.count)
       )
         throw Error('Invalid embedding vocabulary');
-      return { ...packed, vocab };
+      return { ...packed, vocab, token: tokenIndices[i] };
     });
     // 新格式必须显式携带训练分区统计量，实体槽有效位保持原始布尔值。
     const normalized = model.schemaVersion === 2;
@@ -202,9 +209,8 @@ export class JsMacroBackend implements InferenceBackend {
       }
       input.set(validityMask, d);
       let offset = d + capacity;
-      for (let i = 0; i < tokenDim; i++) {
-        const { values, count, width, vocab } = embeddings[i];
-        const id = vocab ? (vocab[tokens[i]] ?? 0) : tokens[i];
+      for (const { values, count, width, vocab, token } of embeddings) {
+        const id = vocab ? (vocab[tokens[token]] ?? 0) : tokens[token];
         const start = id >= 0 && id < count ? id * width : 0;
         for (let column = 0; column < width; column++) input[offset++] = values[start + column];
       }

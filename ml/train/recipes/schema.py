@@ -113,6 +113,7 @@ class Recipe:
     macroMode: Literal["youmu", "generic"] = "youmu"
     leagueMembers: dict[str, LeagueMember] | None = None
     pfsp: bool = False
+    omitProjectileOwnerEmb: bool = False
     bcStatefulWindows: bool = False
     bcRepeatWeight: float = 1.0
 
@@ -224,6 +225,10 @@ def parse_recipe(data: object) -> Recipe:
     if any(not name.endswith(".json") for name in data["frozenOpponents"]):
         raise ValueError("Expected .json frozen opponents")
     create_layout(tuple(data["blockIds"]))
+    if type(data["omitProjectileOwnerEmb"]) is not bool or (
+        data["omitProjectileOwnerEmb"] and "projectiles" not in data["blockIds"]
+    ):
+        raise ValueError("Invalid omitProjectileOwnerEmb")
     if set(data["rewardTerms"]) - TERMS or (data["algorithm"] != "bc" and not data["rewardTerms"]):
         raise ValueError("Invalid reward terms")
     semantics = data["recurrentSemantics"]

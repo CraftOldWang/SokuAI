@@ -117,6 +117,7 @@ test('dataset replacement retries busy files and rolls back permanent errors', a
   t.after(() => rm(root, { recursive: true, force: true }));
   const stage = await mkdtemp(join(root, 'stage-'));
   const names = ['dense.f32', 'health.json', 'meta.json'];
+  await writeFile(join(root, 'dense.f16'), 'retired');
   for (const name of names) {
     await writeFile(join(root, name), 'old');
     await writeFile(join(stage, name), 'new');
@@ -125,6 +126,7 @@ test('dataset replacement retries busy files and rolls back permanent errors', a
   const failures = ['EPERM', 'EACCES', 'EBUSY'];
   let attempts = 0;
   t.mock.method(fs, 'rename', async (source: string, target: string) => {
+    if (source === join(root, 'dense.f16')) return rename(source, target);
     const code = failures.shift();
     if (code) {
       assert.equal(await readFile(target, 'utf8'), 'old');
@@ -136,7 +138,8 @@ test('dataset replacement retries busy files and rolls back permanent errors', a
     }
     return rename(source, target);
   });
-  await assert.rejects(publishDataset(stage, root, ['dense.f32']), /busy/);
+  await assert.rejects(publishDataset(stage, root, ['dense.f32'], ['dense.f16']), /busy/);
+  assert.equal(await readFile(join(root, 'dense.f16'), 'utf8'), 'retired');
   assert.equal(attempts, 6);
   assert.equal(failures.length, 0);
   for (const name of names) assert.equal(await readFile(join(root, name), 'utf8'), 'old');

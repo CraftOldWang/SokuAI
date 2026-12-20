@@ -344,7 +344,17 @@ class BCDataset:
             if episode["start"] > 0:
                 repeat[episode["start"] - 1] = False
         weight[1:][repeat] *= repeat_weight
-        dense = column("dense.f32", torch.float32, layout.dense_dim + layout.capacity)
+        dtype = meta.get("denseDtype", "f32")
+        name = meta.get("denseFile", "dense.f32")
+        if dtype not in ("f32", "f16") or name != f"dense.{dtype}":
+            raise ValueError("Invalid BC dense format")
+        if dtype == "f16" and hashes is None:
+            raise ValueError("Missing BC dense checksum")
+        dense = column(
+            name,
+            torch.float16 if dtype == "f16" else torch.float32,
+            layout.dense_dim + layout.capacity,
+        )
         tokens = column("tokens.i32", torch.int32, layout.token_dim)
         if requested != layout:
             offsets: dict[str, tuple[list[int], list[int], list[int]]] = {}

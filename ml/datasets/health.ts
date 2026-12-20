@@ -106,11 +106,12 @@ async function scanFile(
   width: number,
   rows: number,
   visit: (view: DataView, length: number) => void,
+  elementBytes = 4,
 ) {
   if (!width) return;
   const handle = await open(file, 'r');
   try {
-    const rowBytes = width * 4;
+    const rowBytes = width * elementBytes;
     const { size } = await handle.stat();
     if (size !== rows * rowBytes) throw Error(`Unexpected size of ${file}`);
     const bytes = Buffer.allocUnsafe(rowBytes * 1024);
@@ -131,7 +132,13 @@ async function scanFile(
   }
 }
 
-async function scanDense(file: string, width: number, rows: number, names: string[] = []) {
+async function scanDense(
+  file: string,
+  width: number,
+  rows: number,
+  names: string[] = [],
+  elementBytes = 4,
+) {
   const stats = names.map((name) => ({
     name,
     min: Infinity,
@@ -143,26 +150,32 @@ async function scanDense(file: string, width: number, rows: number, names: strin
   }));
   let nonfinite = 0;
   let maxAbs = 0;
-  await scanFile(file, width, rows, (view, length) => {
-    for (let i = 0; i < length;) {
-      for (let j = 0; j < width; j++, i += 4) {
-        const x = view.getFloat32(i, true);
-        if (!Number.isFinite(x)) {
-          nonfinite++;
-          continue;
+  await scanFile(
+    file,
+    width,
+    rows,
+    (view, length) => {
+      for (let i = 0; i < length;) {
+        for (let j = 0; j < width; j++, i += elementBytes) {
+          const x = elementBytes === 2 ? view.getFloat16(i, true) : view.getFloat32(i, true);
+          if (!Number.isFinite(x)) {
+            nonfinite++;
+            continue;
+          }
+          maxAbs = Math.max(maxAbs, Math.abs(x));
+          const column = stats[j];
+          if (!column) continue;
+          column.min = Math.min(column.min, x);
+          column.max = Math.max(column.max, x);
+          column.nonzero_count += Number(x !== 0);
+          const delta = x - column.mean;
+          column.mean += delta / ++column.count;
+          column.m2 += delta * (x - column.mean);
         }
-        maxAbs = Math.max(maxAbs, Math.abs(x));
-        const column = stats[j];
-        if (!column) continue;
-        column.min = Math.min(column.min, x);
-        column.max = Math.max(column.max, x);
-        column.nonzero_count += Number(x !== 0);
-        const delta = x - column.mean;
-        column.mean += delta / ++column.count;
-        column.m2 += delta * (x - column.mean);
       }
-    }
-  });
+    },
+    elementBytes,
+  );
   const columns = stats.map(({ name, min, max, count, mean, m2, nonzero_count }) => ({
     name,
     min: count ? min : null,
@@ -239,9 +252,16 @@ export async function writeDatasetHealth(
   rawNonfiniteBeforeSanitization = 0,
   opponents?: ReadonlySet<number>,
   corpus?: Corpus,
+  denseDtype: 'f32' | 'f16' = 'f32',
 ) {
   const { names, vocab } = describeLayout(layout);
-  const observations = await scanDense(resolve(folder, 'dense.f32'), names.length, rows, names);
+  const observations = await scanDense(
+    resolve(folder, 'dense.' + denseDtype),
+    names.length,
+    rows,
+    names,
+    denseDtype === 'f16' ? 2 : 4,
+  );
   const invalidTokens = await countInvalidTokens(resolve(folder, 'tokens.i32'), vocab, rows);
   const legacy = legacyWidths
     ? await Promise.all([

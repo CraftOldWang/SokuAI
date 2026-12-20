@@ -177,7 +177,12 @@ class TrainingRun:
         self.device = resolve_device(recipe)
         torch.manual_seed(recipe.seed)
         self.model = model or Policy(
-            StateEncoder(recipe.blockIds, recipe.hiddenDim, recipe.recurrentSemantics),
+            StateEncoder(
+                recipe.blockIds,
+                recipe.hiddenDim,
+                recipe.recurrentSemantics,
+                omit_projectile_owner_emb=recipe.omitProjectileOwnerEmb,
+            ),
             critic_mode=recipe.criticMode,
             char_id=recipe.charId,
             macro_mode=recipe.macroMode,
@@ -185,6 +190,7 @@ class TrainingRun:
         enc = self.model.encoder
         if (
             (model is not None and enc.layout != create_layout(recipe.blockIds))
+            or enc.omit_projectile_owner_emb != recipe.omitProjectileOwnerEmb
             or enc.semantics != recipe.recurrentSemantics
             or enc.hidden_dim != recipe.hiddenDim
             or self.model.critic_mode != recipe.criticMode
