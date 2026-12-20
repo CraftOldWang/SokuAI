@@ -91,7 +91,7 @@ function predictedTicks(
     else if (age !== null) age++;
     if (age !== null) ticks[age] = state.frame + 1;
   };
-  for (let i = 0; i < 100 && ticks.length < 15 && state.matchState === fighting; i++) {
+  for (let i = 0; i < 100 && ticks.length < buckets.length && state.matchState === fighting; i++) {
     const d = state.players[1 - s.side],
       y = state.players[s.side];
     step(s.side, 0, hold(d, y, low));

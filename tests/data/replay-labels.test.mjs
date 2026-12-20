@@ -83,7 +83,7 @@ test('verified attacks after each basic hold are reachable at the replay boundar
 
 {
   test('a delayed guard escape sets the BC cancel flag even on an invalid WAIT row', () => {
-    const delayMask = new Uint8Array(55);
+    const delayMask = new Uint16Array(55);
     delayMask[0] = 1;
     delayMask[8] = 4;
     const masks = { delayMask, isCancelContext: true };
@@ -323,19 +323,19 @@ test('verified attacks after each basic hold are reachable at the replay boundar
       [MACRO_COUNT, GENERIC_MACRO_V3_SELF_DIM, GENERIC_MACRO_ENV_DIM],
       [55, 115, 91],
     );
-    assert.deepEqual([...masks.delayMask.slice(8, 11)], [16, 16, 16]);
+    assert.deepEqual([...masks.delayMask.slice(8, 11)], [512, 512, 512]);
     assert.equal(masks.isCancelContext, true);
     for (const [i, word] of [129, 137, 133].entries()) {
       const macro = 8 + i,
         action = 208 + i,
-        bucket = 4;
+        bucket = 9;
       let reference = block,
         dt = 1;
       while (step(reference, options, word).players[0].actionId !== action && dt < 35) {
         reference = step(reference, options, 4);
         dt++;
       }
-      assert.ok(dt > DELAY_BUCKETS[bucket] + block.players[0].hitstop + 1 && dt < 35);
+      assert.ok(dt === DELAY_BUCKETS[bucket] + block.players[0].hitstop + 1 && dt < 35);
       const result = execute(block, options, macro, bucket);
       assert.equal(result.state.players[0].actionId, action);
       assert.deepEqual(result.words, [...Array(dt - 1).fill(4), word]);

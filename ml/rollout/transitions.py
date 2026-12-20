@@ -23,7 +23,7 @@ class BufferField[T: (int, float)](Sequence[T]):
 
     __slots__ = ("values",)
 
-    def __init__(self, values: NDArray[np.float32 | np.int32 | np.uint8]):
+    def __init__(self, values: NDArray[np.float32 | np.int32 | np.uint8 | np.uint16]):
         values.flags.writeable = False
         self.values = values
 

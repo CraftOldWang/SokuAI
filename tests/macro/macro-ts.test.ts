@@ -27,7 +27,7 @@ test('action contract fixes names, outcome codes, cadences and delays', () => {
   assert.deepEqual(MACRO_NAMES, c.macroNames);
   assert.deepEqual(MACRO_OUTCOME, c.outcomeCodes);
   assert.deepEqual(DELAY_BUCKETS, c.delayBuckets);
-  assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 4, 8, 14]);
+  assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
   assert.equal(DEFAULT_HOLD_CADENCE, c.defaultHoldCadence);
   assert.equal(CARD_ONLY_CADENCE, c.cardOnlyCadence);
 });

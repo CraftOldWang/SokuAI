@@ -35,6 +35,7 @@ interface BCMeta {
   actionsFingerprint?: string;
   actionFingerprint?: string;
   macroCount: number;
+  delayBuckets: number[];
   totalMacroSteps: number;
   selectionManifestSha256?: string;
   episodes: Episode[];
@@ -68,6 +69,9 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
     meta.layoutFingerprint !== layout.fingerprint ||
     (meta.actionsFingerprint ?? meta.actionFingerprint) !== actionFingerprint ||
     (meta.actionFingerprint !== undefined && meta.actionFingerprint !== actionFingerprint) ||
+    !Array.isArray(meta.delayBuckets) ||
+    meta.delayBuckets.length !== delayCount ||
+    actions.delayBuckets.some((frame, i) => meta.delayBuckets[i] !== frame) ||
     meta.macroCount !== macroCount
   )
     throw Error('Incompatible Youmu BC layout or actions fingerprint');
@@ -196,10 +200,7 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
     existsSync(file('macro_masks.u8')) ? 'macro_masks.u8' : 'macro_mask.u8',
     macroCount,
   );
-  const delayMasks = column(
-    existsSync(file('delay_masks.u8')) ? 'delay_masks.u8' : 'delay_mask.u8',
-    macroCount,
-  );
+  const delayMasks = column('delay_masks.u16', 2 * macroCount);
   const packed = existsSync(file('targets.u16')) ? column('targets.u16', 2) : null;
   const macro = packed ? null : column('macro.u8', 1),
     delay = packed ? null : column('delay.u8', 1);
@@ -242,7 +243,10 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
         d = targets ? targets[2 * i + 1] : delays![i];
       const pos = i * macroCount;
       const legal =
-        m < macroCount && d < delayCount && mask[pos + m] > 0 && !!(bits[pos + m] & (1 << d));
+        m < macroCount &&
+        d < delayCount &&
+        mask[pos + m] > 0 &&
+        !!(bits.readUInt16LE(2 * (pos + m)) & (1 << d));
       const isCancel = status ? (status[i] >> 1) & 1 : cancels![i];
       if (isCancel > 1) throw Error('Invalid BC cancellation flag');
       decisions.push({
@@ -266,7 +270,7 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
         'dense.f32': row,
         'tokens.i32': ids.subarray(i * layout.tokenDim * 4, (i + 1) * layout.tokenDim * 4),
         'macro_masks.u8': mask.subarray(i * macroCount, (i + 1) * macroCount),
-        'delay_masks.u8': bits.subarray(i * macroCount, (i + 1) * macroCount),
+        'delay_masks.u16': bits.subarray(2 * i * macroCount, 2 * (i + 1) * macroCount),
       };
     }
     const endFrame = ep.frames === undefined ? previous : positions.readUInt32LE(0) + ep.frames - 1;

@@ -64,6 +64,7 @@ def test_windows_join_only_contiguous_rounds_of_one_player(tmp_path: Path):
         **fingerprints(),
         "macroMode": "youmu",
         "macroCount": 55,
+        "delayBuckets": list(range(16)),
         "layoutFingerprint": layout.fingerprint,
         "blockIds": list(layout.block_ids),
         "totalMacroSteps": n,
@@ -75,7 +76,7 @@ def test_windows_join_only_contiguous_rounds_of_one_player(tmp_path: Path):
         ("dense.f32", "f4", 29),
         ("tokens.i32", "i4", 2),
         ("macro_masks.u8", "u1", 55),
-        ("delay_masks.u8", "u1", 55),
+        ("delay_masks.u16", "<u2", 55),
         ("flags.u8", "u1", 1),
     ]:
         np.ones((n, size), dtype=dtype).tofile(tmp_path / name)

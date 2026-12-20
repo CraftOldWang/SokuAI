@@ -116,7 +116,7 @@ class BinaryTransport:
         return read_exact(self.reader, size)
 
 
-DECISION_EXTRA = 2 * MACROS + 2
+DECISION_EXTRA = 3 * MACROS + 2
 SUMMARY = Struct("<fIIIffffffIff")
 UINT32 = Struct("<I")
 RESULT = Struct("<fIf")
@@ -241,9 +241,9 @@ class Decoder:
             raise ValueError("Unexpected worker route")
         obs = self.observation()
         masks = np.frombuffer(self.take(MACROS), dtype=np.uint8)
-        delays = np.frombuffer(self.take(MACROS), dtype=np.uint8)
+        delays = np.frombuffer(self.take(2 * MACROS), dtype="<u2")
         forced, reset = self.boolean(), self.boolean()
-        if masks.max() != 1 or delays.max() >= 1 << DELAYS or (masks & (delays == 0)).any():
+        if masks.max() != 1 or (masks & (delays == 0)).any():
             raise ValueError("Invalid action mask")
         return Observation(
             obs.dense,
@@ -265,7 +265,7 @@ def _fixed_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition] | None:
     fields = reader.fields
     count = len(ids)
     mask_start = UINT32.size + fields.size
-    trailer_start = mask_start + 2 * MACROS
+    trailer_start = mask_start + 3 * MACROS
     stride = trailer_start + _STEP_TRAILER.size
     if not count or len(reader.data) - reader.offset != count * stride:
         return None
@@ -287,13 +287,12 @@ def _fixed_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition] | None:
     dense = words[:, fields.dense].view(np.dtype("<f4")).copy(order="C")
     validity = records[:, UINT32.size :][:, fields.validity].copy(order="C")
     masks = records[:, mask_start : mask_start + MACROS]
-    delays = records[:, mask_start + MACROS : trailer_start]
+    delays = records[:, mask_start + MACROS : trailer_start].view("<u2")
     if (
         (validity > 1).any()
         or not np.isfinite(dense).all()
         or (records[:, trailer_start : trailer_start + 2] > 1).any()
         or (masks.max(axis=1) != 1).any()
-        or delays.max() >= 1 << DELAYS
         or (masks & (delays == 0)).any()
     ):
         return None

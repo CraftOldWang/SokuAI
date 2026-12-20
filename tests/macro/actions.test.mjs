@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 // 验证宏动作能按指令执行，并在实战回放中逐帧核对可选动作、取消时机和输入。
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
@@ -257,14 +258,14 @@ import {
   test('IDs, mask buffers and finite features are stable and the mask leaves the engine state intact', () => {
     assert.equal(MACRO_NAMES.length, MACRO_COUNT);
     assert.equal(new Set(MACRO_NAMES).size, MACRO_COUNT);
-    assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 4, 8, 14]);
+    assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     assert.equal(DEFAULT_HOLD_CADENCE, 4);
     assert.deepEqual(
       base.players.map((p) => p.deck.length),
       [20, 20],
     );
     const macroMask = new Uint8Array(55),
-      delayMask = new Uint8Array(55);
+      delayMask = new Uint16Array(55);
     const state = fixture();
     const before = copy(state);
     const actual = extractMacroMasks(state, 0, { data, macroMask, delayMask });
@@ -502,7 +503,7 @@ import {
     assert.ok(stopped.players[0].hitstop > 0);
     assert.equal(masks(stopped).isCancelContext, true);
     assert.equal(
-      masks(stopped).delayMask[28] & (1 << 5),
+      masks(stopped).delayMask[28] & (1 << 14),
       0,
       '14 active frames exceeds the dial A window',
     );
@@ -689,7 +690,7 @@ import {
     const options = {
       data,
       macroMask: new Uint8Array(MACRO_COUNT),
-      delayMask: new Uint8Array(MACRO_COUNT),
+      delayMask: new Uint16Array(MACRO_COUNT),
     };
     let seed = 123;
     function pick(n) {
@@ -902,7 +903,7 @@ import {
     p.collisionType = 2;
     const masks = extractMacroMasks(state, 0, opts);
     assert.equal(masks.macroMask[38], 1);
-    assert.equal(masks.delayMask[38], 0b011000);
+    assert.equal(masks.delayMask[38], 0x0ff0);
     const executor = createMacroExecutor({ side: 0, ...opts });
     assert.throws(() => executor.startMacro(state, 38, 2), /Illegal macro/);
     executor.startMacro(state, 38, 4);
@@ -1009,7 +1010,7 @@ import {
         air = fixture(9, true);
       const table = genericMoveTable(seed, 0, options);
       assert.equal(MACRO_NAMES.length, 55);
-      assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 4, 8, 14]);
+      assert.deepEqual(DELAY_BUCKETS, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
       for (const [i, s] of [ground, air].entries()) {
         const normals = i
           ? [
@@ -1203,7 +1204,7 @@ import {
     const path = 'models/sakuya_ppo_macro_v3_4_normal_final.json';
     const { loadModel, createAgent, makeRng } = await import('../../agents/neural/policy.ts');
     const { singleStep } = await import('../helpers/worker-step.ts');
-    const policy = await loadModel(path);
+    const policy = await loadModel(migratedActor(path));
     assert.equal(policy.charId, 2);
     const data = await loadMatchData(6, 2);
     const rival = createAgent(policy, { side: 1, data, rng: makeRng(7) });
@@ -1222,14 +1223,14 @@ import {
     assert.ok(result.truncated);
   });
 
-  test('the six delays cancel a live Sakuya 5B on the selected active tick', async () => {
+  test('all sixteen delays cancel a live Sakuya 5B on the selected active tick', async () => {
     const data = await loadMatchData(2, 2),
       options = { data, charId: 2, side: 0 };
     let base = startMatch(data, 2, 7, 14, 2);
     base = advance(base, 32, 0, data, {});
     for (let i = 0; i < 26; i++) base = advance(base, 0, 0, data, {});
     assert.equal(base.players[0].actionId, 400);
-    assert.equal(extractMacroMasks(base, 0, options).delayMask[8], 63);
+    assert.equal(extractMacroMasks(base, 0, options).delayMask[8], 65535);
     for (const delay of DELAY_BUCKETS) {
       let state = base;
       const executor = createMacroExecutor(options);

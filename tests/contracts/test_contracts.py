@@ -87,7 +87,7 @@ def test_loads_all_three_contracts() -> None:
     observation = load_observation_contract()
     protocol = load_worker_protocol_contract()
     assert actions.schemaVersion == observation.schemaVersion == 1
-    assert protocol.schemaVersion == 7
+    assert protocol.schemaVersion == 8
     assert protocol.recurrentSemantics["resetOnRound"] is True
     assert (
         protocol.packets["step"]["fields"][-1]["encoding"]
@@ -122,7 +122,7 @@ def test_loads_all_three_contracts() -> None:
         "roundReset",
     ]
     assert len(set(actions.macroNames)) == len(actions.macroNames) == 55
-    assert actions.delayBuckets == (0, 1, 2, 4, 8, 14)
+    assert actions.delayBuckets == tuple(range(16))
     assert actions.outcomeCodes == {
         "forced": 0,
         "completed": 1,

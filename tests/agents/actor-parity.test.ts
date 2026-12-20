@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 /** 验证 Python 训练模型在原生 Node 推理后端中的数值和采样行为。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -204,9 +205,9 @@ const actorArtifacts = [
 
 for (const [file, blocks] of actorArtifacts) {
   test(`loads the real ${blocks}-block actor ${file}`, { skip: !existsSync(file) }, async () => {
-    const actor: ModelSource = JSON.parse(await readFile(file, 'utf8'));
+    const actor: ModelSource = JSON.parse(await readFile(migratedActor(file), 'utf8'));
     assert.equal(decodeMacroModel(actor).options.layout?.blockIds.length, blocks);
-    await buildFrozenOpponent(file);
+    await buildFrozenOpponent(migratedActor(file));
   });
 }
 
@@ -231,7 +232,7 @@ for (const file of [
     `legacy frozen opponent steps a live match from ${file}`,
     { skip: !existsSync(file) },
     async () => {
-      const { opponent, charId } = await buildFrozenOpponent(file);
+      const { opponent, charId } = await buildFrozenOpponent(migratedActor(file));
       assert.equal(charId, 5);
       const data = await loadMatchData();
       const runtime = new LocalSimulatorRuntime(startMatch(data), data);
@@ -254,7 +255,7 @@ test('loads v5.3 and all five v3.4 frozen opponents', async () => {
     ['yuyuko_ppo_macro_v3_4_normal_final', 7],
   ] as const;
   for (const [name, id] of models) {
-    const { charId } = await buildFrozenOpponent(`models/${name}.json`);
+    const { charId } = await buildFrozenOpponent(migratedActor(`models/${name}.json`));
     assert.equal(charId, id, name);
   }
 });
@@ -268,7 +269,25 @@ test(
     skip: !existsSync(join(p7, 'actor.json')) || !existsSync(join(p7, 'reference.json')),
   },
   async (t) => {
-    await assertActorParity(p7, t);
+    const folder = await mkdtemp(join(tmpdir(), 'p7-delay16-'));
+    t.after(() => rm(folder, { recursive: true, force: true }));
+    const frames = [0, 1, 2, 4, 8, 14];
+    const rows = JSON.parse(await readFile(join(p7, 'reference.json'), 'utf8'));
+    for (const row of rows) {
+      const delay = Array(16).fill(-10000);
+      let bits = 0;
+      frames.forEach((frame, i) => {
+        delay[frame] = row.delay[i];
+        if (row.bits & (1 << i)) bits |= 1 << frame;
+      });
+      Object.assign(row, { delay, bits, bucket: frames[row.bucket] });
+    }
+    await writeFile(join(folder, 'reference.json'), JSON.stringify(rows));
+    await writeFile(
+      join(folder, 'actor.json'),
+      await readFile(migratedActor(join(p7, 'actor.json'))),
+    );
+    await assertActorParity(folder, t);
   },
 );
 
@@ -283,7 +302,7 @@ test('神经对手按温度抽样，温度零时选择掩码内最高分', async
       backend: {
         reset() {},
         infer() {
-          return { macroLogits: new Float32Array(55), delayLogits: new Float32Array(6) };
+          return { macroLogits: new Float32Array(55), delayLogits: new Float32Array(16) };
         },
       },
       options: { rng: () => 0.99, onDecision: (_, a) => actions.push(a.macroId) },

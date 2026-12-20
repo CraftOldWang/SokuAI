@@ -44,7 +44,7 @@ export interface GenericOptions {
   data: BattleData;
   charId?: number;
   macroMask?: Uint8Array;
-  delayMask?: Uint8Array;
+  delayMask?: Uint16Array;
 }
 type Table = Map<number, Set<number>>;
 type Words = readonly number[];
@@ -70,7 +70,7 @@ export type Command = Exclude<MacroPlan, { hold: true }>;
 type Plan = { bits: number; row: (MacroPlan | undefined)[]; cancel: boolean };
 type AllPlans = {
   rows: (Plan['row'] | undefined)[];
-  bits: Uint8Array;
+  bits: Uint16Array;
   count: number;
   cancel: boolean;
 };
@@ -612,8 +612,7 @@ export function createLazyPlanSession(
     const attack = inRange(m, 28, 50);
     const escape = inRange(m, 21, 24);
     const highJump = inRange(m, 8, 10);
-    const guardJump = blocking && highJump;
-    const guardEscape = guardJump || escape;
+    const guardEscape = (blocking && highJump) || escape;
     const card = m === 51 || m === 54;
     const top = p.hand.cards[0]?.id;
     if (
@@ -644,7 +643,6 @@ export function createLazyPlanSession(
       card,
       escape,
       highJump,
-      guardJump,
       guardEscape,
       delayedCancel,
     };
@@ -662,8 +660,7 @@ export function createLazyPlanSession(
     if (recipes[m] === undefined) recipes[m] = prepareRecipe(m);
     const spec = recipes[m];
     if (!spec) return null;
-    const { ids, words, wake, card, escape, highJump, guardJump, guardEscape, delayedCancel } =
-      spec;
+    const { ids, words, wake, card, escape, highJump, guardEscape, delayedCancel } = spec;
     const offsets = delayedCancel && !immediate ? DELAY_BUCKETS : IMMEDIATE;
     if (!timeline) {
       timeline = forecastTimeline(state, side, data, metadata);
@@ -672,24 +669,19 @@ export function createLazyPlanSession(
     if (guardEscape) guardWait ??= guardEscapeWaits(timeline, side, guardWord);
     for (let b = plan?.row.length ?? Number(Boolean(missedImmediate[m])); b < offsets.length; b++) {
       const offset = offsets[b];
-      // Blockstun can end between buckets. Search the guard-jump window for
-      // its first executable frame while keeping the emitted guard intact.
-      const end = guardJump && !immediate ? (offsets[b + 1] ?? offset + 1) : offset + 1;
       let candidate: Command | undefined;
-      for (let tick = offset; tick < end && !candidate; tick++) {
-        const wait = guardEscape ? guardWait(tick) : delayed(b);
-        const old = wait?.node.state.players[side];
-        if (!wait || !old || old.actionId !== p.actionId) break;
-        const variants = escape ? borderWords(m, old, guardWord) : card ? cardWords(m, old) : null;
-        const single = highJump ? jumpVariants[m - 5][old.direction > 0 ? 2 : 0] : words;
-        for (let i = 0; i < (variants?.length ?? 1); i++) {
-          const input = variants ? variants[i] : single!;
-          const result = forecastRecipe(m, input, wait.node, ids, wake, escape);
-          if (!result) continue;
-          candidate = { ...result, wait: wait.wall, elapsed: result.elapsed + wait.wall };
-          if (guardEscape && wait.wall) candidate.waitWord = guardWord;
-          break;
-        }
+      const wait = guardEscape ? guardWait(offset) : delayed(b);
+      const old = wait?.node.state.players[side];
+      if (!wait || !old || old.actionId !== p.actionId) continue;
+      const variants = escape ? borderWords(m, old, guardWord) : card ? cardWords(m, old) : null;
+      const single = highJump ? jumpVariants[m - 5][old.direction > 0 ? 2 : 0] : words;
+      for (let i = 0; i < (variants?.length ?? 1); i++) {
+        const input = variants ? variants[i] : single!;
+        const result = forecastRecipe(m, input, wait.node, ids, wake, escape);
+        if (!result) continue;
+        candidate = { ...result, wait: wait.wall, elapsed: result.elapsed + wait.wall };
+        if (guardEscape && wait.wall) candidate.waitWord = guardWord;
+        break;
       }
       if (!candidate) continue;
       plan ??= { bits: 0, row: [], cancel: delayedCancel };
@@ -752,7 +744,7 @@ export function createLazyPlanSession(
     allPlans() {
       const plans = {
         rows: new Array<Plan['row'] | undefined>(MACRO_COUNT),
-        bits: new Uint8Array(MACRO_COUNT),
+        bits: new Uint16Array(MACRO_COUNT),
         count: 0,
         cancel: false,
       };
@@ -781,7 +773,7 @@ export function plansFor(state: BattleState, side: Side, options: GenericOptions
 export function extractMacroMasks(state: BattleState, side: Side, options: GenericOptions) {
   const plans = plansFor(state, side, options);
   const macroMask = options.macroMask ?? new Uint8Array(MACRO_COUNT),
-    delayMask = options.delayMask ?? new Uint8Array(MACRO_COUNT);
+    delayMask = options.delayMask ?? new Uint16Array(MACRO_COUNT);
   macroMask.fill(0);
   delayMask.fill(0);
   for (let m = 0; m < MACRO_COUNT; m++) {

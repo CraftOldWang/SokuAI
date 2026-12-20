@@ -4,6 +4,7 @@
  */
 
 // Published frame and macro checkpoints use separate observation arrays and packed tensors.
+import { DELAY_BUCKETS, DELAY_COUNT } from '../../macro/vocabulary.ts';
 import {
   ENV_DIM,
   ENV_DIM_V2,
@@ -349,6 +350,23 @@ export function loadGRUPolicy(modelJson: Record<string, any>) {
   const raw = modelJson.packedWeights ?? modelJson.weights;
   const { hiddenDim, delay, selfDim, envDim, selfVocab, oppVocab } = modelJson;
   const macro = modelJson.arch === 'gru_macro';
+  if (macro) {
+    const rows = raw['delay_head.2.weight'];
+    const width = raw['delay_head.0.bias']?.length;
+    if (
+      !Array.isArray(modelJson.delayBuckets) ||
+      modelJson.delayBuckets.length !== DELAY_COUNT ||
+      DELAY_BUCKETS.some((frame, i) => modelJson.delayBuckets[i] !== frame) ||
+      raw['delay_head.2.bias']?.length !== DELAY_COUNT ||
+      !width ||
+      (modelJson.packedWeights
+        ? rows?.length !== DELAY_COUNT * width
+        : !Array.isArray(rows) ||
+          rows.length !== DELAY_COUNT ||
+          rows.some((row) => row?.length !== width))
+    )
+      throw Error('Invalid macro delay buckets or delay head');
+  }
   const featureVersion = modelJson.featureVersion ?? 1;
   const schema = modelJson.macroSchema ?? modelJson.schema;
   const genericV3 = schema === GENERIC_MACRO_V3_SCHEMA;

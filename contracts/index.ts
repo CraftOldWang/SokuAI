@@ -103,7 +103,7 @@ export type WireEncoding =
   | '(envId:u32,decisionPayload,semiMdpTransition)[]'
   | 'observation'
   | 'bool[55]'
-  | 'uint8[55]:bits0-5'
+  | 'uint16[55]:bits0-15'
   | 'optional-observation-with-roundReset';
 
 /** 把字段名称与编解码方式和业务含义绑定。 */
@@ -121,7 +121,7 @@ export type PacketSpec = {
 
 /** 规定采样端和工作进程之间的字节序、握手、记忆规则与决策记录。 */
 export type WorkerProtocolContract = {
-  readonly schemaVersion: 7;
+  readonly schemaVersion: 8;
   readonly decisionPayload: readonly WireField[];
   readonly byteOrder: 'little-endian';
   readonly header: readonly WireField[];
@@ -158,7 +158,7 @@ export function loadObservationContract(): ObservationContract {
 
 /** 读取工作进程协议，提供握手与循环记忆的共同约定。 */
 export function loadWorkerProtocolContract(): WorkerProtocolContract {
-  return readContract<WorkerProtocolContract>('worker-protocol.json', 7);
+  return readContract<WorkerProtocolContract>('worker-protocol.json', 8);
 }
 
 function isJsonArray(value: JsonValue): value is readonly JsonValue[] {

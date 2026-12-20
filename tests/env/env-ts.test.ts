@@ -184,7 +184,7 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
   const transition = {
     envId: 7,
     macroMask: new Uint8Array(55).fill(1),
-    delayMask: new Uint8Array(55).fill(63),
+    delayMask: new Uint16Array(55).fill(0x8001),
     roundReset: true,
     forced: false,
     observation,
@@ -235,6 +235,13 @@ test('wire header, raw fingerprints, little endian fields, split frames and inte
     assert.throws(() => decodePacket(encoded, layout), /outcome/);
   }
   assert.throws(() => encodePacket({ ...response, transitions: [ended] }, layout), /outcome/);
+  for (const invalid of [undefined, new Uint8Array(55), new Uint16Array(54)]) {
+    const delayMask = invalid as unknown as Uint16Array;
+    assert.throws(
+      () => encodePacket({ ...response, transitions: [{ ...transition, delayMask }] }, layout),
+      /Invalid delay mask/,
+    );
+  }
   const bytes = encodePacket(response, layout);
   const start = 24 + 52 + 29 * 4 + 2 * 4;
   assert.equal(bytes.readFloatLE(start), 1.5);

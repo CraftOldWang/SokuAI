@@ -34,6 +34,7 @@ def test_route2_dataset_training_and_checkpoint(tmp_path: Path) -> None:
         "layoutFingerprint": layout.fingerprint,
         "macroMode": "youmu",
         "macroCount": MACROS,
+        "delayBuckets": list(range(16)),
         "totalMacroSteps": 2,
         "episodes": [{"start": 0}],
     }
@@ -54,7 +55,7 @@ def test_route2_dataset_training_and_checkpoint(tmp_path: Path) -> None:
         "targets.u16": struct.pack("<2H", 28, 29),
         "flags.u8": b"\x01\x01",
         "macro_masks.u8": b"\x01" * MACROS * 2,
-        "delay_masks.u8": b"\x01" * MACROS * 2,
+        "delay_masks.u16": b"\x01\x00" * MACROS * 2,
     }.items():
         (tmp_path / name).write_bytes(data)
     dataset = BCDataset.load(tmp_path, block_ids=route2.blockIds)

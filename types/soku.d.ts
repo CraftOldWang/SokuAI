@@ -736,7 +736,7 @@ export interface ParsedReplay extends ReplayMetadata {
 /** 宏词表的索引 0–54。0 是 WAIT，51–54 是卡牌/蓄力相关选择。 */
 export type MacroIndex = number;
 /** 延迟的实际帧数。策略输出桶下标 0–5 按此顺序映射。 */
-export type DelayBucket = 0 | 1 | 2 | 4 | 8 | 14;
+export type DelayBucket = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15;
 export type MacroOutcomeCode = 0 | 1 | 2 | 3 | 4;
 export type MacroSchema = 'youmu-allchar-macro-v3' | 'youmu-allchar-macro-v4' |
   'youmu-allchar-macro-v5' | 'generic-macro-v2' | 'generic-macro-v3';
@@ -843,7 +843,7 @@ export interface MacroMasks {
   /** 按宏 ID 索引，1 表示合法。 */
   macroMask: Uint8Array;
   /** 每个元素是该宏可用延迟桶的位掩码。 */
-  delayMask: Uint8Array;
+  delayMask: Uint16Array;
   legalMacroCount: number;
   isCancelContext: boolean;
   comboCardDecision?: boolean;

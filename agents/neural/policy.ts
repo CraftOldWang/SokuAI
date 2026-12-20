@@ -317,7 +317,7 @@ function createMacroAgent(
     v5: policy.v5,
     myonDeliveryGate: policy.myonDeliveryGate,
     macroMask: new Uint8Array(MACRO_COUNT),
-    delayMask: new Uint8Array(MACRO_COUNT),
+    delayMask: new Uint16Array(MACRO_COUNT),
   };
   const reportOutcome = onMacroOutcome
     ? (state: BattleState, outcome: MacroState) => onMacroOutcome(side, state, outcome)

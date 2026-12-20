@@ -161,7 +161,7 @@ function target(f: PlannerFacts, t: MoveTable, tick: PoseTick, m: number, offset
 export function planGenericStatic(f: PlannerFacts, t: MoveTable, timeline: StaticTimeline) {
   if (f.characterId !== t.characterId) throw Error('Static macro character mismatch');
   const macroMask = new Uint8Array(MACRO_COUNT),
-    delayMask = new Uint8Array(MACRO_COUNT);
+    delayMask = new Uint16Array(MACRO_COUNT);
   const plans = new Array<(MacroPlan | undefined)[] | undefined>(MACRO_COUNT);
   const result = { macroMask, delayMask, plans, legalMacroCount: 0, isCancelContext: false };
   function add(m: number, b: number, plan: MacroPlan, delayed = false) {
@@ -241,60 +241,56 @@ export function planGenericStatic(f: PlannerFacts, t: MoveTable, timeline: Stati
     const guardJump = guard && inRange(m, 8, 10),
       delayed = cancel || guardJump;
     for (let b = 0; b < (delayed ? DELAY_BUCKETS.length : 1); b++) {
-      const start = DELAY_BUCKETS[b],
-        end = guardJump ? (DELAY_BUCKETS[b + 1] ?? start + 1) : start + 1;
-      for (let offset = start; offset < end; offset++) {
-        if (offset && ticks[offset - 1]?.released) break;
-        const wait = offset ? offset + freeze : 0;
-        const index = offset + words.length - 1 - (wait ? 0 : freeze);
-        const tick = ticks[index];
-        if (!tick) continue;
-        if (!ground && tick.grounded && inRange(id, 50, 149)) continue;
-        if (
-          inRange(m, 11, 12) &&
-          words.length === 4 &&
-          !motionAllowed(f, t, m, words, wait, tick.lock, (j) => {
-            const earlier = ticks[index - 3 + j];
-            return !!earlier && !!target(f, t, earlier, m, index - 3 + j);
-          })
-        )
-          continue;
-        if (m >= 40 && m <= 42 && id !== 200) {
-          const first = ticks[index - words.length + 1];
-          if (!first?.cancel || first.lock > 5 || !first.grounded || first.turned) continue;
-        }
-        if (tick.contactTick >= offset && tick.contactTick >= 0 && !tick.released) continue;
-        // A landing can turn the fighter before a directional motion finishes.
-        if (inRange(m, 43, 48) && tick.turned && ticks[index - 1]?.turned) continue;
-        let expected = target(f, t, tick, m, index);
-        if (expected && inRange(m, 43, 50) && !motionAllowed(f, t, m, words, wait, tick.lock))
-          continue;
-        if (
-          m >= 28 &&
-          m <= 50 &&
-          tick.transition &&
-          f.actionId >= 300 &&
-          (m >= 43 ? skillTarget(f, t, m, ground) : (ground ? t.ground : t.air)[m - 28]) === id &&
-          !tick.released
-        )
-          expected = id;
-        if (!expected) continue;
-        const elapsed = wait + (inRange(m, 25, 27) && ground ? wake + freeze : words.length);
-        add(
-          m,
-          b,
-          {
-            words,
-            wait,
-            elapsed,
-            expected,
-            ids: t.ids[expected],
-            ...(guardJump && wait ? { waitWord: guardWord } : {}),
-          },
-          delayed,
-        );
-        break;
+      const offset = DELAY_BUCKETS[b];
+      if (offset && ticks[offset - 1]?.released) continue;
+      const wait = offset ? offset + freeze : 0;
+      const index = offset + words.length - 1 - (wait ? 0 : freeze);
+      const tick = ticks[index];
+      if (!tick) continue;
+      if (!ground && tick.grounded && inRange(id, 50, 149)) continue;
+      if (
+        inRange(m, 11, 12) &&
+        words.length === 4 &&
+        !motionAllowed(f, t, m, words, wait, tick.lock, (j) => {
+          const earlier = ticks[index - 3 + j];
+          return !!earlier && !!target(f, t, earlier, m, index - 3 + j);
+        })
+      )
+        continue;
+      if (m >= 40 && m <= 42 && id !== 200) {
+        const first = ticks[index - words.length + 1];
+        if (!first?.cancel || first.lock > 5 || !first.grounded || first.turned) continue;
       }
+      if (tick.contactTick >= offset && tick.contactTick >= 0 && !tick.released) continue;
+      // A landing can turn the fighter before a directional motion finishes.
+      if (inRange(m, 43, 48) && tick.turned && ticks[index - 1]?.turned) continue;
+      let expected = target(f, t, tick, m, index);
+      if (expected && inRange(m, 43, 50) && !motionAllowed(f, t, m, words, wait, tick.lock))
+        continue;
+      if (
+        m >= 28 &&
+        m <= 50 &&
+        tick.transition &&
+        f.actionId >= 300 &&
+        (m >= 43 ? skillTarget(f, t, m, ground) : (ground ? t.ground : t.air)[m - 28]) === id &&
+        !tick.released
+      )
+        expected = id;
+      if (!expected) continue;
+      const elapsed = wait + (inRange(m, 25, 27) && ground ? wake + freeze : words.length);
+      add(
+        m,
+        b,
+        {
+          words,
+          wait,
+          elapsed,
+          expected,
+          ids: t.ids[expected],
+          ...(guardJump && wait ? { waitWord: guardWord } : {}),
+        },
+        delayed,
+      );
     }
   }
   return result;

@@ -4,7 +4,7 @@ import { inferenceModelPath } from '../../ml/eval/model-paths.ts';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { migratedActor } from '../helpers/migrated-actor.ts';
 import { replayStepper } from '../../battle/engine.ts';
 import { copy, loadMatchData, advance, startMatch } from '../../battle/engine.ts';
 import { fighting, initialize } from '../../battle/queries/replay.ts';
@@ -123,7 +123,7 @@ test('shared exported model weights preserve exact recurrent state and logits', 
     'sakuya_ppo_macro_v3_4_normal_final',
     'youmu_ppo_macro_v5_3_final',
   ]) {
-    const path = fileURLToPath(new URL('../../' + inferenceModelPath(name), import.meta.url));
+    const path = migratedActor(inferenceModelPath(name));
     const source = await loadSharedModelSource(path);
     for (const value of Object.values(source.packedWeights)) {
       const tensor = Array.isArray(value) ? value[0] : value;
@@ -165,7 +165,7 @@ test('frozen v5.3 and v3.4 actors receive legacy widths, zero airborne inputs an
     [5, 'youmu_ppo_macro_v5_3_final', 142, 215],
     [2, 'sakuya_ppo_macro_v3_4_normal_final', 115, 91],
   ]) {
-    const policy = await loadModel(inferenceModelPath(name));
+    const policy = await loadModel(migratedActor(inferenceModelPath(name)));
     const data = await loadMatchData(character, 5);
     const state = startMatch(data, character, 7, 14, 5);
     for (const p of state.players) p.positionY = 90;
@@ -205,9 +205,7 @@ async function rivalReplay(charId, model) {
   const replay = parseReplayBinary(await readFile(new URL(row.file, corpus)));
   const data = await loadMatchData(replay.player1.character.id, replay.player2.character.id);
   const side = Number(replay.player2.character.id === charId);
-  const policy = await loadModel(
-    fileURLToPath(new URL('../../' + inferenceModelPath(model), import.meta.url)),
-  );
+  const policy = await loadModel(migratedActor(inferenceModelPath(model)));
   return { replay, data, side, policy };
 }
 
@@ -702,7 +700,17 @@ test('eval CLI includes spirit totals, per-match values and console summary', as
     const path = join(dir, 'result.json');
     const stdout = execFileSync(
       process.execPath,
-      ['ml/eval/benchmarks/eval-bot.ts', '--matches', '2', '--max-frames', '5', '--out', path],
+      [
+        'ml/eval/benchmarks/eval-bot.ts',
+        '--model',
+        migratedActor(inferenceModelPath('youmu_ppo_macro_v5_3_final')),
+        '--matches',
+        '2',
+        '--max-frames',
+        '5',
+        '--out',
+        path,
+      ],
       { encoding: 'utf8' },
     );
     const summary = JSON.parse(await readFile(path, 'utf8'));

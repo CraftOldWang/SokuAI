@@ -44,7 +44,7 @@ export type DecisionPayload = {
   envId: number;
   observation: FeatureBuffers;
   macroMask: Uint8Array;
-  delayMask: Uint8Array;
+  delayMask: Uint16Array;
   forced: boolean;
   roundReset: boolean;
 };
@@ -68,8 +68,8 @@ export type TransitionRecord = SemiMdpTransition<FeatureBuffers & { roundReset: 
   DecisionPayload & { outcome?: (typeof OUTCOMES)[number] };
 const actions = loadActionContract();
 const MACROS = actions.macroNames.length;
-const DELAY_MASK = (1 << actions.delayBuckets.length) - 1;
-const FLAGS = MACROS * 2 + 2;
+
+const FLAGS = MACROS * 3 + 2;
 const TELEMETRY = 52;
 /** 用工作端和请求编号配对消息，type 决定后续载荷。 */
 export type Packet = { workerId: number; requestId: number } & (
@@ -328,12 +328,24 @@ class Cursor {
     if (values) this.bytes.set(values, start);
     return mask;
   }
+  delayMask(values?: Uint16Array) {
+    const mask = values ?? new Uint16Array(MACROS);
+    for (let i = 0; i < MACROS; i++) {
+      if (values) this.u16(values[i]);
+      else mask[i] = this.u16();
+    }
+    return mask;
+  }
   decision(layout: FeatureLayout, v?: DecisionPayload): DecisionPayload {
+    if (v && (!(v.macroMask instanceof Uint8Array) || v.macroMask.length !== MACROS))
+      throw Error('Invalid action mask');
+    if (v && (!(v.delayMask instanceof Uint16Array) || v.delayMask.length !== MACROS))
+      throw Error('Invalid delay mask');
     return {
       envId: this.u32(v?.envId),
       observation: this.observation(layout, v?.observation),
       macroMask: this.mask(1, v?.macroMask),
-      delayMask: this.mask(DELAY_MASK, v?.delayMask),
+      delayMask: this.delayMask(v?.delayMask),
       forced: this.bool(v?.forced),
       roundReset: this.bool(v?.roundReset),
     };

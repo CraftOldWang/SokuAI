@@ -142,7 +142,7 @@ test('2C delivery excludes the simultaneous mailbox write but retains later canc
   setForecastAction(s, data, 0, 330);
   s.players[0].collisionType = 2;
   const masks = compare(s);
-  assert.equal(masks.delayMask[38], 0b011000);
+  assert.equal(masks.delayMask[38], 0x0ff0);
   assert.equal(masks.plans[38]?.[0], undefined);
   const executor = createYoumuMacroExecutor({ side: 0, data, v5: true, plannerMode: 'static' });
   assert.throws(() => executor.startMacro(s, 38, 2, masks.plans), /Missing static/);
@@ -206,7 +206,7 @@ test('planned high jump survives shot release and guard expiry at the selected d
   for (const [id, age, bucket] of [
     [560, 8, 0],
     [510, 8, 0],
-    [151, 8, 3],
+    [151, 8, 7],
     [156, 21, 0],
   ]) {
     const s = startMatch(data),
@@ -234,9 +234,9 @@ test('a hit interrupts a scheduled cancel after the policy has sampled its delay
   for (const [id, age, bits, projectile] of [
     [560, 9, 7, false],
     [561, 14, 1, false],
-    [510, 13, 31, false],
-    [560, 15, 31, false],
-    [560, 13, 15, true],
+    [510, 13, 8191, false],
+    [560, 15, 511, false],
+    [560, 13, 127, true],
   ] as const) {
     const match = projectile ? reimu : data;
     const s = startMatch(match, 5, 7, 14, projectile ? 0 : 5);
@@ -427,9 +427,9 @@ test('the final grounded recovery tick can install the top skill after a neutral
   p.collisionType = 1;
   const reference = extractYoumuMacroMasks(s, 0, { data, v5: true });
   const actual = planYoumuStaticFromState(s, 0, data);
-  assert.equal(reference.delayMask[54], 32);
-  assert.equal(actual.delayMask[54], 32);
-  const plan = actual.plans[54]?.[5];
+  assert.equal(reference.delayMask[54], 1 << 14);
+  assert.equal(actual.delayMask[54], 1 << 14);
+  const plan = actual.plans[54]?.[14];
   assert.ok(plan && !plan.hold);
   assert.deepEqual(plan.words, [514]);
   const executor = createYoumuMacroExecutor({ side: 0, data, v5: true, plannerMode: 'static' });
@@ -447,7 +447,7 @@ test('a delayed input revalidates spirit and closes the window before consuming 
   const p = s.players[0];
   p.collisionType = 2;
   const masks = planYoumuStaticFromState(s, 0, data);
-  const plan = masks.plans[38]?.[3];
+  const plan = masks.plans[38]?.[4];
   assert.ok(plan && !plan.hold);
   const executor = createYoumuMacroExecutor({ side: 0, data, v5: true, plannerMode: 'static' });
   executor.startMacro(s, 38, 4, masks.plans);
@@ -472,7 +472,7 @@ test('Reimu 610 keeps resetting guard through the spell lock and into recovery',
   assert.equal(q.currentFrame, 10);
   const actual = planYoumuStaticFromState(s, 0, match);
   const reference = extractYoumuMacroMasks(s, 0, { data: match, v5: true });
-  assert.equal(actual.delayMask[21], 62);
+  assert.equal(actual.delayMask[21], 65534);
   assert.equal(reference.delayMask[21], actual.delayMask[21]);
   const plan = actual.plans[21]?.[1];
   assert.ok(plan && !plan.hold);
@@ -535,8 +535,8 @@ test('a shot landing keeps only the bucket that can jump on recovery exit', () =
   const p = s.players[0];
   Object.assign(p, { speedY: -10, collisionType: 1 });
   const masks = planYoumuStaticFromState(s, 0, data);
-  assert.equal(masks.delayMask[8], 16);
-  const plan = masks.plans[8]?.[4];
+  assert.equal(masks.delayMask[8], 1 << 8);
+  const plan = masks.plans[8]?.[8];
   assert.ok(plan && !plan.hold);
   assert.equal(plan.wait, 20);
   const executor = createYoumuMacroExecutor({ data, side: 0, v5: true, plannerMode: 'static' });

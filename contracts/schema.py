@@ -127,7 +127,7 @@ WireEncoding: TypeAlias = Literal[
     "(envId:u32,decisionPayload,semiMdpTransition)[]",
     "observation",
     "bool[55]",
-    "uint8[55]:bits0-5",
+    "uint16[55]:bits0-15",
     "optional-observation-with-roundReset",
 ]
 
@@ -151,7 +151,7 @@ class PacketSpec(TypedDict):
 class WorkerProtocolContract:
     """汇总小端包头、握手规则、循环状态约定和每次决策的转移格式。"""
 
-    schemaVersion: Literal[7]
+    schemaVersion: Literal[8]
     decisionPayload: tuple[WireField, ...]
     byteOrder: Literal["little-endian"]
     header: tuple[WireField, ...]
@@ -178,6 +178,8 @@ def _read_contract(filename: str, expected: int = 1) -> dict[str, object]:
 def load_action_contract() -> ActionContract:
     """读取 actions.json，保留宏动作和延迟档位的原始编号顺序。"""
     document = _read_contract("actions.json")
+    if document["delayBuckets"] != list(range(16)):
+        raise ValueError("Invalid delay buckets")
     return ActionContract(
         schemaVersion=1,
         macroNames=tuple(cast(list[str], document["macroNames"])),
@@ -201,9 +203,9 @@ def load_observation_contract() -> ObservationContract:
 
 def load_worker_protocol_contract() -> WorkerProtocolContract:
     """读取 worker-protocol.json，将包头和转移字段按协议顺序保存为元组。"""
-    document = _read_contract("worker-protocol.json", 7)
+    document = _read_contract("worker-protocol.json", 8)
     return WorkerProtocolContract(
-        schemaVersion=7,
+        schemaVersion=8,
         decisionPayload=tuple(cast(list[WireField], document["decisionPayload"])),
         byteOrder=cast(Literal["little-endian"], document["byteOrder"]),
         header=tuple(cast(list[WireField], document["header"])),

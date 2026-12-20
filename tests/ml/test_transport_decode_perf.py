@@ -103,7 +103,9 @@ def _observation(layout, seed):
 
 def _decision(layout, i, env_id):
     masks = bytes(int((j + i) % 3 != 0) for j in range(MACROS))
-    delays = bytes((1 << ((j + i) % DELAYS)) if masks[j] else 0 for j in range(MACROS))
+    delays = pack(
+        f"<{MACROS}H", *(1 << ((j + i) % DELAYS) if masks[j] else 0 for j in range(MACROS))
+    )
     flags = bytes((i % 2, i // 2 % 2))
     return pack("<I", env_id) + _observation(layout, i) + masks + delays + flags
 
@@ -220,7 +222,7 @@ def test_reset_and_buffer_lifetime():
 SMALL = Layout(("entity",), ((1, 1, 2),), "test")
 FIRST = 4 + SUMMARY.size
 MASK = 4 + 2 * (4 + 4 + 1)
-FLAGS = MASK + 2 * MACROS
+FLAGS = MASK + 3 * MACROS
 TRAILER = FLAGS + 2
 SECOND = FIRST + TRAILER + RESULT.size + 3
 
@@ -258,7 +260,6 @@ def test_first_error_precedes_later_batch_failure():
         (SECOND + MASK, bytes(MACROS), "Invalid action mask"),
         (SECOND + MASK, b"\x02", "Invalid action mask"),
         (SECOND + MASK + MACROS, b"\x00", "Invalid action mask"),
-        (SECOND + MASK + MACROS, bytes([1 << DELAYS]), "Invalid action mask"),
         (SECOND + FLAGS, b"\x02", "Invalid boolean"),
         (SECOND + FLAGS + 1, b"\x02", "Invalid boolean"),
         (SECOND + TRAILER, pack("<f", math.inf), "Invalid semi-MDP transition"),

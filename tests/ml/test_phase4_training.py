@@ -3,10 +3,11 @@ from __future__ import annotations
 import ast
 import json
 import subprocess
-from training_fixtures import OBS, Stub, shard, WIDTH, TOKENS
+from tests.helpers.training_fixtures import OBS, Stub, shard, WIDTH, TOKENS
 from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
+from typing import Literal
 
 import pytest
 import torch
@@ -223,23 +224,25 @@ def test_cpu_training_smoke(tmp_path: Path) -> None:
         torch.arange(4),
     )
     batch = mixed_batch([demo, replace(demo, frame_index=None)], [2.0, 1.0])
+    assert batch.frame_index is not None
     assert batch.weights.sum() == 12 and batch.frame_index[-1] == -1
-    for name, train, arg in (
-        ("bc", bc.train, batch),
-        ("ppo", ppo.train, shard),
-        ("grpo", grpo.train, shard),
-    ):
+    name: Literal["bc", "ppo", "grpo"]
+    for name in ("bc", "ppo", "grpo"):
         path = tmp_path / name
         recipe = replace(starter(name), hiddenDim=8, device="cpu")
         net = Policy(StateEncoder(recipe.blockIds, 8))
-        before = net.macro_head.weight.detach().clone()
-        recurrent = net.encoder.gru.weight_hh_l0.detach().clone()
+        before = net.get_parameter("macro_head.weight").detach().clone()
+        recurrent = net.get_parameter("encoder.gru.weight_hh_l0").detach().clone()
         timer = CudaEventTimer(enabled=False)
-        train(
-            recipe, path, arg, model=net, timer=timer, sink=JsonlMetricSink(path / "metrics.jsonl")
-        )
-        assert not torch.equal(before, net.macro_head.weight)
-        assert not torch.equal(recurrent, net.encoder.gru.weight_hh_l0)
+        sink = JsonlMetricSink(path / "metrics.jsonl")
+        if name == "bc":
+            bc.train(recipe, path, batch, model=net, timer=timer, sink=sink)
+        elif name == "ppo":
+            ppo.train(recipe, path, shard, model=net, timer=timer, sink=sink)
+        else:
+            grpo.train(recipe, path, shard, model=net, timer=timer, sink=sink)
+        assert not torch.equal(before, net.get_parameter("macro_head.weight"))
+        assert not torch.equal(recurrent, net.get_parameter("encoder.gru.weight_hh_l0"))
         assert load_recipe(path / "recipe.snapshot.json") == recipe
         assert (
             load_checkpoint(path / "checkpoint.pt").encoder.semantics == recipe.recurrentSemantics
@@ -278,6 +281,7 @@ def test_dataset_roundtrip(tmp_path: Path) -> None:
                 layoutFingerprint=layout.fingerprint,
                 totalMacroSteps=2,
                 macroCount=MACROS,
+                delayBuckets=list(range(DELAYS)),
                 episodes=[{"start": 0}],
             )
         )
@@ -288,13 +292,15 @@ def test_dataset_roundtrip(tmp_path: Path) -> None:
         "targets.u16": 2,
         "flags.u8": 1,
         "macro_masks.u8": MACROS,
-        "delay_masks.u8": MACROS,
         "frame_index.u32": 4,
     }.items():
         (tmp_path / name).write_bytes(bytes([int(name.endswith(".u8"))]) * n * 2)
+    (tmp_path / "delay_masks.u16").write_bytes(bytes([1, 128]) * MACROS * 2)
     data = BCDataset.load(tmp_path, repeat_weight=0.5, demo_weight=4)
+    assert data.delay_mask is not None and data.delay_mask[0, 0].item() == 0x8001
     assert (
         data.weights.tolist() == [4.0, 2.0]
+        and data.frame_index is not None
         and data.frame_index.tolist() == [0, 0]
         and data.round_index is None
     )
@@ -370,7 +376,11 @@ def test_wire_cutoff_on_ko_round_boundary() -> None:
 def test_bc_rejects_wrong_action_semantics_before_columns(
     tmp_path: Path, field: str, value: object
 ) -> None:
-    meta = {"macroMode": "youmu", "actionsFingerprint": fingerprints()["actionsFingerprint"]}
+    meta: dict[str, object] = {
+        "macroMode": "youmu",
+        "actionsFingerprint": fingerprints()["actionsFingerprint"],
+    }
+    meta["delayBuckets"] = list(range(DELAYS))
     meta[field] = value
     (tmp_path / "meta.json").write_text(json.dumps(meta))
     with pytest.raises(ValueError, match=field):

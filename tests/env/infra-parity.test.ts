@@ -1,4 +1,4 @@
-/** ccb8181 的确定性回放。仅去掉计时，直接校验二进制协议中的观测、掩码和转移。 */
+/** Worker v8 的确定性回放。仅去掉计时，直接校验二进制协议中的观测、掩码和转移。 */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
@@ -12,7 +12,11 @@ import {
   encodePacket,
   decodePacket,
 } from '../../env/index.ts';
-import { createYoumuDecisionPlans, extractYoumuMacroMasks } from '../../macro/index.ts';
+import {
+  DELAY_COUNT,
+  createYoumuDecisionPlans,
+  extractYoumuMacroMasks,
+} from '../../macro/index.ts';
 import { rewardFromRecipe } from '../../ml/train/rewards/index.ts';
 
 const data = await loadMatchData(5, 5);
@@ -44,7 +48,7 @@ test('both seats retain all 55 macro/delay masks and accepted command bytes', ()
       hash.update(masks.macroMask).update(masks.delayMask);
       for (const [i, row] of decisionPlans.rows.entries()) {
         if (!masks.macroMask[i] || !row.legal) continue;
-        for (let b = 0; b < 6; b++) {
+        for (let b = 0; b < DELAY_COUNT; b++) {
           if (!(masks.delayMask[i] & (1 << b))) continue;
           hash.update(
             new Int16Array([
@@ -67,7 +71,7 @@ test('both seats retain all 55 macro/delay masks and accepted command bytes', ()
   }
   assert.equal(
     hash.digest('hex'),
-    'e9cc8bbeaec300da4370b3263b06ed0a89f18e69f6e4558d29c6138943d32f55',
+    'ffb85e73f1dd6d1977a59ff5a57a6017cb9fe7d73d12ced452b342d19ce968ab',
   );
 });
 
@@ -75,14 +79,12 @@ for (const observeForcedSpan of [false, true]) {
   test('ten-block worker transition bytes, observeForcedSpan=' + observeForcedSpan, async () => {
     const hash = createHash('sha256');
     const semantics = { resetOnRound: true, observeForcedSpan };
-    let legacySpeed = 0,
-      egoSpeed = 0;
+    let egoSpeed = 0;
     const env = new MacroEnv({
       observers: [
         {
           onFrame({ after }) {
             const [self, opp] = after.state.players;
-            legacySpeed = Math.fround((opp.speedX * self.direction) / 20);
             egoSpeed = Math.fround((opp.speedX * opp.direction * self.direction) / 20);
           },
         },
@@ -131,23 +133,16 @@ for (const observeForcedSpan of [false, true]) {
         [dense.length, tokens.length, validityMask.length, t.macroMask.length, t.delayMask.length],
         [453, 32, 16, 55, 55],
       );
-      // Verify the new D31 separately, then reconstruct the original packet for the pinned hash.
-      for (const obs of [t.observation, t.finalObservation]) {
-        if (!obs) continue;
-        assert.equal(obs.dense[31], egoSpeed);
-        obs.dense[31] = legacySpeed;
-      }
-      const legacy = encodePacket(
+      for (const obs of [t.observation, t.finalObservation])
+        if (obs) assert.equal(obs.dense[31], egoSpeed);
+      assert.ok(t.delayMask instanceof Uint16Array);
+      const bytes = encodePacket(
         { ...packet, telemetry: { ...packet.telemetry, simMs: 0 } },
         layout,
       );
-      assert.equal(legacy.readUInt16LE(0), 7);
-      legacy.writeUInt16LE(6, 0);
-      if (t.terminated || t.truncated) {
-        assert.ok(t.outcome);
-        legacy.writeUInt32LE(legacy.readUInt32LE(12) - 1, 12);
-      }
-      hash.update(t.terminated || t.truncated ? legacy.subarray(0, -1) : legacy);
+      assert.equal(bytes.readUInt16LE(0), 8);
+      if (t.terminated || t.truncated) assert.ok(t.outcome);
+      hash.update(bytes);
       forced += Number(t.forced && !t.terminated && !t.truncated);
       rewards += Number(t.reward !== 0);
       longest = Math.max(longest, t.durationFrames);
@@ -160,8 +155,8 @@ for (const observeForcedSpan of [false, true]) {
     assert.equal(
       hash.digest('hex'),
       observeForcedSpan
-        ? 'c5a4adb447a5250c3f5235626e8cf28467de37fc7e55f3a9916e73ad9ffcd5db'
-        : '5844c24729ab38398ec29eebc88080c1275aa2571be1daeb36752a4f65274311',
+        ? 'fb313260fac781e2e63598eb6425d61033d6ba672a908988dce065e94f226b83'
+        : '9673967d04b2262b1e900e7074d21267f99655123b1ac410cdff8f978f324a53',
     );
   });
 }

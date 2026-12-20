@@ -36,6 +36,7 @@ function recurrentFixture({ cards = false, charId = 2, kind = 'generic' } = {}) 
   const envDim = frame ? 71 : v4 ? 190 : youmu ? 102 : 91;
   const json = {
     ...fixture(selfDim, envDim),
+    delayBuckets: Array.from({ length: 16 }, (_, i) => i),
     arch: frame ? 'gru' : 'gru_macro',
     ...(kind === 'generic' ? { macroMode: 'generic' } : {}),
     macroSchema: frame
@@ -80,7 +81,7 @@ function recurrentFixture({ cards = false, charId = 2, kind = 'generic' } = {}) 
   }
   addLinear(w, 'macro_head', 55, 5);
   addLinear(w, 'delay_head.0', 7, 5 + 32);
-  addLinear(w, 'delay_head.2', 6, 7);
+  addLinear(w, 'delay_head.2', 16, 7);
   addNorm(w, 'enc.1', 7);
   addNorm(w, 'out_ln', 5);
   return json;

@@ -81,7 +81,7 @@ export interface YoumuOptions {
   /** 同一控制器在生成掩码与启动宏时共享，下一次检查会覆盖。 */
   decisionPlans?: ReturnType<typeof createYoumuDecisionPlans>;
   macroMask?: Uint8Array;
-  delayMask?: Uint8Array;
+  delayMask?: Uint16Array;
 }
 type OneTick = {
   id: number;
@@ -551,13 +551,13 @@ export function airAttackOpen(ctx: Context) {
   return false;
 }
 
-// delayMask is a byte per macro. Bit i refers to DELAY_BUCKETS[i].
+// delayMask is a uint16 per macro. Bit i refers to DELAY_BUCKETS[i].
 // Pass caller-owned arrays in options to reuse them across frames.
 // WAIT 始终开放。macroMask 每宏占一项，delayMask 同一项的第 b 位表示该宏可选第 b 个延迟桶。
-/** WAIT 始终可用，delayMask 每宏占一字节，第 i 位对应 DELAY_BUCKETS[i] 帧。 */
+/** WAIT 始终可用，delayMask 每宏占两字节，第 i 位对应 DELAY_BUCKETS[i] 帧。 */
 export function extractMacroMasks(state: BattleState, side: Side, options: YoumuOptions = {}) {
   const macroMask = options.macroMask ?? new Uint8Array(MACRO_COUNT);
-  const delayMask = options.delayMask ?? new Uint8Array(MACRO_COUNT);
+  const delayMask = options.delayMask ?? new Uint16Array(MACRO_COUNT);
   macroMask.fill(0);
   delayMask.fill(0);
   macroMask[0] = delayMask[0] = 1;

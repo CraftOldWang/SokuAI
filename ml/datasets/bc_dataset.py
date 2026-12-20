@@ -266,9 +266,10 @@ class BCDataset:
         cadence = meta.get("basicHoldCadence", actions.basicHoldCadence)
         if type(cadence) is not int or cadence < 1 or cadence != basic_hold_cadence:
             raise ValueError("Incompatible BC basicHoldCadence")
+        if meta.get("delayBuckets") != list(actions.delayBuckets):
+            raise ValueError("Incompatible BC delayBuckets")
         for key, expected in (
             ("macroNames", list(actions.macroNames)),
-            ("delayBuckets", list(actions.delayBuckets)),
             ("holdCadence", hold_cadence),
             ("cardOnlyCadence", actions.cardOnlyCadence),
         ):
@@ -374,7 +375,7 @@ class BCDataset:
             dense = dense[:, indices(0) + indices(2)]
             tokens = tokens[:, indices(1)]
         macro_mask = column("macro_masks.u8", torch.uint8, MACROS)
-        delay_mask = column("delay_masks.u8", torch.uint8, MACROS)
+        delay_mask = column("delay_masks.u16", torch.uint16, MACROS).int()
         chosen = macro[:, None]
         legal = macro_mask.gather(1, chosen).flatten().bool()
         buckets = delay_mask.gather(1, chosen).flatten()

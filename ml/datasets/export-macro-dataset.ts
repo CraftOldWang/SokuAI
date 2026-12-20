@@ -115,7 +115,7 @@ const {
 const SELF_DIM = SELF_DIM_V2 + MACRO_EXTRA_DIM;
 const CHUNK = 1024;
 // 各列独立连续存储，行号相同。self.f32、env.f32 的行宽取自 schema；acts.i16 每行依次存己方、对手 actionId。
-// macro_masks.u8 每个宏占一字节；delay_masks.u8 同宽，每字节的第 k 位表示该宏允许第 k 个延迟桶。
+// macro_masks.u8 每个宏占一字节；delay_masks.u16 每宏占两字节，每项的第 k 位表示该宏允许第 k 个延迟桶。
 // targets.u16 低字节为宏、高字节为延迟桶索引；flags.u8 保存监督标志，dt.u16 为该步跨越的引擎帧数。
 function columns(
   obsLayout: ReturnType<typeof createLayout>,
@@ -132,7 +132,7 @@ function columns(
   const files: Columns = {
     ...(format.legacyV5 ? legacy : {}),
     'macro_masks.u8': [Uint8Array, MACRO_COUNT],
-    'delay_masks.u8': [Uint8Array, MACRO_COUNT],
+    'delay_masks.u16': [Uint16Array, MACRO_COUNT],
     'targets.u16': [Uint16Array, 1],
     'flags.u8': [Uint8Array, 1],
     'dt.u16': [Uint16Array, 1],
@@ -268,9 +268,9 @@ function stats() {
     missedPairs: {} as Record<string, number>,
     failures: {} as Record<string, number>,
     macroCounts: Array<number>(MACRO_COUNT).fill(0),
-    delayCounts: Array<number>(6).fill(0),
+    delayCounts: Array<number>(DELAY_BUCKETS.length).fill(0),
     cancelDelays: Object.fromEntries(
-      ['hit', 'block', 'other'].map((key) => [key, Array<number>(6).fill(0)]),
+      ['hit', 'block', 'other'].map((key) => [key, Array<number>(DELAY_BUCKETS.length).fill(0)]),
     ),
   };
 }
@@ -362,7 +362,7 @@ export function encodeMacroStep(
     roundIndex?: number;
     frameIndex?: number;
   },
-  masks: { isCancelContext: boolean; delayMask: Uint8Array },
+  masks: { isCancelContext: boolean; delayMask: Uint16Array },
 ) {
   const { roundIndex, frameIndex } = label;
   const positioned = roundIndex !== undefined || frameIndex !== undefined;
@@ -381,6 +381,7 @@ export function encodeMacroStep(
   if (
     !label.dt ||
     label.dt > 65535 ||
+    DELAY_BUCKETS[label.bucket] === undefined ||
     !(delayBits & (1 << label.bucket)) ||
     (!cancel && masks.delayMask.some((bits) => bits >= 2))
   )
@@ -425,8 +426,7 @@ async function worker(
   const hasCardTokens = genericV3 || v4;
   const all = genericMode || v3 || schema === 'all',
     actionable = schema !== 'v1';
-  if ((hasCardTokens || format.denseDtype === 'f16') && endianness() !== 'LE')
-    throw new Error('Macro export requires little-endian typed arrays');
+  if (endianness() !== 'LE') throw new Error('Macro export requires little-endian typed arrays');
   const masksFor =
     format.planner === 'static'
       ? (state: BattleState, side: Side, options: typeof maskOptions) =>
@@ -466,7 +466,7 @@ async function worker(
     holdCadence,
     myonDeliveryGate,
     macroMask: new Uint8Array(MACRO_COUNT),
-    delayMask: new Uint8Array(MACRO_COUNT),
+    delayMask: new Uint16Array(MACRO_COUNT),
   };
   const maskOptions: typeof common &
     LabelOptions & {
@@ -483,7 +483,7 @@ async function worker(
   const scanOptions = {
     ...maskOptions,
     macroMask: new Uint8Array(MACRO_COUNT),
-    delayMask: new Uint8Array(MACRO_COUNT),
+    delayMask: new Uint16Array(MACRO_COUNT),
   };
   const hasChoice = (state: BattleState, side: Side) =>
     hasMacroDecision(state, side, masksFor(state, side, scanOptions));

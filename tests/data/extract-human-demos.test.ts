@@ -28,6 +28,7 @@ function fixture(t: TestContext, packed = true) {
     macroMode: 'youmu',
     actionsFingerprint: modelFingerprints().actionsFingerprint,
     macroCount,
+    delayBuckets: loadActionContract().delayBuckets,
     totalMacroSteps: 10,
     episodes: [
       { replayId: 'train', group: 'a', side: 1, round: 0, start: 0, length: 2 },
@@ -49,7 +50,7 @@ function fixture(t: TestContext, packed = true) {
   const tokens = new Int32Array(10 * layout.tokenDim);
   const validity = new Uint8Array(10 * layout.entityCapacity);
   const macros = new Uint8Array(10 * macroCount),
-    delays = new Uint8Array(10 * macroCount);
+    delays = new Uint16Array(10 * macroCount);
   for (let i = 0; i < 10; i++) {
     dense[(i * dense.length) / 10] = i + 0.25;
     if (packed) dense[(i * dense.length) / 10 + layout.denseDim] = 1;
@@ -64,13 +65,13 @@ function fixture(t: TestContext, packed = true) {
   put('tokens.i32', tokens);
   if (packed) {
     put('macro_masks.u8', macros);
-    put('delay_masks.u8', delays);
+    put('delay_masks.u16', delays);
     put('targets.u16', new Uint16Array(10).fill(257));
     put('flags.u8', new Uint8Array([3, 3, 3, 3, 8, 3, 3, 3, 3, 3]));
   } else {
     put('validity.u8', validity);
     put('macro_mask.u8', macros);
-    put('delay_mask.u8', delays);
+    put('delay_masks.u16', delays);
     for (const name of ['macro', 'delay', 'is_cancel'])
       put(name + '.u8', new Uint8Array(10).fill(1));
   }
@@ -138,7 +139,7 @@ for (const packed of [true, false])
       assert.equal(dense.readFloatLE(pos + layout.denseDim * 4), 1);
       assert.equal(tokens.readInt32LE(j * layout.tokenDim * 4), i);
       assert.equal(read('macro_masks.u8')[j * meta.macroCount + 1], 1);
-      assert.equal(read('delay_masks.u8')[j * meta.macroCount + 1], 3);
+      assert.equal(read('delay_masks.u16').readUInt16LE(2 * (j * meta.macroCount + 1)), 3);
     });
   });
 

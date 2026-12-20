@@ -11,7 +11,8 @@ const outcomes = { forced: 0, completed: 1, interrupted: 2, invalid: 3, pending:
 if (
   actions.macroNames.length !== 55 ||
   new Set(actions.macroNames).size !== 55 ||
-  actions.delayBuckets.join(',') !== '0,1,2,4,8,14' ||
+  actions.delayBuckets.length !== 16 ||
+  actions.delayBuckets.some((frames, i) => frames !== i) ||
   Object.entries(outcomes).some(([key, value]) => actions.outcomeCodes[key] !== value)
 ) {
   throw Error('Incompatible macro action contract');

@@ -132,7 +132,7 @@ function masksAt(rt: ReturnType<typeof runtime>, state: BattleState) {
   const masks = impl.extractMacroMasks(state, side, options);
   if (impl.hasMacroDecision(state, side, masks)) return { ...masks, forced: false };
   const macroMask = new Uint8Array(MACRO_COUNT),
-    delayMask = new Uint8Array(MACRO_COUNT);
+    delayMask = new Uint16Array(MACRO_COUNT);
   macroMask[0] = delayMask[0] = 1;
   return { macroMask, delayMask, forced: true, isCancelContext: false };
 }
@@ -559,7 +559,7 @@ const columns: Record<string, [Column, (row: DemoRow) => ArrayLike<number>]> = {
   'self_card_ids.bin': [Uint16Array, (row) => row.selfCards],
   'opp_card_ids.bin': [Uint16Array, (row) => row.oppCards],
   'macro_masks.u8': [Uint8Array, (row) => row.macroMask],
-  'delay_masks.u8': [Uint8Array, (row) => row.delayMask],
+  'delay_masks.u16': [Uint16Array, (row) => row.delayMask],
   'targets.u16': [Uint16Array, (row) => [row.target]],
   'flags.u8': [Uint8Array, (row) => [row.flags]],
   'dt.u16': [Uint16Array, (row) => [row.dt]],

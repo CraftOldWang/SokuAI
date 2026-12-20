@@ -92,7 +92,7 @@ def write_demo_dataset(
     (path / "macro.u8").write_bytes(bytes([1]) * rows)
     (path / "delay.u8").write_bytes(bytes([1]) * rows)
     (path / "macro_masks.u8").write_bytes((bytes([1, 1]) + bytes(MACROS - 2)) * rows)
-    (path / "delay_masks.u8").write_bytes((bytes([3, 3]) + bytes(MACROS - 2)) * rows)
+    (path / "delay_masks.u16").write_bytes((bytes([3, 0, 3, 0]) + bytes(2 * (MACROS - 2))) * rows)
     (path / "is_cancel.u8").write_bytes(bytes([1]) * rows)
     (path / "supervise_mask.u8").write_bytes(bytes(supervise))
     return path

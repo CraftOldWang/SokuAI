@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadMatchData, startMatch } from '../../battle/engine.ts';
@@ -46,7 +47,7 @@ function model(features = layout): ModelSource {
 }
 test('旧版妖梦与通用对手的腾空列恒零，等待每四帧重新决策', async () => {
   for (const name of ['youmu_ppo_macro_v5_3_final', 'sakuya_ppo_macro_v3_4_normal_final']) {
-    const policy = await loadModel(`models/${name}.json`);
+    const policy = await loadModel(migratedActor(`models/${name}.json`));
     const pair = await loadMatchData(policy.charId, 5);
     const state = startMatch(pair, policy.charId, 7, 14, 5);
     const seen: number[][] = [];
@@ -106,7 +107,7 @@ test('配方模型按实际离地状态观察双方，等待每帧重新决策',
 });
 test('交错权重与逐行点积逐位一致，覆盖尾行和重复推理', async () => {
   const { interleaveRows, linearInterleaved } = await import('../../agents/neural/kernels.ts');
-  for (const rows of [6, 8, 55, 256]) {
+  for (const rows of [6, 8, 16, 55, 256]) {
     const x = Float32Array.from({ length: 37 }, (_, j) => Math.sin(j));
     const bias = Float32Array.from({ length: rows }, (_, j) => Math.cos(j));
     const weights = Float32Array.from({ length: rows * x.length }, (_, j) => Math.cos(j / 3));
@@ -389,4 +390,17 @@ test('full-match evaluation preserves each GRU and applies resetOnRound at the s
     assert.equal(seen.size, 2);
     assert.deepEqual([...secondRound.values()], [resetOnRound, resetOnRound]);
   }
+});
+
+test('macro GRU requires explicit dense delay metadata and a complete delay head', async () => {
+  const model = recurrentFixture({ kind: 'youmu', cards: true, charId: 5 });
+  await assert.rejects(decodeModel({ ...model, delayBuckets: undefined }), /delay buckets/);
+  await assert.rejects(
+    decodeModel({ ...model, delayBuckets: [0, 1, 2, 4, 8, 14] }),
+    /delay buckets/,
+  );
+  await assert.rejects(
+    decodeModel({ ...model, weights: { ...model.weights, 'delay_head.2.bias': Array(6).fill(0) } }),
+    /delay head/,
+  );
 });

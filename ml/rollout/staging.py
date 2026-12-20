@@ -114,7 +114,7 @@ class _HostBatch:
 
 def _field[T: (int, float)](
     field: tuple[T, ...] | BufferField[T],
-) -> tuple[T, ...] | NDArray[np.float32 | np.int32 | np.uint8]:
+) -> tuple[T, ...] | NDArray[np.float32 | np.int32 | np.uint8 | np.uint16]:
     return field.values if isinstance(field, BufferField) else field
 
 

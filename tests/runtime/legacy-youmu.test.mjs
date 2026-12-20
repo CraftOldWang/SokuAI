@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -116,7 +117,7 @@ for (const [id, version, rival, expected, defense] of [
     'showcase #' + id + ' reproduces all ' + expected + ' fighting frames with zero P1 input diffs',
     async (t) => {
       for (const path of [file, model]) if (!existsSync(path)) return t.skip('Missing ' + path);
-      const policy = await loadModel(model);
+      const policy = await loadModel(migratedActor(model));
       assert.equal(policy.defensePlanVersion, defense);
       const replay = parseReplayBinary(readFileSync(file));
       const data = await loadMatchData(5, 2);

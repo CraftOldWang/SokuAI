@@ -83,7 +83,8 @@ export function guardPlans(ctx: Rules, add: Add, f: PlannerFacts) {
   let enemyFreeze = f.opponentHitstop,
     enemyAge = 0;
   const ready: number[] = [],
-    back: number[] = [];
+    back: number[] = [],
+    graze: number[] = [];
   const waits = [0],
     directions = [facing];
   // guardEscapeWaits counts active ticks, even the tick with a new hit.
@@ -221,6 +222,9 @@ export function guardPlans(ctx: Rules, add: Add, f: PlannerFacts) {
         const inv = sequenceRing(data, 224)?.[0]?.poses[0]?.flags;
         if (flags & 4194304 ? inv?.projectileInvincible && !(flags & 262144) : inv?.meleeInvincible)
           back[wall] = facing;
+        // Forward, up and down escapes graze from the first pose.
+        if (flags & 4194304 && !(flags & 8388608) && (!(flags & 16777216) || spirit >= 4))
+          graze[wall] = facing;
       }
       const correct = flags & (low ? 4 : 2);
       const next = !ground
@@ -248,7 +252,7 @@ export function guardPlans(ctx: Rules, add: Add, f: PlannerFacts) {
         sub = 0;
         if (++pose === seq.poses.length) {
           if (ground && active <= last && waits[active] === wall) {
-            const bucket = DELAY_BUCKETS.findLastIndex((offset) => offset <= active);
+            const bucket = active;
             for (let m = 8; m <= 10; m++) {
               if (m !== 8 && f.relativeX * facing < 0) continue;
               add(
@@ -296,10 +300,11 @@ export function guardPlans(ctx: Rules, add: Add, f: PlannerFacts) {
     const face = directions[offset];
     for (let m = id === 158 ? 23 : 21; m <= 24; m++) {
       const direct =
-        (ready[wait] || (m === 24 && back[wait])) && (held ? prior : recent) >= wait - 14;
+        (ready[wait] || (m === 24 ? back[wait] : graze[wait])) &&
+        (held ? prior : recent) >= wait - 14;
       if (
         !direct &&
-        (!(ready[end] || (m === 24 && back[end])) ||
+        (!(ready[end] || (m === 24 ? back[end] : graze[end])) ||
           first < end - 14 ||
           (!held && ready[wait + 1] && recent >= wait + 1 - 14))
       )

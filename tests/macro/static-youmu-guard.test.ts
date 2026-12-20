@@ -101,14 +101,14 @@ test('guard dispatch on the last two ticks distinguishes BE, jump and hitstop', 
 });
 test('reblocking a jab resets the same guard and stops the wait on a different guard', () => {
   for (const [id, age, attack, bits] of [
-    [150, 1, 330, 23],
+    [150, 1, 330, 8071],
     [151, 5, 300, 7],
   ]) {
     const s = guard(id, age);
     s.players[1].positionX = s.players[0].positionX + 60;
     setForecastAction(s, data, 1, attack);
     const result = compare(s);
-    assert.equal(result.delayMask[8], 0);
+    assert.equal(result.delayMask[8], id === 150 ? 1 << 15 : 0);
     assert.equal(result.delayMask[21], bits);
   }
 });
@@ -122,13 +122,13 @@ test('a pending 510 projectile extends guard before the original release', () =>
   for (let i = 0; i < 9; i++) tick(4, 0);
   const result = compare(s);
   assert.equal(result.delayMask[8], 0);
-  assert.equal(result.delayMask[21], 47);
+  assert.equal(result.delayMask[21], 63743);
 });
 test('guard handles crossing, air landing and a stale spell lock', () => {
   const cross = guard();
   cross.players[1].positionX = cross.players[0].positionX - 200;
   const result = compare(cross);
-  assert.equal(result.delayMask[8], 16);
+  assert.equal(result.delayMask[8], 1 << 10);
   assert.equal(result.delayMask[9], 0);
   const air = guard(158, 0);
   air.players[0].positionY = 10;
@@ -136,7 +136,7 @@ test('guard handles crossing, air landing and a stale spell lock', () => {
   assert.equal(compare(air).delayMask[23], 0);
   const lock = guard(151, 0);
   lock.players[0].mem[2062] = 1;
-  assert.equal(compare(lock).delayMask[21], 31);
+  assert.equal(compare(lock).delayMask[21], 8191);
 });
 
 test('Reimu 414 re-arms during air guard and adds hitstop to the later BE buckets', async () => {
@@ -155,10 +155,10 @@ test('Reimu 414 re-arms during air guard and adds hitstop to the later BE bucket
   assert.equal(p.actionId, 158);
   assert.equal(p.hitstop, 0);
   const result = compare(s, matchup);
-  assert.equal(result.delayMask[23], 56);
+  assert.equal(result.delayMask[23], 65528);
   assert.deepEqual(
     result.plans[23]?.slice(3).map((plan) => plan && !plan.hold && plan.wait),
-    [8, 12, 18],
+    Array.from({ length: 13 }, (_, i) => 7 + i),
   );
 });
 
@@ -173,16 +173,16 @@ test('a buffered follow-up jab shifts the 2DD delay buckets across hitstop', () 
   assert.equal(p.hitstop, 2);
   assert.equal(q.inputData.bufferedKeyInput.a, 1);
   const result = compare(s, data, [21, 24]);
-  assert.equal(result.delayMask[21], 23);
-  const plan = result.plans[21]?.[4];
+  assert.equal(result.delayMask[21], 16143);
+  const plan = result.plans[21]?.[8];
   assert.ok(plan && !plan.hold);
   assert.equal(plan.wait, 19);
 });
 test('BE max spirit threshold uses the current weather', () => {
   for (const [spirit, weather, bits] of [
     [199, 21, 0],
-    [200, 21, 31],
-    [199, 0, 31],
+    [200, 21, 8191],
+    [199, 0, 8191],
   ]) {
     const s = guard(151, 0),
       p = s.players[0];
@@ -198,7 +198,7 @@ test('Sakuya alternating stop changes dispatch parity and survives Wire v4 tail 
     [200, 0, 1],
     [199, 0, 0],
     [200, 4, 0],
-    [4, 1, 31],
+    [4, 1, 1023],
   ]) {
     const s = startMatch(matchup, 5, 7, 14, 2),
       [p, q] = s.players,

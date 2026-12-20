@@ -10,7 +10,7 @@ import {
 } from '../../contracts/index.ts';
 import { DELAY_BUCKETS, MACRO_COUNT, MACRO_NAMES, MACRO_OUTCOME } from '../../macro/vocabulary.ts';
 
-test('action IDs, outcomes and delay buckets match the legacy vocabulary', () => {
+test('action IDs, outcomes and delay buckets match the dense vocabulary', () => {
   const actions = loadActionContract();
   assert.equal(actions.schemaVersion, 1);
   assert.equal(actions.macroNames.length, MACRO_COUNT);
@@ -40,7 +40,11 @@ test('the observation registry specifies dense values, tokens and masked entity 
 
 test('the worker contract specifies a versioned header and semi-MDP transitions', () => {
   const protocol = loadWorkerProtocolContract();
-  assert.equal(protocol.schemaVersion, 7);
+  assert.equal(protocol.schemaVersion, 8);
+  assert.equal(
+    protocol.decisionPayload.find(({ name }) => name === 'delayMask')?.encoding,
+    'uint16[55]:bits0-15',
+  );
   assert.equal(protocol.recurrentSemantics.resetOnRound, true);
   assert.equal(
     protocol.packets.step.fields.at(-1)?.encoding,

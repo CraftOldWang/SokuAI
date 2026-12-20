@@ -53,7 +53,7 @@ def cli(algorithm: str, out: Path, *options: str, variant: str = "v1") -> list[s
 )
 def test_two_persistent_workers(tmp_path: Path, route2: bool, static: bool) -> None:
     """验证常驻进程按新版协议返回两路战斗帧。"""
-    assert PROTOCOL.schemaVersion == 7
+    assert PROTOCOL.schemaVersion == 8
     ids = (
         load_recipe(Path("ml/train/recipes/youmu_bc_route2.json")).blockIds
         if route2
@@ -86,7 +86,7 @@ def test_two_persistent_workers(tmp_path: Path, route2: bool, static: bool) -> N
             assert len(first.macro_mask) == len(first.delay_mask) == 55
             assert set(first.macro_mask) == {0, 1}
             assert first.macro_mask[1] and first.delay_mask[1] & 1
-            assert max(first.delay_mask) < 64
+            assert max(first.delay_mask) < 65536
             assert client.reset({8: EpisodeSpec(12, str(path))})[8].round_start
             pool.submit(i, [(7, 1, 0), (8, 1, 0)])
         for i in (1, 0):

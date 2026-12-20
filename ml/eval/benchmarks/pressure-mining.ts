@@ -4,7 +4,7 @@ import { guard, crush, stance, defenderMove } from './pressure-engine.ts';
 import { names } from '../../analyzers/action-names.ts';
 export { names };
 export const name = (id: number) => (id === null ? '来源未定位' : (names[id] ?? String(id)));
-export const buckets = [0, 1, 2, 4, 8, 14];
+export { DELAY_BUCKETS as buckets } from '../../../macro/vocabulary.ts';
 export const gapBin = (g: number) =>
   g === null
     ? 'unmeasured'

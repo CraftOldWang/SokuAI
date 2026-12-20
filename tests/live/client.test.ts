@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -15,7 +16,12 @@ import {
   encodeTick,
 } from '../../battle/live/wire.ts';
 import { nearestCoverShot } from '../../macro/mechanics/myon.ts';
-import { bridgeInput, LiveRunner, LiveStateAdapter, neutralTick } from '../../agents/neural/live.ts';
+import {
+  bridgeInput,
+  LiveRunner,
+  LiveStateAdapter,
+  neutralTick,
+} from '../../agents/neural/live.ts';
 import { loadModel } from '../../agents/neural/policy.ts';
 import { replayTick } from './replay.ts';
 
@@ -38,7 +44,7 @@ test(
   { timeout: 30000 },
   async (t) => {
     const { port, connection } = await loopback(t);
-    const model = 'models/youmu_ppo_macro_v5_3_final.json';
+    const model = migratedActor('models/youmu_ppo_macro_v5_3_final.json');
     const data = await loadMatchData();
     const state = startMatch(data);
     const reference = new LiveRunner(await loadModel(model), data, 1);
@@ -141,7 +147,7 @@ test('live projection normalizes stalls and exits and clears history after match
 
 test('continuous live matches resume after exit with a new opponent or a rematch', async () => {
   const data = await loadMatchData([0, 5]);
-  const policy = await loadModel('models/youmu_ppo_macro_v5_3_final.json');
+  const policy = await loadModel(migratedActor('models/youmu_ppo_macro_v5_3_final.json'));
   const runner = new LiveRunner(policy, data, 1);
   let seq = 0;
   function frame(phase: number, opponent: number, controlled = 5) {

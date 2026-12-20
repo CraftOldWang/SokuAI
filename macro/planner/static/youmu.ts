@@ -358,7 +358,7 @@ export function planYoumuStatic(f: PlannerFacts, data: BattleData, options: Opti
   const ctx = prepareStatic(f, data, options);
   const y = f.youmu!;
   const macroMask = options.macroMask ?? new Uint8Array(MACRO_COUNT);
-  const delayMask = options.delayMask ?? new Uint8Array(MACRO_COUNT);
+  const delayMask = options.delayMask ?? new Uint16Array(MACRO_COUNT);
   macroMask.fill(0);
   delayMask.fill(0);
   const plans = new Array<(MacroPlan | undefined)[] | undefined>(MACRO_COUNT);

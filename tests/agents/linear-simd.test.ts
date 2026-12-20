@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 import fs from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -52,7 +53,7 @@ test('frozen v5 and generic opponents emit identical sampled inputs with SIMD', 
         'models/youmu_ppo_macro_v5_3_final.json',
         'models/reimu_ppo_macro_v3_4_normal_final.json',
       ].map(async (file, i) =>
-        createAgent(await loadModel(file), {
+        createAgent(await loadModel(migratedActor(file)), {
           data,
           side: i === 0 ? 0 : 1,
           rng: makeRng(seed + i),

@@ -359,7 +359,7 @@ export function plansFor(state, side, { data, charId }) {
 export function extractMacroMasks(state, side, options) {
   const plans = plansFor(state, side, options);
   const macroMask = options.macroMask ?? new Uint8Array(MACRO_COUNT),
-    delayMask = options.delayMask ?? new Uint8Array(MACRO_COUNT);
+    delayMask = options.delayMask ?? new Uint16Array(MACRO_COUNT);
   macroMask.fill(0);
   delayMask.fill(0);
   let legalMacroCount = 0,

@@ -109,7 +109,7 @@ test('recipe can disable all shaping, and accounting always checks the inclusive
   assert.throws(() => rewardFromRecipe({ rewardTerms: ['unknown'] }));
 });
 test('decision coordinates survive encoding including forced spans and frame zero', () => {
-  const masks = { delayMask: Uint8Array.of(1), isCancelContext: false };
+  const masks = { delayMask: Uint16Array.of(1), isCancelContext: false };
   for (const reason of [null, 'forced-wait']) {
     const label = { macro: 0, bucket: 0, dt: 3, reason, roundIndex: 2, frameIndex: 0 };
     const row = encodeMacroStep(label, masks);

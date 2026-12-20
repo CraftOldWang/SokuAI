@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -63,7 +64,7 @@ test('Wire v4 replay parity with static Route 2, from packet bytes to Input byte
     });
   }
   const actual = existsSync(model);
-  const policy = actual ? await loadModel(model) : await syntheticActor();
+  const policy = actual ? await loadModel(migratedActor(model)) : await syntheticActor();
   const times: number[] = [];
   const overBudget: { replay: string; frame: number; ms: number }[] = [];
   let maxDiff = 0,
@@ -111,7 +112,8 @@ test('Wire v4 replay parity with static Route 2, from packet bytes to Input byte
           new URL('../../models/youmu_ppo_macro_' + version + '_final.json', import.meta.url),
         );
         if (version === 'fixture' ? !actual : !existsSync(path)) continue;
-        const actor = version === 'fixture' ? await syntheticActor() : await loadModel(path);
+        const actor =
+          version === 'fixture' ? await syntheticActor() : await loadModel(migratedActor(path));
         extra.push(pair(actor, version));
       }
     }
@@ -201,9 +203,10 @@ test('Wire v4 replay parity with static Route 2, from packet bytes to Input byte
       );
       const masks = spy.watch(() => planYoumuStatic(facts, data, settings));
       assert.equal(masks.macroMask.length, 55);
+      assert.ok(masks.delayMask instanceof Uint16Array);
       assert.equal(masks.delayMask.length, 55);
       matches.macro += +expected.macroMask.every((v, i) => v === masks.macroMask[i]);
-      matches.delay += +expected.delayMask.every((v, i) => v === masks.delayMask[i] && v < 64);
+      matches.delay += +expected.delayMask.every((v, i) => v === masks.delayMask[i]);
       frame++;
     }
     for (const { version } of extra)

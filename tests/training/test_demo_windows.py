@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from training_fixtures import LAYOUT, write_demo_dataset
+from tests.helpers.training_fixtures import LAYOUT, write_demo_dataset
 
 from contracts import load_action_contract
 from ml.datasets.demo_windows import POOLS, DemoBatch, DemoSampler
@@ -85,7 +85,7 @@ def test_only_last_supervised_conversion_attack_is_finisher(tmp_path: Path, pool
     attack = names.index("A")
     (tmp_path / "macro.u8").write_bytes(bytes([attack, 1, attack, 1, attack, 1]))
     (tmp_path / "macro_masks.u8").write_bytes(bytes([1]) * len(names) * 6)
-    (tmp_path / "delay_masks.u8").write_bytes(bytes([3]) * len(names) * 6)
+    (tmp_path / "delay_masks.u16").write_bytes(bytes([3, 0]) * len(names) * 6)
     sampler = DemoSampler(
         tmp_path,
         block_ids=LAYOUT.block_ids,

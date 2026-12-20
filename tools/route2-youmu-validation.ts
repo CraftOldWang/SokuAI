@@ -391,7 +391,7 @@ async function humanValidation() {
       'frame_index.u32',
       'round_index.u32',
       'acts.i16',
-      'delay_masks.u8',
+      'delay_masks.u16',
     ].map(read),
   );
   const ids = [...train.keys()].slice(0, replays).filter((_, i) => i % shards === shard);
@@ -433,20 +433,20 @@ async function humanValidation() {
       assert.equal(s.players[side].characterId, 5);
       assert.equal(s.players[side].actionId, acts.readInt16LE(i * 4));
       assert.equal(s.players[1 - side].actionId, acts.readInt16LE(i * 4 + 2));
-      const delayMask = masks.subarray(i * MACRO_NAMES.length, (i + 1) * MACRO_NAMES.length);
+      const delayMask = new Uint16Array(
+        masks.buffer,
+        masks.byteOffset + i * MACRO_NAMES.length * 2,
+        MACRO_NAMES.length,
+      );
       const reference = {
         delayMask,
-        macroMask: delayMask.map((v) => Number(v !== 0)),
+        macroMask: Uint8Array.from(delayMask, (v) => Number(v !== 0)),
         isCancelContext: Boolean(flags[i] & 2),
         legalMacroCount: delayMask.filter(Boolean).length,
       };
       if (frame === selected[0].frame || (result.groups.human?.states ?? 0) % 101 === 0) {
         const current = extractYoumuMacroMasks(s, side, options);
-        assert.deepEqual(
-          Buffer.from(current.delayMask),
-          delayMask,
-          id + ' forecast replay drift at ' + frame,
-        );
+        assert.deepEqual(current.delayMask, delayMask, id + ' forecast replay drift at ' + frame);
         result.crossChecks++;
       }
       const actual = spy.watch(() => planYoumuStaticFromState(s, side, data, options));

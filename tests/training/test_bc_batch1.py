@@ -89,13 +89,13 @@ def test_delay_choices_and_split_losses(tmp_path: Path) -> None:
         run.model.get_parameter("delay_head.layers.2.bias")[1] = 1
     mask = torch.zeros(6, MACROS, dtype=torch.uint8)
     mask[:, [0, 28]] = 1
-    # Predicted buckets 1,1,0,1,5,1. Row 4 has two nonzero choices, row 5 only one.
-    bits = torch.tensor([3, 3, 33, 10, 32, 3], dtype=torch.uint8)
+    # Predicted buckets 1,1,0,1,14,1. Row 4 has two nonzero choices, row 5 only one.
+    bits = torch.tensor([3, 3, 16385, 18, 16384, 3], dtype=torch.int32)
     data = BCDataset(
         torch.zeros(6, 29),
         torch.empty(6, 0, dtype=torch.long),
         torch.tensor([28, 0, 0, 28, 28, 28]),
-        torch.tensor([1, 0, 5, 3, 5, 1]),
+        torch.tensor([1, 0, 14, 4, 14, 1]),
         torch.tensor([1.0, 0.5, 1.0, 1.0, 1.0, 1.0]),
         macro_mask=mask,
         delay_mask=bits[:, None] * mask,
@@ -215,6 +215,7 @@ def test_hold_repeat_and_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         layoutFingerprint=layout.fingerprint,
         totalMacroSteps=n,
         macroCount=MACROS,
+        delayBuckets=list(range(16)),
         forcedFlag=8,
         episodes=[{"start": 0, "group": 1}, {"start": 13, "group": 1}],
     )
@@ -223,8 +224,8 @@ def test_hold_repeat_and_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     (tmp_path / "tokens.i32").write_bytes(b"")
     (tmp_path / "targets.u16").write_bytes(b"".join(i.to_bytes(2, "little") for i in macros))
     (tmp_path / "flags.u8").write_bytes(bytes([1] * 14 + [9, 1]))
-    for key in ("macro", "delay"):
-        (tmp_path / f"{key}_masks.u8").write_bytes(bytes([1]) * MACROS * n)
+    (tmp_path / "macro_masks.u8").write_bytes(bytes([1]) * MACROS * n)
+    (tmp_path / "delay_masks.u16").write_bytes(bytes([1, 0]) * MACROS * n)
     data = BCDataset.load(tmp_path, repeat_weight=recipe.bcRepeatWeight)
     assert data.weights.tolist() == [1, 0.5, 1, 0.5, 1, 0.5] + [1] * 10
     config = tmp_path / "recipe.json"

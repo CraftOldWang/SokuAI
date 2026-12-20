@@ -55,7 +55,7 @@ const { isOnGround } = await import('../battle/queries/index.ts');
 const { makeRng } = await import('../agents/random.ts');
 const { startYoumuDeckMatch, selectDecks } = await import('../scenarios/decks/index.ts');
 const { extractMacroMasks } = await import('../macro/planner/generic.ts');
-const { MACRO_NAMES } = await import('../macro/vocabulary.ts');
+const { MACRO_NAMES, DELAY_COUNT } = await import('../macro/vocabulary.ts');
 const { MATCH_PHASE } = await import('../battle/constants/common.ts');
 const matches = [
   { characters: [5, character] as const, side: 1 as Side },
@@ -112,7 +112,11 @@ async function collect() {
         if (decisions >= count) return;
         const { delayMask } = extractMacroMasks(state, side, { data, charId: character });
         assert(delayMask[chosen], 'Forecast policy selected a macro outside its full mask');
-        tape.decisions.push([inputs.length / 2, Buffer.from(delayMask).toString('base64'), chosen]);
+        tape.decisions.push([
+          inputs.length / 2,
+          Buffer.copyBytesFrom(delayMask).toString('base64'),
+          chosen,
+        ]);
         decisions++;
       },
     });
@@ -158,7 +162,7 @@ async function loadPolicies() {
 async function* states(): AsyncGenerator<{
   state: BattleState;
   side: Side;
-  bits: Buffer;
+  bits: Uint16Array;
   chosen: number;
   seed: number;
 }> {
@@ -173,7 +177,13 @@ async function* states(): AsyncGenerator<{
       assert(index >= frame && index * 4 < words.length);
       for (; frame < index; frame++)
         tick(words.readUInt16LE(frame * 4), words.readUInt16LE(frame * 4 + 2));
-      yield { state, side, bits: Buffer.from(bits, 'base64'), chosen, seed };
+      yield {
+        state,
+        side,
+        bits: new Uint16Array(Uint8Array.from(Buffer.from(bits, 'base64')).buffer),
+        chosen,
+        seed,
+      };
     }
   }
 }
@@ -216,7 +226,7 @@ function maskMetrics() {
   };
 }
 type MaskMetrics = ReturnType<typeof maskMetrics>;
-function addMask(metrics: MaskMetrics, forecast: Uint8Array, staticBits: Uint8Array) {
+function addMask(metrics: MaskMetrics, forecast: Uint16Array, staticBits: Uint16Array) {
   metrics.states++;
   for (let m = 0; m < MACRO_NAMES.length; m++) {
     if (forecast[m] && staticBits[m]) {
@@ -267,7 +277,7 @@ async function score() {
     if (seeds.at(-1) !== seed) seeds.push(seed);
     if (total.states % 257 === 0)
       assert.deepEqual(
-        Buffer.from(extractMacroMasks(state, side, { data, charId: character }).delayMask),
+        extractMacroMasks(state, side, { data, charId: character }).delayMask,
         bits,
         'Deterministic replay did not reproduce the saved forecast mask',
       );
@@ -275,7 +285,7 @@ async function score() {
     assert.equal(delayMask.length, MACRO_NAMES.length);
     for (let m = 0; m < MACRO_NAMES.length; m++) {
       assert.equal(Boolean(macroMask[m]), Boolean(delayMask[m]));
-      for (let b = 0; b < 6; b++)
+      for (let b = 0; b < DELAY_COUNT; b++)
         assert.equal(Boolean(plans[m]?.[b]), Boolean(delayMask[m] & (1 << b)));
     }
     const bucket = scenario(state, side, chosen);

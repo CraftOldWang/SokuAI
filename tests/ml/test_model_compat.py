@@ -2,6 +2,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import torch
 
 from contracts import compute_contract_fingerprint, load_observation_contract
 from ml.networks import Policy, StateEncoder, load_checkpoint
@@ -81,8 +82,11 @@ def test_checkpoint_uses_selected_block_specs(
         ("track2/runs/youmu_ppo_t2_p1/u100/checkpoint.pt", TRACK2_BLOCKS),
     ],
 )
-def test_load_run_checkpoints(path: str, block_ids: tuple[str, ...]) -> None:
+def test_reject_old_training_checkpoints(path: str, block_ids: tuple[str, ...]) -> None:
     checkpoint = OUTPUT / path
     if not checkpoint.is_file():
         pytest.skip("Checkpoint is a local run artifact")
-    assert load_checkpoint(checkpoint).encoder.layout.block_ids == block_ids
+    data = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    assert tuple(data["recipe"]["blockIds"]) == block_ids
+    with pytest.raises(ValueError, match="fingerprint"):
+        load_checkpoint(checkpoint)

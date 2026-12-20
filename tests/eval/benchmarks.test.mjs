@@ -1,3 +1,4 @@
+import { migratedActor } from '../helpers/migrated-actor.ts';
 // 检查压制、连段、立回和受身评测的计分口径、样本隔离和报表。
 await import('../../ml/eval/benchmarks/pressure-engine.ts');
 
@@ -137,7 +138,7 @@ await import('../../ml/eval/benchmarks/pressure-engine.ts');
     const key = { side: 0, round: state.currentRound };
     const meta = { zone: 'mid', damage: 200, hits: 1, limit: 0, finisher: 300 };
     const policy = await loadModel(
-      resolve(import.meta.dirname, '../../models/youmu_ppo_macro_v5_3_final.json'),
+      migratedActor(resolve(import.meta.dirname, '../../models/youmu_ppo_macro_v5_3_final.json')),
     );
     const r = trial({ record: pack(key, state), key, meta, history: observer(data) }, policy, data);
     assert.equal(r.outcome, 'ko');
@@ -350,7 +351,7 @@ await import('../../ml/eval/benchmarks/pressure-engine.ts');
     const record = pack({ side: 0, round: state.currentRound, frame: state.frame }, state);
     const { loadModel } = await import('../../agents/neural/policy.ts');
     const policy = await loadModel(
-      resolve(import.meta.dirname, '../../models/youmu_ppo_macro_v5_3_final.json'),
+      migratedActor(resolve(import.meta.dirname, '../../models/youmu_ppo_macro_v5_3_final.json')),
     );
 
     for (const response of responses) {

@@ -5,8 +5,8 @@ from threading import Event, current_thread
 
 import pytest
 import torch
-from training_fixtures import LAYOUT as FIXTURE_LAYOUT
-from training_fixtures import OBS, Stub
+from tests.helpers.training_fixtures import LAYOUT as FIXTURE_LAYOUT
+from tests.helpers.training_fixtures import OBS, Stub
 
 from ml.networks import Policy, StateEncoder, create_layout
 from ml.rollout import RolloutCollector, Shard
@@ -40,14 +40,15 @@ def _packet():
                 validity.append(value)
     assert [len(dense), len(tokens), len(validity)] == [453, 32, 16]
     masks = tuple(i % 2 for i in range(MACROS))
-    delays = tuple(1 + (i * 7) % 63 for i in range(MACROS))
+    delays = tuple(1 << (i % 16) for i in range(MACROS))
     expected = Observation(tuple(dense), tuple(tokens), tuple(validity), masks, delays, True, True)
     payload = (
         pack("<I", 1)
         + SUMMARY.pack(2.5, 1, 0, 0, 1, 2, 3, 4, 5, 6, 4, 7, 8)
         + pack("<I", 17)
         + raw
-        + bytes((*masks, *delays, 1, 1))
+        + bytes(masks)
+        + pack(f"<{MACROS}HBB", *delays, 1, 1)
         + pack("<fIfBBB", -0.375, 4, 0.75, 0, 1, 1)
         + raw
         + b"\x01\x05"
@@ -103,9 +104,8 @@ def test_typed_decoder_still_rejects_invalid_packets():
         (start, pack("<f", float("nan")), "Nonfinite observation"),
         (masks, b"\x02", "Invalid action mask"),
         (masks, bytes(MACROS), "Invalid action mask"),
-        (masks + MACROS, b"\x40", "Invalid action mask"),
-        (masks + MACROS + 1, b"\x00", "Invalid action mask"),
-        (masks + 2 * MACROS + 1, b"\x02", "Invalid boolean"),
+        (masks + MACROS + 2, bytes(2), "Invalid action mask"),
+        (masks + 3 * MACROS + 1, b"\x02", "Invalid boolean"),
         (len(packet) - 2, b"\x02", "Invalid boolean"),
         (len(packet) - 1, b"\x02", "Invalid terminal outcome"),
     ):
@@ -129,7 +129,7 @@ def test_typed_decoder_still_rejects_invalid_packets():
         with pytest.raises(ValueError, match=reason):
             decode_result(data, LAYOUT, [17])
     # Resets have the same decision layout and must leave no bytes unconsumed.
-    reset = Decoder(pack("<I", 1) + packet[start - 4 : masks + 2 * MACROS + 2], LAYOUT, [17])
+    reset = Decoder(pack("<I", 1) + packet[start - 4 : masks + 3 * MACROS + 2], LAYOUT, [17])
     assert reset.decision(17).round_start
     reset.finish()
 

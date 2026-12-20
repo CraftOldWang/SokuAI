@@ -51,7 +51,7 @@ def dataset(tmp_path: Path) -> Path:
     bits[3, 1] = 2
     (tmp_path / "macro.u8").write_bytes(bytes(macro.tolist()))
     (tmp_path / "macro_masks.u8").write_bytes(bytes(mask.flatten().tolist()))
-    (tmp_path / "delay_masks.u8").write_bytes(bytes(bits.flatten().tolist()))
+    (tmp_path / "delay_masks.u16").write_bytes(bits.numpy().astype("<u2").tobytes())
     (tmp_path / "is_cancel.u8").write_bytes(bytes([1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0]))
     return tmp_path
 
@@ -201,7 +201,7 @@ def _dense_loss(model: Policy, batch: DemoBatch, weighted: bool) -> Tensor:
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("weighted", [False, True])
-@pytest.mark.parametrize("width,ieee_backward", [(32, True), (256, False)])
+@pytest.mark.parametrize("width,ieee_backward", [(32, True), (256, True), (256, False)])
 def test_packed_demo_loss_and_gradients(
     dataset: Path, device: str, weighted: bool, width: int, ieee_backward: bool
 ) -> None:
@@ -212,7 +212,7 @@ def test_packed_demo_loss_and_gradients(
     model = deepcopy(baseline)
     model.encoder.gru.flatten_parameters()
     expected = _dense_loss(baseline, batch, weighted)
-    # Compare small GRUs in strict IEEE FP32 (cuDNN defaults to TF32 during
+    # Compare both GRU widths in strict IEEE FP32 (cuDNN defaults to TF32 during
     # backward), and exercise the production width with the stock backend settings.
     with _gru_precision(ieee_backward and expected.is_cuda):
         torch.autograd.backward(expected)
@@ -244,7 +244,9 @@ def test_packed_demo_loss_and_gradients(
     assert batch.dense.grad[~valid].count_nonzero() == 0
     for p, q in zip(model.actor_parameters(), baseline.actor_parameters(), strict=True):
         assert p.grad is not None and q.grad is not None
-        torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=1e-5)
+        # Only the production CUDA backward path uses TF32 accumulation.
+        rtol = 1e-4 if device == "cuda" and not ieee_backward else 0
+        torch.testing.assert_close(p.grad, q.grad, rtol=rtol, atol=1e-5)
 
 
 @pytest.mark.parametrize("device", DEVICES)

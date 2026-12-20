@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 from torch import Tensor
-from training_fixtures import OBS, Stub
+from tests.helpers.training_fixtures import OBS, Stub
 
 from ml.networks.encoder import StateEncoder, _gru_precision
 from ml.rollout import RolloutCollector, Shard, TransitionBatch
@@ -116,12 +116,12 @@ def u200_case(folder):
         truncated=off,
         final_obs=[[None] * 8 for _ in range(128)],
         macro=torch.randint(55, shape, device=device),
-        delay=torch.randint(6, shape, device=device),
+        delay=torch.randint(16, shape, device=device),
         log_prob=torch.full(shape, -6.0, device=device),
         value=torch.randn(shape, device=device),
         next_value=torch.randn(shape, device=device),
         macro_mask=torch.ones((*shape, 55), dtype=torch.bool, device=device),
-        delay_mask=torch.full((*shape, 55), 63, device=device),
+        delay_mask=torch.full((*shape, 55), 65535, device=device),
         reset=reset,
         forced=off,
         valid=~off,

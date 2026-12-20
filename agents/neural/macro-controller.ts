@@ -201,7 +201,12 @@ export class MacroController {
       observation: this.observation(view),
       frame: view.frame,
       round: view.currentRound,
-      masks: { macroMask: mask, delayMask: mask, legalMacroCount: 1, isCancelContext: false },
+      masks: {
+        macroMask: mask,
+        delayMask: Uint16Array.from(mask),
+        legalMacroCount: 1,
+        isCancelContext: false,
+      },
       forced: true,
       resetRecurrent: this.#pendingReset,
       roundReset: this.#roundChanged,

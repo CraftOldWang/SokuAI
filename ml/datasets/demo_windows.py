@@ -222,7 +222,7 @@ class DemoSampler:
             column("macro.u8", torch.uint8),
             column("delay.u8", torch.uint8),
             column("macro_masks.u8", torch.uint8, MACROS),
-            column("delay_masks.u8", torch.uint8, MACROS),
+            column("delay_masks.u16", torch.uint16, MACROS).int(),
             column("is_cancel.u8", torch.uint8),
             column("supervise_mask.u8", torch.uint8),
         )
