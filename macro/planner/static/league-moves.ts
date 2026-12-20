@@ -28,3 +28,41 @@ export const leagueMoves: Record<number,LeagueMoves> = {
   18: {"slots":[1,0,3,2],"ground":[300,330,303,304,302,0,400,402,401,410,412,411,305,408,418],"air":[306,0,308,0,307,309,404,406,405,414,416,415],"dashStart":[1,1,1],"farNormalDistance":180,"moveRows":[[520,521,500,501,560,561,540,541,522,523,0,0,562,563,542,543],[520,521,500,501,560,561,540,541,522,523,0,0,562,563,542,543],[525,526,505,506,565,566,545,546,0,0,505,506,567,568,0,0],[530,531,510,0,570,571,550,551,0,0,0,0,572,573,552,553]],"cards":{"100":500,"101":520,"102":540,"103":560,"104":505,"105":525,"106":545,"107":565,"108":510,"109":530,"110":550,"111":570,"200":600,"201":601,"203":603,"204":604,"205":605,"206":606,"207":607,"208":608,"209":609,"210":610,"211":611,"212":612,"213":613,"214":614},"airCards":{"101":522,"102":542,"103":562,"104":505,"107":567,"110":552,"111":572,"200":650,"203":653,"205":655,"209":659,"210":610,"212":662}},
   19: {downFlight:false,"slots":[2,1,0,3],"ground":[300,330,0,331,302,0,400,0,401,410,0,411,305,408,418],"air":[306,0,308,0,307,309,404,406,405,414,416,415],"dashStart":[21,21,21],"farNormalDistance":90,"moveRows":[[0,0,520,0,0,0,560,561,542,543,0,0,502,503,0,0],[0,0,520,0,0,0,560,561,542,543,0,0,502,503,0,0],[0,0,0,0,505,506,565,566,547,548,527,528,0,0,0,0],[0,0,0,0,510,511,0,0,552,553,532,533,0,0,0,0]],"cards":{"101":520,"103":560,"104":505,"107":565,"108":510,"200":600,"202":602,"204":604,"206":606,"208":608},"airCards":{"100":502,"102":542,"105":527,"106":547,"109":532,"110":552,"201":651,"203":653,"204":654,"207":657,"209":659}},
 };
+
+// Suwako dispatches a different set of normals and skills below the surface.
+// Rows correspond to base, first alternate and second alternate skills.
+const submergedNormals = [303, 303, 303, 304, 332, 0, 402, 402, 403, 412, 412, 412];
+const submergedSkills = [
+  [0, 0, 522, 0, 0, 0, 562, 563],
+  [0, 0, 525, 526, 507, 508, 0, 0],
+  [0, 0, 0, 0, 512, 513, 0, 0],
+];
+// During forward dash, 623C dispatches 522 (623B below the surface).
+// The 236 input can be intercepted by an earlier 623 in the buffer.
+export const suwakoDashSkills = [
+  [0, 0, 520, 522, 500, 501, 0, 0],
+  [545, 546, 0, 0, 0, 0, 567, 568],
+  [550, 551, 0, 0, 0, 0, 0, 0],
+] as const;
+export function submergedMove(m: number, variant: number) {
+  return m < 40 ? submergedNormals[m - 28] : submergedSkills[variant][m - 43];
+}
+export function submerged(action: number, frame: number) {
+  return (
+    (action === 1 && frame >= 12) ||
+    action === 2 ||
+    (action === 3 && frame < 14) ||
+    [156, 303, 304, 331, 332, 402, 403, 412].includes(action)
+  );
+}
+
+// Aya's alternate 22 dispatches three distinct sequences under the same ID.
+// A is available at level one, B at two and C at three.
+export const ayaFollowups = [
+  { macro: 28, sequence: 3, level: 1 },
+  { macro: 34, sequence: 0, level: 2 },
+  { macro: 37, sequence: 6, level: 3 },
+] as const;
+export function ayaFollowup(character: number, action: number, sequence: number) {
+  return character === 11 && action >= 550 && action <= 553 && sequence === 5;
+}

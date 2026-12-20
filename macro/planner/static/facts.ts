@@ -197,6 +197,7 @@ export interface PlannerFacts {
   attackLock: number;
   skillLock: number;
   skills: readonly number[];
+  ayaFollowupLevel: number;
   usedSkills: readonly number[];
   flightTimer: number;
   charge: number;
@@ -295,6 +296,7 @@ export function extractBattleFacts(state: BattleState, side: Side, data: BattleD
     attackLock: readActorInt16(p, 2124),
     skillLock: readActorInt16(p, 1316),
     skills: Array.from(p.mem.subarray(1700, 1716)),
+    ayaFollowupLevel: p.mem[1742],
     usedSkills: Array.from(p.mem.subarray(2048, 2053)),
     flightTimer: readActorInt16(p, 2006),
     charge: charge(p),

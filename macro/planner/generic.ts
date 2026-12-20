@@ -10,6 +10,7 @@ import {
   inRange,
   character,
   charge,
+  variant,
   lockedAttack,
   cardOnlyDecision,
 } from '../mechanics/generic.ts';
@@ -37,6 +38,14 @@ import {
   type Wait,
 } from '../timeline/generic.ts';
 import { MACRO_NAMES, DELAY_BUCKETS, MACRO_COUNT } from '../vocabulary.ts';
+import { normalWords, motions as motion, bufferedAirDash } from './generic-input.ts';
+import {
+  ayaFollowup,
+  ayaFollowups,
+  submergedMove,
+  suwakoDashSkills,
+  leagueMoves,
+} from './static/league-moves.ts';
 
 const fighting = MATCH_PHASE.FIGHTING;
 /** 战斗数据决定可试招式，可指定角色校验并传入两组可复用掩码。 */
@@ -52,6 +61,7 @@ type Variants = readonly Words[];
 interface Profile {
   ground: Table;
   air: Table;
+  dashSkills?: Table;
   moves: Map<number, { moveLock: number; minSpirit?: number }>;
   attacks: { words: Variants; dashing: Variants }[];
   available: Record<'ground' | 'air', (Set<number> | undefined)[]>;
@@ -92,13 +102,6 @@ type PreviousPlayer = Entry & {
   mem: { [offset: number]: number };
 };
 type Receipt = PlayerState | FighterReceipt | Entry;
-const normalWords = [16, 20, 18, 26, 24, 17, 32, 34, 40, 64, 66, 72];
-const motion = [
-  [2, 10, 8],
-  [8, 2, 10],
-  [2, 6, 4],
-  [2, 0, 2],
-];
 const fly = [6, 2, 10, 4, 8, 5, 1, 9];
 const jump = [1, 9, 5];
 const border = [2, 6, 8, 4];
@@ -112,8 +115,14 @@ export const entered = (old: Entry, p: Entry) =>
   (p.currentFrame === 0 &&
     p.poseFrame === 0 &&
     (old.currentFrame > 0 || old.sequenceId !== p.sequenceId));
+// Pose changes end a hold. A command starts a new action or restarts
+// sequence zero. Landing, flight and wake-up advance internally.
+function commandEntered(old: Entry, p: Entry) {
+  return entered(old, p) && (old.actionId !== p.actionId || p.sequenceId === 0);
+}
 const cache = new WeakMap<BattleData, Map<number, CharacterCache>>();
 const HOLD = Object.freeze({ hold: true });
+const followupIds = new Set([554]);
 const IMMEDIATE = [0];
 const isSkillCard = (id: number) => inRange(id, 100, 199);
 function attackWords(m: number, p: PlayerState, dashTicks = 1): number[] {
@@ -132,6 +141,10 @@ function wordVariants(base: Words): Variants {
     variants.push(words, words.length === 1 ? Object.freeze([0, words[0]]) : words);
   }
   return Object.freeze(variants);
+}
+function bufferedAttack(p: PlayerState, word: number) {
+  const { bufferedKeyInput: keys, bufferTimer } = p.inputData;
+  return bufferTimer > 0 && (word & 16 ? keys.a : word & 32 ? keys.b : keys.c);
 }
 function availableWords(variants: Variants, facing: number, previous: number) {
   const index = facing > 0 ? 2 : 0;
@@ -233,13 +246,27 @@ function profile(data: BattleData, p: PlayerState) {
       )
         continue;
       seen.add(receipt);
-      result.moves.set(receipt, {
-        moveLock: moveSequences(data, id, receipt)![0].moveLock,
-        minSpirit: m >= 34 ? 200 : 0,
-      });
-      const table = result[stance];
-      if (!table.has(m)) table.set(m, new Set());
-      table.get(m)!.add(receipt);
+      register(result[stance], m, receipt);
+    }
+  }
+  function register(table: Table, m: number, action: number) {
+    if (!action) return;
+    const move = moveSequences(data, id, action)?.[0];
+    if (!move) return;
+    result.moves.set(action, { moveLock: move.moveLock, minSpirit: m >= 34 ? 200 : 0 });
+    if (!table.has(m)) table.set(m, new Set());
+    table.get(m)!.add(action);
+  }
+  // Neutral probes cannot observe the submerged stance. Keep the shared
+  // receipts here and verify dispatch against the live frame during planning.
+  if (id === 19) {
+    result.dashSkills = new Map();
+    for (let m = 28; m <= 39; m++) register(result.ground, m, submergedMove(m, 0));
+    for (let m = 43; m <= 50; m++) {
+      const slot = leagueMoves[id].slots[(m - 43) >> 1];
+      const v = variant(p, slot, skillSlots(id));
+      register(result.ground, m, submergedMove(m, v));
+      register(result.dashSkills, m, suwakoDashSkills[v][m - 43]);
     }
   }
   // Some dashes have a startup before accepting an attack. Discard receipts
@@ -405,7 +432,7 @@ export function receipt(
     const event = cardEvent(old, p);
     return m === 54 ? event === 'upgrade' : event === 'card' || event === 'penny';
   }
-  if (!entered(old, p)) return false;
+  if (!commandEntered(old, p)) return false;
   if (inRange(m, 28, 50)) return !!ids?.has(id) || (m === 28 && inRange(id, 320, 329));
   if (inRange(m, 5, 7)) return id === m + 1;
   if (inRange(m, 8, 10)) return id === m + 200 || (m < 10 && id === m + 203);
@@ -627,7 +654,13 @@ export function createLazyPlanSession(
       metadata = profile(data, p);
       table = metadata.available[ground ? 'ground' : 'air'];
     }
-    const ids = table[m];
+    let ids = table[m];
+    if (ayaFollowup(p.characterId, p.actionId, p.sequenceId)) {
+      const follow = ayaFollowups.find((x) => x.macro === m);
+      if (follow && inRange(p.mem[1742], follow.level, 127)) ids = followupIds;
+    }
+    if (m >= 43 && attack && p.actionId === 200 && metadata.dashSkills)
+      ids = metadata.dashSkills.get(m);
     if ((attack && !ids) || (card && !metadata.cards.has(top))) return null;
     if (attack) {
       const spec = metadata.attacks[m];
@@ -673,7 +706,21 @@ export function createLazyPlanSession(
       const wait = guardEscape ? guardWait(offset) : delayed(b);
       const old = wait?.node.state.players[side];
       if (!wait || !old || old.actionId !== p.actionId) continue;
-      const variants = escape ? borderWords(m, old, guardWord) : card ? cardWords(m, old) : null;
+      let variants = escape ? borderWords(m, old, guardWord) : card ? cardWords(m, old) : null;
+      // A press stored during hitstop or dash startup can already dispatch.
+      // Verify the short input first and keep release/repress as a fallback.
+      if (
+        words &&
+        ((!ground &&
+          inRange(m, 11, 12) &&
+          bufferedAirDash(old.inputData.commandInputBuffer, words[1])) ||
+          (!wait.wall &&
+            inRange(m, 28, 42) &&
+            words.length === 2 &&
+            words[0] === 0 &&
+            bufferedAttack(old, words[1])))
+      )
+        variants = [[words[1]], words];
       const single = highJump ? jumpVariants[m - 5][old.direction > 0 ? 2 : 0] : words;
       for (let i = 0; i < (variants?.length ?? 1); i++) {
         const input = variants ? variants[i] : single!;
@@ -806,6 +853,17 @@ export function resolveGenericTopCard(state: BattleState, side: Side, options: G
   };
 }
 
+function attackMacro(table: Table, id: number, word: number) {
+  let fallback = null;
+  for (const [m, ids] of table) {
+    if (!ids.has(id)) continue;
+    fallback ??= m;
+    if (m < 40 && normalWords[m - 28] === (word & 127)) return m;
+    if (m >= 43 && (word & 96) === (m % 2 ? 32 : 64)) return m;
+  }
+  return fallback;
+}
+
 /** 将换牌、用卡或新动作映射回宏，无法确定宏时保留原动作编号。 */
 export function labelGenericEvent(
   old: PlayerState,
@@ -817,12 +875,25 @@ export function labelGenericEvent(
   if (receipt(52, old, p) && old.hand.cards.length > 1) return { macro: 52, id, kind: 'cycle' };
   const kind = cardEvent(old, p);
   if (kind) return { macro: kind === 'upgrade' ? 54 : 51, id, kind };
-  if (!entered(old, p)) return null;
+  if (!commandEntered(old, p)) return null;
   if (inRange(id, 300, 599)) {
     const tables = profile(data, old);
-    const table = tables[old.positionY > 0 ? 'air' : 'ground'];
-    for (const [m, ids] of table) if (ids.has(id)) return { macro: m, id, kind: 'entry' };
-    return { macro: inRange(id, 320, 329) ? 28 : null, id, kind: 'entry' };
+    if (inRange(id, 320, 329)) return { macro: 28, id, kind: 'entry' };
+    if (id === 554 && ayaFollowup(old.characterId, old.actionId, old.sequenceId)) {
+      const follow = ayaFollowups.find((x) => x.sequence === p.sequenceId);
+      return { macro: follow?.macro ?? null, id, kind: 'entry' };
+    }
+    // Landing can precede dispatch. Prefer the starting stance and use
+    // the other table only if the action is missing from the first.
+    const air = old.positionY > 0;
+    const word = world(p.prevWord, old.direction);
+    const dash =
+      old.actionId === 200 && tables.dashSkills ? attackMacro(tables.dashSkills, id, word) : null;
+    const macro =
+      dash ??
+      attackMacro(air ? tables.air : tables.ground, id, word) ??
+      attackMacro(air ? tables.ground : tables.air, id, word);
+    return { macro, id, kind: 'entry' };
   }
   if (id === 214) {
     const dir = world(p.prevWord & 15, p.direction),

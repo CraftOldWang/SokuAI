@@ -1,4 +1,4 @@
-// 独立的旧版逐帧预言机，仅随动作契约更新持续动作节奏。
+// 独立的旧版逐帧预言机，逐帧检查指令起点与持续动作节奏。
 import { advance, copy, startMatch } from '../../battle/engine.ts';
 import { replayStepper } from '../../battle/engine.ts';
 import {
@@ -206,6 +206,8 @@ function receipt(m, old, p, ids) {
     if (skill) return consumed && inRange(id, 500, 599) && entered(old, p);
     return inRange(id, 600, 699) ? id !== old.actionId : consumed;
   }
+  // A later animation sequence is not a new command.
+  if (id === old.actionId && p.sequenceId !== 0) return false;
   if (!entered(old, p)) return false;
   if (inRange(m, 28, 50)) return ids?.has(id) || (m === 28 && inRange(id, 320, 329));
   if (inRange(m, 5, 7)) return id === m + 1;
@@ -311,6 +313,14 @@ export function plansFor(state, side, { data, charId }) {
         const start = wait?.node.state.players[side];
         if (!start || start.actionId !== p.actionId) break;
         let variants = [words];
+        // Independently try the last tap against the engine before replaying
+        // the full double tap. No planner history matcher is used here.
+        if (!ground && (m === 11 || m === 12)) variants.unshift([words.at(-1)]);
+        if (!wait.wall && m >= 28 && m <= 42 && words.length === 2 && words[0] === 0) {
+          const key = words[1] & 16 ? 'a' : words[1] & 32 ? 'b' : 'c';
+          if (start.inputData.bufferTimer > 0 && start.inputData.bufferedKeyInput[key])
+            variants.unshift([words[1]]);
+        }
         if (escape) {
           const press = 128 | world(border[m - 21], start.direction);
           variants = [[press], start.prevWord & 128 ? [back, press] : [128 | back, back, press]];

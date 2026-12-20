@@ -1,5 +1,11 @@
 import { cardTarget } from './cards.ts';
-import { leagueMoves } from './league-moves.ts';
+import {
+  ayaFollowup,
+  ayaFollowups,
+  submerged,
+  submergedMove,
+  leagueMoves,
+} from './league-moves.ts';
 import type { BattleData, BattleState, Side } from '../../../battle/types.ts';
 import { fromEgoWord } from '../../../battle/queries/index.ts';
 import type { MacroPlan } from '../../../contracts/index.ts';
@@ -9,15 +15,9 @@ import { extractBattleFacts, type PlannerFacts } from './facts.ts';
 import { buildMoveTable, skillTarget, type MoveTable } from './move-table.ts';
 import { motionAllowed } from './input.ts';
 import { buildTimeline, type StaticTimeline, type PoseTick } from './timeline.ts';
+import { normalWords as normal, motions, bufferedAirDash } from '../generic-input.ts';
 
 const hold: MacroPlan = Object.freeze({ hold: true });
-const normal = [16, 20, 18, 26, 24, 17, 32, 34, 40, 64, 66, 72];
-const motions = [
-  [2, 10, 8],
-  [8, 2, 10],
-  [2, 6, 4],
-  [2, 0, 2],
-];
 const border = [2, 6, 8, 4];
 const fly = [6, 2, 10, 4, 8, 5, 1, 9];
 
@@ -86,15 +86,6 @@ function target(f: PlannerFacts, t: MoveTable, tick: PoseTick, m: number, offset
       ? 180 + m - 25
       : 0;
   }
-  if (
-    tick.transition &&
-    !released &&
-    ((id === m + 1 && m <= 7) ||
-      ((id === m + 200 || (m < 10 && id === m + 203)) && m >= 8 && m <= 10) ||
-      (inRange(m, 11, 12) && id === m + 191) ||
-      (id === 214 && m >= 13 && m <= 20))
-  )
-    return id;
   if (!cancel && !high) return 0;
   if (m >= 5 && m <= 10) {
     if (!ground) return 0;
@@ -120,6 +111,17 @@ function target(f: PlannerFacts, t: MoveTable, tick: PoseTick, m: number, offset
     return id === dash && sequence < 2 ? 0 : dash;
   }
   if (!cancel || f.attackLock) return 0;
+  if (ayaFollowup(c, id, sequence)) {
+    const follow = ayaFollowups.find((x) => x.macro === m);
+    if (follow)
+      return f.sequenceId === sequence &&
+        f.currentFrame + offset >= 8 &&
+        f.ayaFollowupLevel >= follow.level &&
+        f.ayaFollowupLevel < 128 &&
+        t.ids[554]
+        ? 554
+        : 0;
+  }
   if (m === 51 || m === 54) return contact ? cardTarget(f, t, tick, m) : 0;
   if (m >= 34 && m <= 39 && tick.spirit < 200) return 0;
   if (m >= 43) {
@@ -130,6 +132,11 @@ function target(f: PlannerFacts, t: MoveTable, tick: PoseTick, m: number, offset
     return lock <= 50 || (id >= 500 && !f.usedSkills[slot]) ? move : 0;
   }
   if (ground !== f.grounded) return 0;
+  if (c === 19 && id === 200 && (m < 40 || sequence !== 1)) return 0;
+  if (c === 19 && ground && m < 40 && submerged(id, f.currentFrame + offset)) {
+    const move = submergedMove(m, 0);
+    return contact && lock <= (t.locks[move] ?? -1) ? move : 0;
+  }
   let move = (ground ? t.ground : t.air)[m - 28];
   if (c === 5 && ground && m === 30 && Math.abs(f.relativeX + f.relativeSpeedX * offset) > 80)
     move = 311;
@@ -144,6 +151,9 @@ function target(f: PlannerFacts, t: MoveTable, tick: PoseTick, m: number, offset
     [28, 29, 30, 34, 35, 37, 38].includes(m)
   )
     return move;
+  // Remilia chains j.A into 325 on contact, including during hitstop
+  // once the delay has advanced to an actionable frame.
+  if (m === 28 && !ground && c === 6 && id === 306 && t.ids[325]) return 325;
   if (m === 28 && ground) {
     const chain = id === 300 ? 320 : inRange(id, 320, 328) ? id + 1 : 0;
     if (chain && t.locks[chain] !== undefined) return chain;
@@ -237,13 +247,30 @@ export function planGenericStatic(f: PlannerFacts, t: MoveTable, timeline: Stati
       (m === 54 && !inRange(f.card, 100, 199))
     )
       continue;
-    const words = recipe(f, m);
+    const base = recipe(f, m);
     const guardJump = guard && inRange(m, 8, 10),
       delayed = cancel || guardJump;
     for (let b = 0; b < (delayed ? DELAY_BUCKETS.length : 1); b++) {
       const offset = DELAY_BUCKETS[b];
       if (offset && ticks[offset - 1]?.released) continue;
       const wait = offset ? offset + freeze : 0;
+      const immediate = offset - (wait ? 0 : freeze);
+      let words = base;
+      const bufferedAttack =
+        !wait &&
+        inRange(m, 28, 42) &&
+        base.length === 2 &&
+        base[0] === 0 &&
+        f.bufferTimer > 0 &&
+        base[1] & f.buffered & 112;
+      const bufferedDash =
+        !ground && inRange(m, 11, 12) && bufferedAirDash(f.history, base[1], wait);
+      if (
+        (bufferedAttack || bufferedDash) &&
+        ticks[immediate] &&
+        target(f, t, ticks[immediate], m, immediate)
+      )
+        words = [base[1]];
       const index = offset + words.length - 1 - (wait ? 0 : freeze);
       const tick = ticks[index];
       if (!tick) continue;
@@ -264,18 +291,9 @@ export function planGenericStatic(f: PlannerFacts, t: MoveTable, timeline: Stati
       if (tick.contactTick >= offset && tick.contactTick >= 0 && !tick.released) continue;
       // A landing can turn the fighter before a directional motion finishes.
       if (inRange(m, 43, 48) && tick.turned && ticks[index - 1]?.turned) continue;
-      let expected = target(f, t, tick, m, index);
+      const expected = target(f, t, tick, m, index);
       if (expected && inRange(m, 43, 50) && !motionAllowed(f, t, m, words, wait, tick.lock))
         continue;
-      if (
-        m >= 28 &&
-        m <= 50 &&
-        tick.transition &&
-        f.actionId >= 300 &&
-        (m >= 43 ? skillTarget(f, t, m, ground) : (ground ? t.ground : t.air)[m - 28]) === id &&
-        !tick.released
-      )
-        expected = id;
       if (!expected) continue;
       const elapsed = wait + (inRange(m, 25, 27) && ground ? wake + freeze : words.length);
       add(

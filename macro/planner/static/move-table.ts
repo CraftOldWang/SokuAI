@@ -1,7 +1,7 @@
 import type { BattleData } from '../../../battle/types.ts';
 import { skillSlots } from '../../../battle/queries/index.ts';
 import type { PlannerFacts } from './facts.ts';
-import { leagueMoves } from './league-moves.ts';
+import { submerged, submergedMove, suwakoDashSkills, leagueMoves } from './league-moves.ts';
 
 // PAT records describe animations, not which input dispatches each animation.
 // Map 236 / 623 / 214 / 22 to the skill-card slot. -1 uses a motion outside
@@ -142,6 +142,14 @@ export function skillTarget(f: PlannerFacts, t: MoveTable, m: number, ground: bo
     return level > 0 && level < 128;
   };
   const variant = alt(2) ? 2 : alt(1) ? 1 : 0;
+  if (
+    t.characterId === 19 &&
+    ground &&
+    (f.actionId === 200 || submerged(f.actionId, f.currentFrame + 2))
+  ) {
+    const move = f.actionId === 200 ? suwakoDashSkills[variant][m - 43] : submergedMove(m, variant);
+    return t.ids[move] ? move : 0;
+  }
   const probed = leagueMoves[t.characterId];
   if (probed) {
     const row = variant ? variant + 1 : Number(alt(0));
