@@ -236,6 +236,8 @@ def clipped_objective(
         batch.dense, batch.tokens, batch.hidden, batch.reset, batch.forced, segments=segments
     )
     policy = model.joint(actor_features, batch.macro_mask, batch.delay_mask)
+    if policy.macro.dtype == torch.bfloat16 or policy.delay.dtype == torch.bfloat16:
+        policy = JointLogProbs(policy.macro.float(), policy.delay.float())
     log_ratio = (policy.selected(batch.macro, batch.delay) - batch.log_prob).clamp(-20.0, 20.0)
     ratio = log_ratio.exp()
     stats = {}
@@ -262,7 +264,7 @@ def clipped_objective(
                 batch.forced,
                 segments=segments,
             )
-        value = mean((model.value_head(critic_features).squeeze(-1) - returns).square())
+        value = mean((model.value_head(critic_features).squeeze(-1).float() - returns).square())
     entropy = mean(policy.entropy())
     kl = mean(policy.kl(reference)) if reference is not None else actor.new_zeros(())
     parts = {

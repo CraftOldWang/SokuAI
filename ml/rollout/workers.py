@@ -21,7 +21,9 @@ from .transport import (
     Action,
     BinaryTransport,
     Decoder,
+    ReadyRows,
     Telemetry,
+    decode_ready,
     decode_result,
     hello_payload,
     reset_payload,
@@ -90,13 +92,25 @@ class WorkerClient:
         self.transport.send("step", step_payload(actions))
         self.pending = [a[0] for a in actions]
 
-    def receive(self) -> list[Transition]:
+    def _read_result(self) -> tuple[bytes, list[int]]:
         """按布局限制回包大小并核对环境顺序，解码成功后仅为下一步观测补充决策信息。"""
         if self.pending is None:
             raise RuntimeError("No worker request")
         size = 4 + SUMMARY.size + len(self.pending) * (21 + DECISION_EXTRA + 2 * self.size)
         data = self.transport.receive("stepResult", size)
-        rows, self.telemetry = decode_result(data, self.layout, self.pending)
+        return data, self.pending
+
+    def receive_ready(self) -> ReadyRows:
+        if type(self).receive is not WorkerClient.receive:
+            return self.receive()
+        data, ids = self._read_result()
+        rows, self.telemetry = decode_ready(data, self.layout, ids)
+        self.pending = None
+        return rows
+
+    def receive(self) -> list[Transition]:
+        data, ids = self._read_result()
+        rows, self.telemetry = decode_result(data, self.layout, ids)
         self.pending = None
         return rows
 

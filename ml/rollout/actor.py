@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 
 import torch
@@ -113,12 +114,20 @@ def _bytes(columns: list[Tensor]) -> list[Tensor]:
 _MAX_WIDTH = 128
 
 
+def frozen_actor(model: Policy) -> Policy:
+    """Independent inference weights. Keep the separate critic off the rollout stream."""
+    actor = deepcopy(model).eval().requires_grad_(False)
+    actor.encoder.gru.flatten_parameters()
+    return actor
+
+
 class ReadyActor:
     """按就绪行数惰性捕获 FP32 图，所有图读取同一份模型权重。"""
 
     def __init__(self, model: Policy, width: int):
         self.model = model
         self.width = width
+        self.allow_capture = True
         self.critic = model.critic_encoder is None
         self._buckets: dict[tuple[int, bool, bool], _Bucket] = {}
         self._cpu_inputs: ActorInput | None = None
@@ -247,6 +256,9 @@ class ReadyActor:
         key = (width, inputs.macro_mask is not None, inputs.delay_mask is not None)
         bucket = self._buckets.get(key)
         if bucket is None:
+            # CUDA capture is process-wide. Late bucket misses during PPO run eager.
+            if not self.allow_capture:
+                return self._forward(inputs)
             bucket = self._capture(self._padded_inputs(inputs, width))
             self._buckets[key] = bucket
         return bucket.run(inputs)

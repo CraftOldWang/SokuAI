@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from time import perf_counter
 from types import TracebackType
-from typing import Self
+from typing import Self, cast
 
 import torch
 from torch import Tensor
@@ -25,12 +26,12 @@ from .actor import ActorInput, ActorOutput, ReadyActor
 from .staging import Staged, Staging
 from .subprocess_transport import ReadyWorkers
 from .transitions import Observation, Transition, TransitionBatch
-from .transport import Action, Telemetry
+from .transport import Action, PacketRow, ReadyRows, Telemetry
 from .workers import Shard as Shard  # noqa: PLC0414 - 显式保留 collector.Shard 的类型导出
 from .workers import WorkerClient
 
 WORKER_TIMINGS = ("advance_ms", "p1_plan_ms", "opp_plan_ms", "opp_infer_ms")
-type _WorkerReply = tuple[list[Transition], Telemetry | None] | None
+type _WorkerReply = tuple[ReadyRows, Telemetry | None] | None
 
 
 @dataclass
@@ -50,7 +51,7 @@ class _RolloutStats:
     decisions: int = 0
     completed: int = 0
 
-    def add(self, worker: int, rows: list[Transition], telemetry: Telemetry | None) -> None:
+    def add(self, worker: int, rows: ReadyRows, telemetry: Telemetry | None) -> None:
         """累积步进帧数与耗时，仿真时间由工作进程本身记录。"""
         self.frames += sum(row.duration_frames for row in rows)
         self.decisions += len(rows)
@@ -74,7 +75,7 @@ class _ShardHistory:
 
     state: Tensor
     reset: Sequence[bool]
-    rows: list[list[Transition]] = field(default_factory=list)
+    rows: list[ReadyRows] = field(default_factory=list)
 
 
 class _RolloutStorage:
@@ -124,7 +125,7 @@ class _ReadyStorage:
     def prepare(
         self,
         offset: int,
-        observations: list[Observation],
+        observations: list[Observation | PacketRow],
         ready: list[int],
         histories: list[_ShardHistory],
         ranges: list[range],
@@ -219,7 +220,9 @@ class _CriticRollout:
     truncated: list[tuple[int, int, Observation]] = field(default_factory=list)
     live: list[tuple[int, Observation]] = field(default_factory=list)
 
-    def record(self, t: int, lanes: Sequence[int], rows: list[Transition], *, last: bool) -> None:
+    def record(
+        self, t: int, lanes: Sequence[int], rows: Sequence[Transition | PacketRow], *, last: bool
+    ) -> None:
         for lane, row in zip(lanes, rows):
             if row.truncated:
                 assert row.final_obs is not None
@@ -243,6 +246,8 @@ class RolloutCollector:
         refill: Callable[[], EpisodeSpec] | None = None,
         refill_slots: Callable[[list[int]], dict[int, EpisodeSpec]] | None = None,
         asynchronous: bool | None = None,
+        immediate_refill: bool = False,
+        overlap: bool = False,
         lane_order: Sequence[int] | None = None,
         rebalance: Callable[[dict[int, str]], dict[int, int]] | None = None,
     ):
@@ -262,6 +267,11 @@ class RolloutCollector:
                 or model.encoder.semantics != s.worker.semantics
             ):
                 raise ValueError("Worker model mismatch")
+        self.immediate_refill = immediate_refill
+        self.overlap = overlap
+        self._deferred: _CriticRollout | None = None
+        self._spare: _ReadyStorage | None = None
+        self.generator: torch.Generator | None = None
         self.refill = refill
         if refill_slots is not None and (refill is not None or rebalance is not None):
             raise ValueError("Slot refill requires exclusive control of refill assignments")
@@ -320,7 +330,8 @@ class RolloutCollector:
             readers.close()
         self._staging.close()
         self._noise = None
-        self._physical = None
+        self._physical = self._spare = None
+        self._deferred = None
 
     def _bootstrap(
         self,
@@ -329,9 +340,18 @@ class RolloutCollector:
         encoder: StateEncoder | None = None,
     ) -> Tensor:
         """只对截断末帧和采集块末尾仍存活的环境补算估值。"""
+        return self._bootstrap_with(self.model, observations, state, encoder)
+
+    def _bootstrap_with(
+        self,
+        model: Policy,
+        observations: Sequence[Observation],
+        state: Tensor,
+        encoder: StateEncoder | None = None,
+    ) -> Tensor:
         device = state.device
         staged = self._staging.borrow(observations, include_masks=False)
-        encoder = self.model.encoder if encoder is None else encoder
+        encoder = model.encoder if encoder is None else encoder
         x, _ = encoder(
             staged.dense,
             staged.tokens,
@@ -339,29 +359,30 @@ class RolloutCollector:
             round_start=torch.tensor([o.round_start for o in observations], device=device),
             forced=torch.tensor([o.forced for o in observations], device=device),
         )
-        values: Tensor = self.model.value_head(x).squeeze(-1)
+        values: Tensor = model.value_head(x).squeeze(-1)
         return values
 
     def _evaluate_critic(
-        self, data: dict[str, Tensor], rollout: _CriticRollout
+        self, data: dict[str, Tensor], rollout: _CriticRollout, model: Policy
     ) -> tuple[Tensor, Tensor]:
         """按整个采集块展开独立 critic，用未归一化的循环状态补算下一步价值。"""
-        encoder = self.model.critic_encoder
+        encoder = model.critic_encoder
         assert encoder is not None
         states, final_hidden = encoder.sequence_states(
             data["dense"], data["tokens"], rollout.initial, data["reset"], data["forced"]
         )
-        values: Tensor = self.model.value_head(encoder.out_ln(states)).squeeze(-1)
+        values: Tensor = model.value_head(encoder.out_ln(states)).squeeze(-1)
         ended = data["terminated"] | data["truncated"]
         next_values = torch.zeros_like(values)
         next_values[:-1] = values[1:].masked_fill(ended[:-1], 0)
+        bootstrap = partial(self._bootstrap_with, model) if self.overlap else self._bootstrap
         if rollout.truncated:
             times, lanes, observations = zip(*rollout.truncated)
-            next_values[times, lanes] = self._bootstrap(observations, states[times, lanes], encoder)
+            next_values[times, lanes] = bootstrap(observations, states[times, lanes], encoder)
         if rollout.live:
             live_lanes, observations = zip(*rollout.live)
             indices = list(live_lanes)
-            next_values[-1, indices] = self._bootstrap(observations, final_hidden[indices], encoder)
+            next_values[-1, indices] = bootstrap(observations, final_hidden[indices], encoder)
 
         carry = final_hidden.masked_fill(ended[-1, :, None], 0)
         # 末步回填可能再次换位，下一批按更新后的物理槽位读取记忆。
@@ -371,8 +392,30 @@ class RolloutCollector:
         return values, next_values
 
     @torch.no_grad()
+    def finish_overlap(self, batch: TransitionBatch, model: Policy) -> None:
+        """Called after collection joins and before the next inference stream starts."""
+        self._ready_actor.allow_capture = False
+        if self._deferred is None:
+            return
+        started = perf_counter()
+        data = {
+            key: getattr(batch, key)
+            for key in ("dense", "tokens", "reset", "forced", "terminated", "truncated")
+        }
+        with self._critic_timer.record():
+            batch.value, batch.next_value = self._evaluate_critic(data, self._deferred, model)
+        self._deferred = None
+        elapsed = (perf_counter() - started) * 1000
+        if self._critic_timer.enabled:
+            elapsed = sum(self._critic_timer.flush(synchronize=True))
+        batch.metrics["critic_rollout_ms"] = elapsed
+        self.sink.observe("rollout.critic_rollout_ms", elapsed)
+
+    @torch.no_grad()
     def collect(self, steps: int, *, grouped: bool = False) -> TransitionBatch:
         """按时间采集，分组模式只推进各分支首段并跳过价值头。"""
+        if self._deferred is not None:
+            raise RuntimeError("Finish the previous critic rollout before collecting")
         if self._closed:
             raise RuntimeError("Rollout collector is closed")
         if steps < 1:
@@ -383,7 +426,11 @@ class RolloutCollector:
         if (
             not grouped
             and self.asynchronous
-            and (len(self.shards) > 1 or self._logical_lanes != tuple(range(len(self.hidden))))
+            and (
+                self.overlap
+                or len(self.shards) > 1
+                or self._logical_lanes != tuple(range(len(self.hidden)))
+            )
         ):
             if self._readers is None:
                 self._readers = ReadyWorkers(len(self.shards))
@@ -579,6 +626,30 @@ class RolloutCollector:
         assert telemetry is not None
         return reply, telemetry
 
+    def _receive_ready(
+        self, index: int, actions: Sequence[Action], last: bool
+    ) -> tuple[ReadyRows, Telemetry | None]:
+        shard = self.shards[index]
+        if not isinstance(shard.worker, WorkerClient):
+            return self._receive(index, actions)
+        rows = shard.worker.receive_ready()
+        if len(rows) != len(actions):
+            raise ValueError("Worker returned wrong environment order")
+        for row, action in zip(rows, actions, strict=True):
+            if row.env_id != action[0]:
+                raise ValueError("Worker returned wrong environment order")
+            if isinstance(row, PacketRow):
+                if not math.isclose(
+                    row.discount, self.gamma**row.duration_frames, rel_tol=1e-6, abs_tol=1e-8
+                ):
+                    raise ValueError("Discount mismatch")
+                if not last:
+                    continue
+            else:
+                row.validate(self.gamma)
+            shard.observations[row.env_id] = row.observation
+        return rows, shard.worker.telemetry
+
     def _reset(self, index: int, episodes: dict[int, EpisodeSpec]) -> None:
         """重置完成的环境，使回包队列将本分片重新标记为就绪。"""
         shard = self.shards[index]
@@ -597,8 +668,8 @@ class RolloutCollector:
         for t in range(steps):
             for start in range(0, size, self.micro_batch):
                 sl = slice(start, start + self.micro_batch)
-                macro[t, sl].exponential_()
-                delay[t, sl].exponential_()
+                macro[t, sl].exponential_(generator=self.generator)
+                delay[t, sl].exponential_(generator=self.generator)
         return macro.view(-1, MACROS), delay.view(-1, DELAYS)
 
     def _specs_for_slots(self, slots: list[int]) -> dict[int, EpisodeSpec]:
@@ -637,7 +708,14 @@ class RolloutCollector:
             updated[dest] = logical[source]
         if tuple(updated) != logical:
             self._logical_lanes = tuple(updated)
-            orders[t + 1 :] = [self._logical_lanes] * (len(orders) - t - 1)
+            if self.immediate_refill:
+                for step in range(t + 1, len(orders)):
+                    order = list(orders[step])
+                    for dest in placement:
+                        order[dest] = updated[dest]
+                    orders[step] = tuple(order)
+            else:
+                orders[t + 1 :] = [self._logical_lanes] * (len(orders) - t - 1)
         return refills
 
     def _collect_ready(
@@ -674,14 +752,24 @@ class RolloutCollector:
         mask_layout = None
         while remaining or resetting:
             if ready:
-                observations = [
-                    o for index in ready for o in self.shards[index].observations.values()
-                ]
-                layout = (len(observations[0].macro_mask), len(observations[0].delay_mask))
+                observations: list[Observation | PacketRow] = []
+                for index in ready:
+                    previous = histories[index].rows
+                    if previous and isinstance(previous[-1][0], PacketRow):
+                        # A fixed-size reply always contains the entire shard in route order.
+                        observations.extend(cast(Sequence[PacketRow], previous[-1]))
+                    else:
+                        observations.extend(self.shards[index].observations.values())
+                first_obs = observations[0]
+                layout = (
+                    (MACROS, MACROS)
+                    if isinstance(first_obs, PacketRow)
+                    else (len(first_obs.macro_mask), len(first_obs.delay_mask))
+                )
                 if mask_layout is not None and layout != mask_layout:
                     raise ValueError("Action mask layout changed during rollout")
                 mask_layout = layout
-                batch = self._staging.borrow(observations)
+                batch = self._staging.borrow_ready(observations)
                 positions, forced, reset, hidden = storage.prepare(
                     len(destinations),
                     observations,
@@ -713,7 +801,8 @@ class RolloutCollector:
                         for env_id, (m, d) in zip(self.shards[i].observations, actions[offset:end])
                     ]
                     self.shards[i].worker.submit(request)
-                    readers.submit(i, partial(self._receive, i, request))
+                    last = len(histories[i].rows) + 1 == steps
+                    readers.submit(i, partial(self._receive_ready, i, request, last))
                     offset = end
                 state = storage.record(len(destinations), batch, forced, reset, out)
                 offset = 0
@@ -755,7 +844,11 @@ class RolloutCollector:
                     ready.append(i)
             if pending_reset:
                 # 只有等待补局的分片暂停。随机序列按原时间和环境列序消耗。
-                known = min(len(history.rows) for history in histories)
+                known = (
+                    steps
+                    if self.immediate_refill
+                    else min(len(history.rows) for history in histories)
+                )
                 for t in sorted(t for t in pending_reset if t < known):
                     refills = self._refill_at(t, pending_reset.pop(t), orders)
                     for i, specs in refills.items():
@@ -835,7 +928,10 @@ class RolloutCollector:
         else:
             # 原序返回时只有内部记忆不外借。重排列时可复用全部物理列。
             storage.data = {"state": state}
-        self._physical = storage
+        if self.overlap:
+            self._physical, self._spare = self._spare, storage
+        else:
+            self._physical = storage
         return self._finish(data, finals, initial, stats, started, grouped=False, critic=critic)
 
     def _finish(
@@ -853,10 +949,13 @@ class RolloutCollector:
         critic_ms = 0.0
         if grouped:
             value = next_value = initial.new_empty(0)
+        elif critic is not None and self.overlap:
+            self._deferred = critic
+            value = next_value = initial.new_empty(0)
         elif critic is not None:
             critic_started = perf_counter()
             with self._critic_timer.record():
-                value, next_value = self._evaluate_critic(data, critic)
+                value, next_value = self._evaluate_critic(data, critic, self.model)
             critic_ms = (perf_counter() - critic_started) * 1000
         else:
             value = data["value"]
@@ -892,7 +991,7 @@ class RolloutCollector:
             "damage_taken_per_1k": 1000 * stats.damage_taken / max(1, stats.fighting_frames),
             "mean_reward": float(data["reward"].sum()) / stats.decisions,
         }
-        if critic is not None:
+        if critic is not None and not self.overlap:
             metrics["critic_rollout_ms"] = critic_ms
         for key, metric in metrics.items():
             if key not in ("frames", "decisions"):

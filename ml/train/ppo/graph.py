@@ -1,4 +1,4 @@
-"""One fixed-address FP32 PPO forward/backward graph per training run."""
+"""One fixed-address PPO forward/backward graph per training run."""
 
 from __future__ import annotations
 
@@ -97,6 +97,7 @@ class PPOGraph:
             tuple((id(x), x.data_ptr(), x.requires_grad) for x in state),
             model.encoder.semantics["observeForcedSpan"],
             model.critic_encoder.semantics["observeForcedSpan"] if model.critic_encoder else None,
+            r.ampDtype,
             r.clip,
             r.valueCoef,
             r.entropyCoef,
@@ -109,7 +110,13 @@ class PPOGraph:
         return run.ppo_graph
 
     def _capture(
-        self, model: Policy, inputs: PPOInputs, reset_cpu: Tensor, objective: Objective
+        self,
+        model: Policy,
+        inputs: PPOInputs,
+        reset_cpu: Tensor,
+        objective: Objective,
+        *,
+        overlap: bool,
     ) -> None:
         static = inputs.clone()
         self.slots = static.columns()
@@ -130,7 +137,9 @@ class PPOGraph:
             del warmup
             for p, grad in self.grads:
                 p.grad = grad
-            with torch.cuda.graph(graph, stream=side):
+            with torch.cuda.graph(
+                graph, stream=side, capture_error_mode="thread_local" if overlap else "global"
+            ):
                 torch._foreach_zero_([g for _, g in self.grads if g is not None])
                 parts = objective(static, reset_cpu)
                 torch.autograd.backward(parts["loss"])
@@ -163,7 +172,10 @@ class PPOGraph:
         ):
             return None
         if self.graph is None:
-            self._capture(run.model, inputs, reset_cpu, objective)
+            with run.ppo_precision():
+                self._capture(
+                    run.model, inputs, reset_cpu, objective, overlap=run.recipe.asyncRolloutOverlap
+                )
         else:
             for dst, src in zip(self.slots, columns, strict=True):
                 if dst is None or src is None:

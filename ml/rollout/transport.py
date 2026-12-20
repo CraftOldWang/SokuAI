@@ -260,7 +260,54 @@ class Decoder:
             raise ValueError("Trailing bytes")
 
 
-def _fixed_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition] | None:
+@dataclass(slots=True)
+class PacketColumns:
+    dense: NDArray[np.float32]
+    tokens: NDArray[np.int32]
+    validity: NDArray[np.uint8]
+    masks: NDArray[np.uint8]
+    delays: NDArray[np.uint16]
+
+
+@dataclass(slots=True)
+class PacketRow:
+    """Internal nonterminal row. Materialize the five fields only at batch boundaries."""
+
+    env_id: int
+    columns: PacketColumns
+    index: int
+    forced: bool
+    round_start: bool
+    reward: float
+    duration_frames: int
+    discount: float
+    terminated = truncated = False
+    final_obs: Observation | None = None
+    outcome: EpisodeOutcome | None = None
+
+    @property
+    def observation(self) -> Observation:
+        c, i = self.columns, self.index
+        return Observation(
+            BufferField(c.dense[i]),
+            BufferField(c.tokens[i]),
+            BufferField(c.validity[i]),
+            BufferField(c.masks[i]),
+            BufferField(c.delays[i]),
+            self.round_start,
+            self.forced,
+        )
+
+    def transition(self) -> Transition:
+        return Transition(
+            self.env_id, self.observation, self.reward, self.duration_frames, self.discount
+        )
+
+
+type ReadyRows = Sequence[PacketRow | Transition]
+
+
+def _fixed_rows(reader: Decoder, ids: Sequence[int]) -> list[PacketRow] | None:
     """整包提取无末帧的转移。批量检查失败时保留原游标，交由逐条解码报告首个错误。"""
     fields = reader.fields
     count = len(ids)
@@ -300,6 +347,7 @@ def _fixed_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition] | None:
     tokens = words[:, fields.tokens].view(np.dtype("<i4")).copy(order="C")
     # 各行共享本次解码的底层数组，连同切片一起设为只读。
     dense.flags.writeable = tokens.flags.writeable = validity.flags.writeable = False
+    columns = PacketColumns(dense, tokens, validity, masks, delays)
     rows = []
     for i, env_id in enumerate(ids):
         start = reader.offset + i * stride
@@ -308,18 +356,9 @@ def _fixed_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition] | None:
         forced, reset, reward, dt, discount = _STEP_TRAILER.unpack_from(
             reader.data, start + trailer_start
         )
-        obs = Observation(
-            BufferField(dense[i]),
-            BufferField(tokens[i]),
-            BufferField(validity[i]),
-            BufferField(masks[i]),
-            BufferField(delays[i]),
-            reset,
-            forced,
-        )
-        row = Transition(env_id, obs, reward, dt, discount)
-        row.validate()
-        rows.append(row)
+        if dt < 1 or not math.isfinite(reward) or not 0 <= discount <= 1:
+            raise ValueError("Invalid semi-MDP transition")
+        rows.append(PacketRow(env_id, columns, i, forced, reset, reward, dt, discount))
     return rows
 
 
@@ -347,9 +386,7 @@ def _variable_rows(reader: Decoder, ids: Sequence[int]) -> list[Transition]:
     return rows
 
 
-def decode_result(
-    payload: bytes, layout: Layout, ids: Sequence[int]
-) -> tuple[list[Transition], Telemetry]:
+def decode_ready(payload: bytes, layout: Layout, ids: Sequence[int]) -> tuple[ReadyRows, Telemetry]:
     """校验步进回包，末帧只包含估值所需的特征。"""
     reader = Decoder(payload, layout, ids)
     stats = Telemetry(*SUMMARY.unpack(reader.take(SUMMARY.size)))
@@ -372,7 +409,7 @@ def decode_result(
         )
     ):
         raise ValueError("Invalid worker telemetry")
-    rows = _fixed_rows(reader, ids)
+    rows: ReadyRows | None = _fixed_rows(reader, ids)
     if rows is not None and stats.episodes_completed:
         raise ValueError("Inconsistent worker outcomes")
     if rows is None:
@@ -386,3 +423,10 @@ def decode_result(
     if stats.fighting_frames > sum(row.duration_frames for row in rows):
         raise ValueError("Invalid fighting frame count")
     return rows, stats
+
+
+def decode_result(
+    payload: bytes, layout: Layout, ids: Sequence[int]
+) -> tuple[list[Transition], Telemetry]:
+    rows, stats = decode_ready(payload, layout, ids)
+    return [row.transition() if isinstance(row, PacketRow) else row for row in rows], stats

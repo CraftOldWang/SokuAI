@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 from torch import Tensor
 
 from .transitions import BufferField, Observation
+from .transport import PacketRow
 
 
 @dataclass
@@ -82,7 +83,7 @@ class _HostBatch:
         return batch
 
     def load(
-        self, observations: Sequence[Observation], device: torch.device, *, borrow: bool
+        self, observations: Sequence[Observation | PacketRow], device: torch.device, *, borrow: bool
     ) -> Staged:
         count = len(observations)
         host = self._views.get(count)
@@ -90,7 +91,22 @@ class _HostBatch:
             data = self.buffer[: count * self.row_bytes]
             host = self._views[count] = _HostViews(data, self._unpack(data, count))
         dense, tokens, macros, delays = host.dense, host.tokens, host.macros, host.delays
-        for i, o in enumerate(observations):
+        i = 0
+        while i < count:
+            o = observations[i]
+            if isinstance(o, PacketRow):
+                c = o.columns
+                end = i + len(c.dense)
+                n = c.dense.shape[1]
+                dense[i:end, :n] = c.dense
+                dense[i:end, n:] = c.validity
+                tokens[i:end] = c.tokens
+                if macros is not None:
+                    macros[i:end] = c.masks
+                if delays is not None:
+                    delays[i:end] = c.delays
+                i = end
+                continue
             n = len(o.dense)
             dense[i, :n] = _field(o.dense)
             dense[i, n:] = _field(o.validity)
@@ -99,6 +115,7 @@ class _HostBatch:
                 macros[i] = _field(o.macro_mask)
             if delays is not None:
                 delays[i] = _field(o.delay_mask)
+            i += 1
         if self.event is None:
             return host.batch if device.type == "cpu" else self._unpack(host.data.to(device), count)
         stream = torch.cuda.current_stream(device)
@@ -152,6 +169,56 @@ class Staging:
             if include_masks and (len(o.macro_mask) != widths[2] or len(o.delay_mask) != widths[3]):
                 raise ValueError("Inconsistent action masks")
 
+        return self._load(observations, widths, borrow)
+
+    def borrow_ready(self, observations: Sequence[Observation | PacketRow]) -> Staged:
+        """Collector provides complete, ordered packets from a single validated layout."""
+        first = observations[0]
+        if isinstance(first, PacketRow):
+            c = first.columns
+            widths = (
+                c.dense.shape[1] + c.validity.shape[1],
+                c.tokens.shape[1],
+                c.masks.shape[1],
+                c.delays.shape[1],
+            )
+        else:
+            widths = (
+                len(first.dense) + len(first.validity),
+                len(first.tokens),
+                len(first.macro_mask),
+                len(first.delay_mask),
+            )
+        i = 0
+        while i < len(observations):
+            row = observations[i]
+            if isinstance(row, PacketRow):
+                columns = row.columns
+                end = i + len(columns.dense)
+                if (
+                    row.index
+                    or end > len(observations)
+                    or (
+                        columns.dense.shape[1] + columns.validity.shape[1],
+                        columns.tokens.shape[1],
+                        columns.masks.shape[1],
+                        columns.delays.shape[1],
+                    )
+                    != widths
+                ):
+                    raise ValueError("Inconsistent packet layout")
+                i = end
+            else:
+                if len(row.dense) + len(row.validity) != widths[0] or len(row.tokens) != widths[1]:
+                    raise ValueError("Inconsistent observation widths")
+                if (len(row.macro_mask), len(row.delay_mask)) != widths[2:]:
+                    raise ValueError("Inconsistent action masks")
+                i += 1
+        return self._load(observations, widths, True)
+
+    def _load(
+        self, observations: Sequence[Observation | PacketRow], widths: _Widths, borrow: bool
+    ) -> Staged:
         pin = self.device.type == "cuda"
         if not pin:
             # CPU output aliases its host storage and may outlive the current call.

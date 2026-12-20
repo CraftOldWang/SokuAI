@@ -145,7 +145,8 @@ def optimize(
         # Keep autograd references local so the generator cannot retain an eager
         # loss across the first side-stream capture.
         replay = graph.try_replay(run, inputs, cuts, objective) if graph else None
-        losses = objective(inputs, cuts) if replay is None else replay
+        with run.ppo_precision():
+            losses = objective(inputs, cuts) if replay is None else replay
         if run.demo_sampler is not None and r.demoCoef > 0:
             demo = demo_objective(
                 run.model,

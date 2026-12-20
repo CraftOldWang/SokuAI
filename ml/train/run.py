@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from math import cos, pi
 from pathlib import Path
@@ -254,6 +255,8 @@ class TrainingRun:
             self.optimizer = torch.optim.SGD(
                 self.model.parameters(), lr=recipe.learningRate, foreach=False, weight_decay=0.0
             )
+        self.rollout_rng: Tensor | None = None
+        self.update_finished = 0.0
         self.step = 0
         self.optimizer_steps = 0
         self.ppo_graph: PPOGraph | None = None
@@ -315,6 +318,7 @@ class TrainingRun:
             self.sequence_cursor = data.get("sequence_cursor")
             if recipe.lookaheadBlockSize:
                 self.lookahead_state = data.get("lookahead")
+            self.rollout_rng = data.get("rollout_rng")
             self.quota_state = data.get("snapshot_quota")
             self.league_state = data.get("league_state")
             if self.league_state is not None and not recipe.leagueMembers:
@@ -364,6 +368,11 @@ class TrainingRun:
     def actor_diagnostics_due(self) -> bool:
         return (self.optimizer_steps + 1) % DEMO_GRAD_INTERVAL == 0
 
+    def ppo_precision(self) -> AbstractContextManager[object]:
+        if self.device.type == "cuda" and self.recipe.ampDtype == "bf16":
+            return torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False)
+        return nullcontext()
+
     def update_batches(
         self,
         batches: Callable[[], Iterator[tuple[int, dict[str, Tensor] | BackwardDone]]],
@@ -406,7 +415,8 @@ class TrainingRun:
                         if "demo_loss" in parts and self.actor_diagnostics_due:
                             for key, metric in _actor_grad_metrics(self.model, parts).items():
                                 gradients[key].append(metric)
-                        torch.autograd.backward(parts["loss"])
+                        with self.ppo_precision():
+                            torch.autograd.backward(parts["loss"])
                     if self.recipe.algorithm == "ppo":
                         zero = parts["loss"].new_zeros(())
                         for name, module in modules.items():
@@ -461,10 +471,12 @@ class TrainingRun:
         for key in (*training, "train_cuda_ms", "train_ms"):
             self.sink.observe("train." + key.removeprefix("train_"), metrics[key])
         # 两个日志使用同一指标名。总吞吐按采集和优化用时合计，排除存档和冷却。
+        overlap = self.recipe.asyncRolloutOverlap
         if rollout and "frames" in rollout:
             elapsed_ms = metrics["rollout_ms"] + metrics["train_ms"]
             metrics["train.total_fps"] = 1000 * metrics["frames"] / max(elapsed_ms, 1e-6)
-            self.sink.observe("train.total_fps", metrics["train.total_fps"])
+            if not overlap:
+                self.sink.observe("train.total_fps", metrics["train.total_fps"])
             metrics["train.cuda_ms"] = metrics["train_cuda_ms"]
             metrics["rollout.fps"] = metrics["fps"]
             metrics["rollout.worker_imbalance_ratio"] = metrics["worker_imbalance_ratio"]
@@ -475,8 +487,15 @@ class TrainingRun:
                 metrics[key] = score
                 self.sink.observe("train." + key, score)
         if update_started is not None:
-            metrics["update_wall_ms"] = (perf_counter() - update_started) * 1000
+            self.update_finished = perf_counter()
+            metrics["update_wall_ms"] = (self.update_finished - update_started) * 1000
             self.sink.observe("train.update_wall_ms", metrics["update_wall_ms"])
+            if rollout and "frames" in rollout:
+                fps = 1000 * metrics["frames"] / max(metrics["update_wall_ms"], 1e-6)
+                metrics["end_to_end_fps"] = fps
+                if overlap:
+                    metrics["fps"] = metrics["train.total_fps"] = fps
+                    self.sink.observe("train.total_fps", fps)
         self.sink.increment("train.updates")
         self.writer.write(self.step, metrics)
         self.sink.flush()
@@ -541,6 +560,7 @@ class TrainingRun:
             youmu_planner_mode=self.recipe.youmuPlannerMode,
             optimizer_name=self.recipe.optimizer,
             optimizer=self.optimizer.state_dict(),
+            **({"rollout_rng": self.rollout_rng} if self.rollout_rng is not None else {}),
             rng=torch.get_rng_state(),
             cuda_rng=torch.cuda.get_rng_state() if self.device.type == "cuda" else None,
             anchor=self.anchor.state_dict() if self.anchor is not None else None,

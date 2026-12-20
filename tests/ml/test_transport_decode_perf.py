@@ -9,9 +9,11 @@ from timeit import timeit
 
 import numpy as np
 import pytest
+import torch
 
 from ml.networks import Layout, create_layout
 from ml.networks.policy import DELAYS, MACROS
+from ml.rollout.staging import Staging
 from ml.rollout.transitions import BufferField, Transition
 from ml.rollout.transport import (
     HEADER,
@@ -20,7 +22,9 @@ from ml.rollout.transport import (
     SUMMARY,
     BinaryTransport,
     Decoder,
+    PacketRow,
     Telemetry,
+    decode_ready,
     decode_result,
 )
 
@@ -316,7 +320,7 @@ def test_header_mismatch(field):
 def test_decode_throughput():
     ids = IDS[:12]
     packet = _packet(ROUTE2, ids)
-    timings = {_stock: [], decode_result: []}
+    timings = {_stock: [], decode_result: [], decode_ready: []}
     for decode in timings:
         decode(packet, ROUTE2, ids)
     repeats = 100
@@ -324,8 +328,42 @@ def test_decode_throughput():
         for decode in timings if i % 2 else reversed(timings):
             elapsed = timeit(partial(decode, packet, ROUTE2, ids), number=repeats)
             timings[decode].append(elapsed * 1e6 / repeats)
-    stock, fast = map(median, timings.values())
+    stock, fast, ready = map(median, timings.values())
     print(
-        f"12 envs, median us/packet: stock={stock:.2f}, vectorized={fast:.2f}, {stock / fast:.2f}x"
+        f"12 envs, median us/packet: stock={stock:.2f}, vectorized={fast:.2f}, {stock / fast:.2f}x, "
+        f"ready={ready:.2f}, vs materialized={fast / ready:.2f}x"
     )
     assert stock / fast > 1.2
+    assert ready < fast
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        SMALL,
+        ROUTE2,
+        create_layout(tuple(name for name in ROUTE2.block_ids if name != "projectiles")),
+    ],
+)
+def test_ready_staging_matches_materialized_bits(layout: Layout, device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    ids = IDS[:12]
+    packet = _packet(layout, ids)
+    packed, stats = decode_ready(packet, layout, ids)
+    expected, telemetry = _stock(packet, layout, ids)
+    assert stats == telemetry
+    rows = [r for r in packed if isinstance(r, PacketRow)]
+    assert [r.transition() for r in rows] == expected
+    mixed = _packet(layout, ids, mixed=True)
+    assert decode_ready(mixed, layout, ids) == _stock(mixed, layout, ids)
+    pool = Staging(torch.device(device), 25)
+    try:
+        obs = [r.observation for r in expected]
+        reference = pool.stage([*obs, obs[3], *obs])
+        actual = pool.borrow_ready([*rows, obs[3], *rows])
+        for field, value in vars(reference).items():
+            assert torch.equal(value.view(torch.uint8), getattr(actual, field).view(torch.uint8))
+    finally:
+        pool.close()

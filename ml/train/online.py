@@ -3,16 +3,22 @@
 import json
 import subprocess
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
 
+import torch
+
+from metrics.sink import MetricSink
 from ml.atomic import atomic_output
 from ml.networks import Policy, export_weights
 from ml.rollout import GroupedRolloutCollector, RolloutCollector, SubprocessWorkerPool
+from ml.rollout.actor import frozen_actor
 from ml.rollout.transitions import OUTCOMES, Observation, Transition, TransitionBatch
-from ml.rollout.transport import Action
+from ml.rollout.transport import Action, ReadyRows
 from ml.rollout.workers import WorkerClient
 from ml.sampling import EpisodeSpec
 from ml.sampling.league import League
@@ -61,6 +67,15 @@ class _OpponentWorker(WorkerClient):
 
     def receive(self) -> list[Transition]:
         reply = self.client.receive()
+        self._account(reply)
+        return reply
+
+    def receive_ready(self) -> ReadyRows:
+        reply = self.client.receive_ready()
+        self._account(reply)
+        return reply
+
+    def _account(self, reply: ReadyRows) -> None:
         self.telemetry = self.client.telemetry
         assert self.telemetry is not None
         counts: Counter[_Opponent] = Counter()
@@ -84,7 +99,6 @@ class _OpponentWorker(WorkerClient):
             target = round(self.telemetry.fighting_frames * seen * units / len(reply))
             self.fighting_frames[key] += (target - allocated) / units
             allocated = target
-        return reply
 
 
 def _opponent_metrics(workers: list[_OpponentWorker]) -> dict[str, float]:
@@ -177,6 +191,81 @@ def online_curriculum(
     if recipe.leagueMembers:
         characters.update({k: v.charId for k, v in recipe.leagueMembers.items()})
     return BalancedCurriculum(recipe, rows, characters, block_counts, pool_sha=pool_sha), args
+
+
+class _RolloutEvents:
+    """Only publish joined batches to the shared sink on the training thread."""
+
+    def __init__(self) -> None:
+        self.pending: list[tuple[bool, str, float]] = []
+
+    def increment(self, name: str, amount: float = 1) -> None:
+        self.pending.append((True, name, amount))
+
+    def observe(self, name: str, value: float) -> None:
+        self.pending.append((False, name, value))
+
+    def flush(self) -> None:
+        pass
+
+    def publish(self, sink: MetricSink) -> None:
+        for counter, name, value in self.pending:
+            (sink.increment if counter else sink.observe)(name, value)
+        self.pending.clear()
+
+
+def _overlap(
+    run: TrainingRun,
+    collector: RolloutCollector,
+    report: Callable[[TransitionBatch], TransitionBatch],
+    events: _RolloutEvents,
+    abort: Callable[[], None],
+) -> None:
+    """One speculative rollout. Only the consumed curriculum and RNG reach checkpoints."""
+    r = run.recipe
+    inference_actor = collector.model
+    stream = torch.cuda.Stream(device=run.device) if run.device.type == "cuda" else None
+    generator = collector.generator = torch.Generator(device=run.device)
+    generator.manual_seed(r.seed)
+    if run.rollout_rng is not None:
+        generator.set_state(run.rollout_rng)
+
+    def collect() -> TransitionBatch:
+        if stream is None:
+            return collector.collect(r.stepsPerUpdate)
+        with torch.cuda.stream(stream):
+            try:
+                return collector.collect(r.stepsPerUpdate)
+            finally:
+                stream.synchronize()
+
+    def handoff() -> None:
+        if stream is not None:
+            stream.wait_stream(torch.cuda.current_stream(run.device))
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-rollout") as executor:
+        try:
+            started = perf_counter()
+            handoff()
+            future = executor.submit(collect)
+            for index in range(r.updates):
+                batch = report(future.result())
+                collector.finish_overlap(batch, run.model)
+                events.publish(run.sink)
+                run.rollout_rng = generator.get_state()
+                if index + 1 < r.updates:
+                    # The preceding optimizer and collector have both finished.
+                    if index:
+                        inference_actor.load_state_dict(run.model.state_dict())
+                    handoff()
+                    future = executor.submit(collect)
+                ppo.optimize(run, batch, update_started=started)
+                # Consecutive completion timestamps include wait, handoff and drain.
+                started = run.update_finished
+        except BaseException:
+            # Break any blocked pipe reads before the executor joins its thread.
+            abort()
+            raise
 
 
 def train_online(
@@ -279,23 +368,37 @@ def train_online(
                 )
                 shards = pool.reset([specs[i] for i in assignment.order])
 
+            def consume(batch: TransitionBatch) -> TransitionBatch:
+                reported(batch)
+                if lookahead:
+                    run.lookahead_state = lookahead.state_dict()
+                if r.asyncRolloutOverlap:
+                    run.quota_state = deepcopy(run.quota_state)
+                    run.league_state = deepcopy(run.league_state)
+                    run.lookahead_state = deepcopy(run.lookahead_state)
+                return batch
+
+            events = _RolloutEvents() if r.asyncRolloutOverlap else None
             with RolloutCollector(
-                run.model,
+                frozen_actor(run.model) if events else run.model,
                 shards,
                 r.gamma,
                 micro_batch=r.batchSize,
-                sink=run.sink,
+                sink=events or run.sink,
+                immediate_refill=r.immediateRefill,
+                overlap=r.asyncRolloutOverlap,
                 refill=(lambda: schedule_ppo(1)[0]) if assignment else None,
                 lane_order=assignment.order if assignment else None,
                 rebalance=assignment.assign if assignment else None,
                 refill_slots=dispatch if lookahead else None,
             ) as collector:
-                for _ in range(r.updates):
-                    started = perf_counter()
-                    batch = reported(collector.collect(r.stepsPerUpdate))
-                    if lookahead:
-                        run.lookahead_state = lookahead.state_dict()
-                    ppo.optimize(run, batch, update_started=started)
+                if events is not None:
+                    _overlap(run, collector, consume, events, pool.close)
+                else:
+                    for _ in range(r.updates):
+                        started = perf_counter()
+                        batch = consume(collector.collect(r.stepsPerUpdate))
+                        ppo.optimize(run, batch, update_started=started)
         else:
             grouped = GroupedRolloutCollector(run.model, None, r.gamma, r.groupSize, sink=run.sink)
             groups = count // r.groupSize

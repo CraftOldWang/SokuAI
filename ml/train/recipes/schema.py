@@ -116,6 +116,9 @@ class Recipe:
     omitProjectileOwnerEmb: bool = False
     bcStatefulWindows: bool = False
     bcRepeatWeight: float = 1.0
+    ampDtype: Literal["none", "bf16"] = "none"
+    immediateRefill: bool = False
+    asyncRolloutOverlap: bool = False
 
     @property
     def carry_bc_state(self) -> bool:
@@ -139,6 +142,15 @@ def parse_recipe(data: object) -> Recipe:
         raise ValueError("Unknown optimizer")
     if data["adamwBackend"] not in ("scalar", "foreach", "fused"):
         raise ValueError("Unknown AdamW backend")
+    if data["ampDtype"] not in ("none", "bf16"):
+        raise ValueError("Invalid ampDtype")
+    for key in ("immediateRefill", "asyncRolloutOverlap"):
+        if type(data[key]) is not bool:
+            raise ValueError("Invalid " + key)
+    if data["algorithm"] != "ppo" and (
+        data["ampDtype"] != "none" or data["immediateRefill"] or data["asyncRolloutOverlap"]
+    ):
+        raise ValueError("AMP and rollout speedups require PPO")
     if data["gaeMode"] not in ("frame", "decision"):
         raise ValueError("Invalid gaeMode")
     for key in ("opponentPlannerMode", "youmuPlannerMode"):
@@ -166,7 +178,12 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid criticLr")
         if data["criticMode"] != "separate" and (key == "criticLr" or value != 1):
             raise ValueError(f"{key} requires criticMode 'separate'")
-    for key in ("bcStatefulWindows", "allowFailedBcGate", "snapshotLuaFallback", "resumeWithNewMix"):
+    for key in (
+        "bcStatefulWindows",
+        "allowFailedBcGate",
+        "snapshotLuaFallback",
+        "resumeWithNewMix",
+    ):
         if type(data[key]) is not bool:
             raise ValueError("Invalid " + key)
     repeat = data["bcRepeatWeight"]
