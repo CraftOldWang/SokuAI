@@ -40,6 +40,7 @@ async function main() {
     options: {
       model: { type: 'string', default: 'models/youmu_ppo_macro_v5_3_final.json' },
       port: { type: 'string', default: process.env.SOKU_BRIDGE_PORT ?? '17023' },
+      'delay-frames': { type: 'string', default: '0' },
       'dry-run': { type: 'boolean' },
       once: { type: 'boolean' },
       lockstep: { type: 'boolean' },
@@ -49,13 +50,16 @@ async function main() {
   });
   if (values.help) {
     console.log(
-      'node tools/play-live-soku.ts [--model PATH] [--port 17023] [--once] [--dry-run | --lockstep | --replay]',
+      'node tools/play-live-soku.ts [--model PATH] [--port 17023] [--delay-frames <N>] [--once] [--dry-run | --lockstep | --replay]\n  --delay-frames <N>  Input delay in frames (0-30, default 0)',
     );
     return;
   }
   if ([values.lockstep, values.replay, values['dry-run']].filter(Boolean).length > 1)
     throw Error('Select only one of --dry-run, --lockstep and --replay');
   const child = values.lockstep ? 'lockstep' : values.replay ? 'replay' : undefined;
+  const delayFrames = Number(values['delay-frames']);
+  if (!/^\d+$/.test(values['delay-frames']) || delayFrames > 30)
+    throw Error('--delay-frames must be an integer from 0 to 30');
   let port = Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid TCP port');
   const [policy, data] = await Promise.all([
@@ -109,12 +113,21 @@ async function main() {
           },
           (hello) => {
             const mode = hello.control & 127;
-            console.error(`soku_bridge v4 127.0.0.1:${port} mode=${mode} side=${hello.side}`);
+            const delay = delayFrames ? ` delayFrames=${delayFrames}` : '';
+            console.error(
+              `soku_bridge v4 127.0.0.1:${port} mode=${mode} side=${hello.side}${delay}`,
+            );
+            const neutral = { x: 0, y: 0, buttons: 0 };
+            const queues = runners.map(() => Array.from({ length: delayFrames }, () => neutral));
             for (const runner of runners) runner.reset();
             return (tick, side) => {
               const result = runners[side].step(tick);
               if (result.reset && side === hello.side) resets++;
-              return result.input;
+              if (delayFrames === 0) return result.input;
+              const queue = queues[side];
+              if (result.reset) queue.fill(neutral);
+              queue.push(result.input);
+              return queue.shift()!;
             };
           },
         );
