@@ -1,4 +1,4 @@
-import type { AttackBox, Box, MoveFrame, PlayerState } from '../types.ts';
+import type { BattleObject, AttackBox, Box, MoveFrame, PlayerState } from '../types.ts';
 import {
   B as readFloat32,
   pa as sineDegrees,
@@ -43,7 +43,7 @@ function signed16(value: number): number {
 
 /** Project the engine's opposing rectangle corners and two rotation vectors. */
 export function projectMoveBoxes(
-  player: PlayerState,
+  player: PlayerState | BattleObject,
   boxes: readonly Box[],
   rotates: boolean,
   attack: boolean,

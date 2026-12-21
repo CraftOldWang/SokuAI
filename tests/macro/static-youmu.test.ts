@@ -136,6 +136,52 @@ test('a buffered jab can chain on the first tick after hitstop', () => {
   assert.equal(p.actionId, 320);
 });
 
+test('P2 AA into AAA connects on the first unfrozen tick and can be blocked one tick later', () => {
+  for (const plannerMode of ['static', 'forecast'] as const) {
+    for (const delay of [0, 1] as const) {
+      const s = startMatch(data),
+        [q, p] = s.players,
+        tick = replayStepper(s, data);
+      p.positionX = q.positionX + 60;
+      const executor = () =>
+        createYoumuMacroExecutor({
+          side: 1,
+          data,
+          v5: true,
+          plannerMode,
+          basicHoldCadence: 4,
+        });
+      tick(0, 16);
+      for (const target of [320, 321]) {
+        for (let i = 0; i < 20 && !p.collisionType; i++) tick(target === 320 ? 0 : 4, 0);
+        assert.equal(p.collisionType, 1);
+        assert.ok(p.hitstop > 0);
+        const frozen = p.hitstop;
+        const plans =
+          plannerMode === 'static' ? planYoumuStaticFromState(s, 1, data).plans : undefined;
+        const wait = executor(),
+          branch = copy(s),
+          step = replayStepper(branch, data);
+        wait.startMacro(branch, 0, 0, plans);
+        for (let i = 0; i < frozen; i++) step(4, wait.nextWord(branch));
+        assert.ok(wait.needsDecision(branch));
+
+        const chain = executor(),
+          offset = target === 321 ? delay : 0;
+        chain.startMacro(s, 28, offset, plans);
+        for (let i = 0; i < frozen + offset; i++) {
+          tick(4, chain.nextWord(s));
+          assert.notEqual(p.actionId, target);
+        }
+        tick(4, chain.nextWord(s));
+        assert.equal(p.actionId, target);
+      }
+      for (let i = 0; i < 20 && !p.collisionType; i++) tick(4, 0);
+      assert.deepEqual([p.collisionType, q.actionId], delay ? [2, 151] : [1, 51]);
+    }
+  }
+});
+
 test('2C delivery excludes the simultaneous mailbox write but retains later cancel buckets', () => {
   const s = startMatch(data),
     tick = replayStepper(s, data);

@@ -202,10 +202,8 @@ export function planGenericStatic(f: PlannerFacts, t: MoveTable, timeline: Stati
     add(1, 0, hold);
     add(3, 0, hold);
   }
-  if (free || guard || inRange(id, 6, 9) || inRange(id, 180, 299)) {
-    add(2, 0, hold);
-    add(4, 0, hold);
-  }
+  if (timeline.guards & 1) add(2, 0, hold);
+  if (timeline.guards & 2) add(4, 0, hold);
   if (id === 200) add(11, 0, hold);
   if (id === 214 && f.sequenceId < 5 && f.spirit > 0)
     for (let m = 13; m <= 20; m++) add(m, 0, hold);

@@ -3,10 +3,12 @@ import type {
   BattleData,
   BattleObject,
   BattleState,
+  Box,
   MoveFrame,
   Side,
 } from '../../types/soku.d.ts';
 import { getCollisionHurtBoxes, getRemainingCollisions } from './index.ts';
+import { projectMoveBoxes } from './move-geometry.ts';
 import { GRAZEABLE, GRAZE_DISABLED } from './combat-fields.ts';
 
 const NEAREST_SLOTS = 4;
@@ -46,6 +48,7 @@ interface Cluster {
 interface Point {
   x: number;
   y: number;
+  halfExtent: number;
   group: Cluster | null;
 }
 
@@ -54,6 +57,8 @@ export class ProjectileThreatScratch {
   readonly values = new Float64Array(100);
   readonly clusters: Cluster[] = [];
   readonly points: Point[] = [];
+  readonly bounds = new Int32Array(5 * 4);
+  readonly customBox: Box[] = [];
   readonly byAction = new Int32Array(65536);
   readonly ranked: (Cluster | undefined)[] = new Array(LEGACY_ENEMY_CLUSTER_SLOTS);
   readonly nearestDistances = new Float64Array(NEAREST_SLOTS);
@@ -89,6 +94,38 @@ function objectFrame(
   return objectSequence(data, characterId, attached.actionId, attached.sequenceId)?.frames?.[
     attached.poseId
   ];
+}
+
+// Measure from the combat origin, so offset beams also contribute their reach.
+// Mirroring changes the signs but not the maximum absolute axis extent.
+function attackExtent(object: BattleObject, frame: MoveFrame, scratch: ProjectileThreatScratch) {
+  const { bounds, customBox } = scratch;
+  const x = Math.ceil(object.positionX),
+    y = Math.ceil(object.positionY);
+  let size = 0;
+  const rect = object.customRect;
+  for (let pass = 0; pass < (rect ? 2 : 1); pass++) {
+    let count: number;
+    if (pass && rect) {
+      customBox[0] = rect;
+      count = projectMoveBoxes(
+        object,
+        customBox,
+        !!rect.w10,
+        false,
+        bounds,
+        rect.w10,
+        rect.w12,
+        rect.w14,
+      );
+    } else {
+      count = projectMoveBoxes(object, frame.attackBoxes, frame.frameFlags.unk400000, true, bounds);
+    }
+    for (let i = 0; i < count * 4; i += 4) {
+      size = Math.max(size, x - bounds[i], bounds[i + 1] - x, y - bounds[i + 2], bounds[i + 3] - y);
+    }
+  }
+  return size;
 }
 
 function makeCluster(): Cluster {
@@ -274,13 +311,9 @@ function collectOwner(
     if (!object || object.handle !== handle)
       throw new Error(`objectsInOrder: list holds dead handle 0x${handle.toString(16)}`);
     const durability = getRemainingCollisions(object);
-    if (
-      object.lifetime === 0 ||
-      object.collisionType !== 0 ||
-      durability <= 0 ||
-      object.ally !== owner
-    )
-      continue;
+    // collisionType records the last contact. Persistent shots can clear it
+    // after several ticks while retaining boxes and remaining collisions.
+    if (object.lifetime === 0 || durability <= 0 || object.ally !== owner) continue;
     const characterId = state.players[object.owner].characterId;
     const sequence = objectSequence(data, characterId, object.actionId, object.sequenceId);
     if (!sequence) continue;
@@ -330,9 +363,10 @@ function collectOwner(
       cluster.nearestY = dy;
     }
     if (!friendly) {
-      const point = (scratch.points[pointCount++] ??= { x: 0, y: 0, group: null });
+      const point = (scratch.points[pointCount++] ??= { x: 0, y: 0, halfExtent: 0, group: null });
       point.x = dx;
       point.y = dy;
+      point.halfExtent = attackExtent(object, frame, scratch);
       point.group = cluster;
     }
   }
@@ -347,9 +381,12 @@ function collectOwner(
     group.centerY = group.sumY / group.count;
   }
   for (let i = 0; i < pointCount; i++) {
-    const { group, x, y } = scratch.points[i];
+    const { group, x, y, halfExtent } = scratch.points[i];
     if (!group?.needsRadius) continue;
-    group.radius = Math.max(group.radius, Math.hypot(x - group.centerX, y - group.centerY));
+    group.radius = Math.max(
+      group.radius,
+      Math.hypot(x - group.centerX, y - group.centerY) + halfExtent,
+    );
   }
 }
 

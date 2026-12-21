@@ -2,6 +2,7 @@ import type { BattleData, ActionSequence } from '../../../battle/types.ts';
 import { moveSequences } from '../../../battle/queries/index.ts';
 import type { PlannerFacts } from './facts.ts';
 
+import { guardHolds } from '../generic-input.ts';
 import { leagueMoves } from './league-moves.ts';
 
 export const HORIZON = 24;
@@ -22,6 +23,7 @@ export interface PoseTick {
   turned: boolean;
 }
 export interface StaticTimeline {
+  guards: number;
   ticks: PoseTick[];
   freeze: number;
   wake: number;
@@ -422,5 +424,7 @@ export function buildTimeline(f: PlannerFacts, data: BattleData): StaticTimeline
     y += v;
     x = Math.min(1240, Math.max(40, x + vx));
   }
-  return { ticks, freeze, wake };
+  const back = (Math.sign(f.relativeX) || f.facing) > 0 ? 4 : 8;
+  const guards = guardHolds(f, ring, f.grounded, freeze > 0, f.weather, f.history, back);
+  return { ticks, freeze, wake, guards };
 }

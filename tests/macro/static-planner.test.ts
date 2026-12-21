@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadMatchData, replayStepper, startMatch } from '../../battle/engine.ts';
+import { WEATHER_ID } from '../../battle/constants/common.ts';
+import { moveSequences } from '../../battle/queries/index.ts';
+import type { BattleState } from '../../battle/types.ts';
+import { copy, loadMatchData, replayStepper, startMatch } from '../../battle/engine.ts';
 import { setForecastAction } from '../../battle/forecast/index.ts';
-import { extractMacroMasks, plansFor } from '../../macro/planner/generic.ts';
+import { createLazyPlanSession, extractMacroMasks, plansFor } from '../../macro/planner/generic.ts';
 import { extractBattleFacts } from '../../macro/planner/static/facts.ts';
 import { buildMoveTable } from '../../macro/planner/static/move-table.ts';
 import { buildTimeline, HORIZON } from '../../macro/planner/static/timeline.ts';
@@ -156,4 +159,121 @@ test('charge and flight release independently of basic movement cadence', () => 
         assert.equal(executor.needsDecision(state), t === expected);
       }
     }
+});
+
+test('generic guard masks follow air dash poses and attack recovery for all characters', async (t) => {
+  const incoming = [300, 306].map((id) => {
+    const seed = startMatch(data, 5, 7, 14, 5);
+    seed.players[1].positionY = id === 306 ? 400 : 0;
+    setForecastAction(seed, data, 1, id);
+    const tick = replayStepper(seed, data);
+    for (let i = 0; i < 5; i++) tick(0, 0);
+    return seed.players[1];
+  });
+  let checks = 0,
+    fp = 0,
+    fn = 0;
+  function check(state: BattleState, label: string, air: boolean) {
+    const p = state.players[0];
+    const masks = genericStaticMask(state, 0, data);
+    using forecast = createLazyPlanSession(state, 0, { data, charId: p.characterId });
+    for (const [m, w] of [
+      [2, 4],
+      [4, 6],
+    ]) {
+      const a = copy(state);
+      a.players[1] = structuredClone(incoming[Number(air)]);
+      a.players[1].positionX = p.positionX + 60;
+      a.players[1].positionY = p.positionY;
+      replayStepper(a, data)(w, 0);
+      const result = a.players[0].actionId;
+      const allowed = result >= 150 && result <= 166;
+      for (const actual of [!!masks.macroMask[m], !!forecast.planSingleMacro(m)]) {
+        checks++;
+        if (allowed !== actual) {
+          if (actual) fp++;
+          else fn++;
+          assert.fail(
+            [
+              p.characterId,
+              label,
+              p.actionId,
+              p.sequenceId,
+              p.poseId,
+              p.poseFrame,
+              m,
+              result,
+              actual,
+            ].join(' '),
+          );
+        }
+      }
+    }
+  }
+  for (const c of rivals)
+    for (const id of [202, 203, 300, 305]) {
+      const s = startMatch(data, c, 7, 14, 5),
+        p = s.players[0];
+      const air = id < 300;
+      p.positionX = 400;
+      s.players[1].positionX = 1160;
+      p.positionY = air ? 400 : 0;
+      setForecastAction(s, data, 0, id);
+      const tick = replayStepper(s, data);
+      for (let i = 0; p.actionId === id && i < 100; i++) {
+        if (air || (p.poseId + 1 === p.sequenceLength && p.poseFrame + 2 >= p.poseDuration)) {
+          check(s, String(i), air);
+          if ((!air && p.poseFrame + 1 === p.poseDuration) || (air && i === 35)) {
+            const storm = copy(s);
+            storm.players[0].mem[1324] =
+              storm.weather.active =
+              storm.weather.displayed =
+                WEATHER_ID.TYPHOON;
+            storm.weather.timer = 500;
+            check(storm, 'storm', air);
+          }
+        }
+        tick(0, 0);
+      }
+    }
+  t.diagnostic(JSON.stringify({ checks, fp, fn }));
+  assert.deepEqual([fp, fn], [0, 0]);
+});
+
+test('generic guard at PAT sequence ends agrees with idle and fall dispatch', (t) => {
+  let checks = 0;
+  for (const c of rivals)
+    for (const id of [
+      300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 320, 321, 322, 323, 330, 400, 401,
+      402, 410, 411, 412,
+    ]) {
+      if (!moveSequences(data, c, id)?.length) continue;
+      const s = startMatch(data, c, 7, 14, 5),
+        p = s.players[0],
+        tick = replayStepper(s, data);
+      p.positionY = id >= 306 && id <= 309 ? 400 : 0;
+      p.positionX = 200;
+      s.players[1].positionX = 1200;
+      setForecastAction(s, data, 0, id);
+      for (let i = 0; i < 110 && p.actionId === id; i++) {
+        if (p.poseId + 1 !== p.sequenceLength || p.poseFrame + 1 < p.poseDuration) {
+          tick(0, 0);
+          continue;
+        }
+        const label = [c, id, p.sequenceId, i].join('/');
+        const masks = genericStaticMask(s, 0, data);
+        using forecast = createLazyPlanSession(s, 0, { data, charId: c });
+        const guards = [
+          masks.macroMask[2],
+          masks.macroMask[4],
+          Number(forecast.planSingleMacro(2)),
+          Number(forecast.planSingleMacro(4)),
+        ];
+        tick(0, 0);
+        const free = Number(p.actionId <= 5 || p.actionId === 9);
+        assert.deepEqual(guards, [free, free, free, free], label + ' -> ' + p.actionId);
+        checks += 4;
+      }
+    }
+  t.diagnostic(String(checks) + ' recovery checks');
 });

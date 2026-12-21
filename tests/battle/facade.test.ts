@@ -195,7 +195,9 @@ test('projectile threat summary ranks eligible enemy objects and V5 clusters wit
             frames: [
               {
                 ...active,
-                attackBoxes: attacking ? active.attackBoxes : [],
+                attackBoxes: attacking
+                  ? [{ left: -50, top: -50, right: 50, bottom: 50, hasExtra: 0, extra: null }]
+                  : [],
                 attackFlags: { ...active.attackFlags, value: action === 804 ? 0 : GRAZEABLE },
                 traits: { ...active.traits, damage: attacking ? 600 : 0 },
               },
@@ -242,7 +244,7 @@ test('projectile threat summary ranks eligible enemy objects and V5 clusters wit
     object(1, 2, 802, 180, { ownerFrame: { actionId: 804, sequenceId: 0, poseId: 0 } }),
     object(1, 3, 803, 5),
     object(1, 4, 801, 10, { lifetime: 0 }),
-    object(1, 5, 801, 12, { collisionType: 2 }),
+    object(1, 5, 801, 12, { collisionType: 2, collisionLimit: 0 }),
     object(1, 6, 801, 14, { collisionLimit: 255 }),
     object(1, 7, 801, 16, { ally: 0 }),
     object(1, 8, 805, 90, {
@@ -278,7 +280,7 @@ test('projectile threat summary ranks eligible enemy objects and V5 clusters wit
   assert.equal(summary[36], Math.log1p(2) / Math.log1p(24));
   assert.equal(summary[37], 40 / 1280);
   assert.equal(summary[39], -3 / 20);
-  assert.equal(summary[41], 30 / 600);
+  assert.equal(summary[41], 80 / 600);
   assert.equal(summary[46], 5 / 120);
   assert.equal(summary[47], 4 / 16);
   assert.equal(summary[48], Math.log1p(6) / Math.log1p(64));
@@ -297,6 +299,20 @@ test('projectile threat summary ranks eligible enemy objects and V5 clusters wit
   for (const manager of mirrored.objectManagers) manager.order = [];
   query.collectProjectileThreatSummary(mirrored, assetData, 0, scratch);
   assert.ok(summary.every((value) => value === 0));
+
+  for (const collisionType of [1, 2, 6, 7]) {
+    enemies[0].collisionType = collisionType;
+    query.collectProjectileThreatSummary(state, assetData, 0, scratch);
+    assert.equal(summary[1], 40 / 1280);
+    assert.equal(summary[41], 80 / 600);
+    assert.equal(summary[26], 50 / 600);
+    assert.equal(summary[56], 1 / 600);
+  }
+  enemies[0].collisionType = 0;
+  const beam = enemies[8].customRect!;
+  Object.assign(beam, { left: 20, right: 220, top: -5, bottom: 5, w10: 90, w12: 20 });
+  query.collectProjectileThreatSummary(state, assetData, 0, scratch);
+  assert.equal(summary[56], 200 / 600);
 
   // Six enemy groups qualify. Only the four ranked groups contribute radius
   // calls, including both members of each ranked multi-object group.
@@ -317,12 +333,12 @@ test('projectile threat summary ranks eligible enemy objects and V5 clusters wit
   );
   assert.deepEqual(
     [26, 41, 56, 71].map((index) => ranked[index]),
-    [0, 30, 20, 0].map((x) => x / 600),
+    [50, 80, 70, 50].map((x) => x / 600),
   );
   assert.equal(hypot.mock.callCount(), 9 + 1 + 6);
   const legacy = new Float32Array(90);
   writeLegacyProjectileClusters(legacy, 0, state, 0, assetData, false, true);
-  assert.equal(legacy[4 * 15 + 6], Math.fround(50 / 600));
+  assert.equal(legacy[4 * 15 + 6], Math.fround(100 / 600));
 });
 
 test('a view retains the frame it describes and exposes no player memory', () => {

@@ -1,4 +1,6 @@
 // 独立的旧版逐帧预言机，逐帧检查指令起点与持续动作节奏。
+import { guardHolds } from '../../macro/planner/generic-input.ts';
+import { moveSequences, getLegacyWeatherWord } from '../../battle/queries/index.ts';
 import { advance, copy, startMatch } from '../../battle/engine.ts';
 import { replayStepper } from '../../battle/engine.ts';
 import {
@@ -156,12 +158,11 @@ function holdWord(m, p, q) {
   if (inRange(m, 13, 20)) return world(128 | fly[m - 13], p.direction);
   return m === 53 ? charge(p) : 0;
 }
-function isHold(m, p, ground) {
+function isHold(m, p, ground, guards) {
   const free = p.actionId <= 5 || p.actionId === 9;
   if (m === 0) return true;
   if (m === 1 || m === 3) return !!(ground && free);
-  if (m === 2 || m === 4)
-    return free || guard(p.actionId) || inRange(p.actionId, 6, 9) || inRange(p.actionId, 180, 299);
+  if (m === 2 || m === 4) return !!(guards & (m === 2 ? 1 : 2));
   if (m === 11) return p.actionId === 200;
   if (inRange(m, 13, 20)) return p.actionId === 214 && p.sequenceId < 5 && p.spirit > 0;
   return m === 53 && !!charge(p);
@@ -249,6 +250,16 @@ export function plansFor(state, side, { data, charId }) {
       node.children.set(word, { state: step(node.state, side, word, data), children: new Map() });
     return node.children.get(word);
   }
+  // Hold eligibility is checked against live hits in static-planner.test.ts.
+  const guards = guardHolds(
+    p,
+    moveSequences(data, p.characterId, p.actionId),
+    ground,
+    !!p.hitstop || short(q, stop) > 0,
+    getLegacyWeatherWord(p),
+    p.inputData.commandInputBuffer,
+    holdWord(2, p, q),
+  );
   const block = guard(p.actionId);
   const low = Boolean(p.prevWord & 2) || inRange(p.actionId, 154, 157) || p.actionId >= 163;
   const back = holdWord(low ? 4 : 2, p, q);
@@ -277,7 +288,7 @@ export function plansFor(state, side, { data, charId }) {
     return waits[activeTicks];
   }
   for (let m = 1; m < MACRO_COUNT; m++) {
-    if (isHold(m, p, ground)) {
+    if (isHold(m, p, ground, guards)) {
       plans[m].set(0, { hold: true });
       continue;
     }

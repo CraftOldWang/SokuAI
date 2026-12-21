@@ -27,6 +27,7 @@ import {
   skillSlots,
   isOnGround as grounded,
   getTimeStopFrames,
+  getLegacyWeatherWord,
   moveSequences,
 } from '../../battle/queries/index.ts';
 import {
@@ -38,7 +39,7 @@ import {
   type Wait,
 } from '../timeline/generic.ts';
 import { MACRO_NAMES, DELAY_BUCKETS, MACRO_COUNT } from '../vocabulary.ts';
-import { normalWords, motions as motion, bufferedAirDash } from './generic-input.ts';
+import { guardHolds, normalWords, motions as motion, bufferedAirDash } from './generic-input.ts';
 import {
   ayaFollowup,
   ayaFollowups,
@@ -354,12 +355,11 @@ export function holdWord(m: number, p: PlayerState, q: PlayerState) {
   if (inRange(m, 13, 20)) return world(128 | fly[m - 13], p.direction);
   return m === 53 ? charge(p) : 0;
 }
-function isHold(m: number, p: PlayerState, ground: boolean) {
+function isHold(m: number, p: PlayerState, ground: boolean, guards: number) {
   const free = p.actionId <= 5 || p.actionId === 9;
   if (m === 0) return true;
   if (m === 1 || m === 3) return !!(ground && free);
-  if (m === 2 || m === 4)
-    return free || guard(p.actionId) || inRange(p.actionId, 6, 9) || inRange(p.actionId, 180, 299);
+  if (m === 2 || m === 4) return !!(guards & (m === 2 ? 1 : 2));
   if (m === 11) return p.actionId === 200;
   if (inRange(m, 13, 20)) return p.actionId === 214 && p.sequenceId < 5 && p.spirit > 0;
   return m === 53 && !!charge(p);
@@ -539,6 +539,20 @@ export function createLazyPlanSession(
   const locked = lockedAttack(p);
   const cancel = inRange(p.actionId, 300, 599);
   const ground = !unavailable && !locked && grounded({ state, data }, p);
+  const guards =
+    unavailable || locked
+      ? 0
+      : guardHolds(
+          p,
+          p.actionId >= 300 || p.actionId === 202 || p.actionId === 203
+            ? moveSequences(data, p.characterId, p.actionId)
+            : undefined,
+          ground,
+          !!p.hitstop || getTimeStopFrames(q) > 0,
+          getLegacyWeatherWord(p),
+          p.inputData.commandInputBuffer,
+          holdWord(2, p, q),
+        );
   const blocking = guard(p.actionId);
   const lowGuard = p.prevWord & 2 || inRange(p.actionId, 154, 157) || p.actionId >= 163;
   const guardWord = blocking ? holdWord(lowGuard ? 4 : 2, p, q) : 0;
@@ -689,7 +703,7 @@ export function createLazyPlanSession(
       const cycle = m === 52 && lockedCycle(state, side, data);
       return cycle ? { bits: 1, row: [cycle], cancel: false } : null;
     }
-    if (isHold(m, p, ground)) return holdPlan;
+    if (isHold(m, p, ground, guards)) return holdPlan;
     if (recipes[m] === undefined) recipes[m] = prepareRecipe(m);
     const spec = recipes[m];
     if (!spec) return null;
@@ -762,7 +776,7 @@ export function createLazyPlanSession(
     if (unavailable) return false;
     if (locked) return !!charge(p) || (cardOnlyDecision(state, side, p) && planSingleMacro(52));
     // A legal hold proves a decision without advancing the forecast.
-    if (isHold(2, p, ground) || isHold(11, p, ground) || isHold(13, p, ground) || charge(p))
+    if (guards || isHold(11, p, ground, guards) || isHold(13, p, ground, guards) || charge(p))
       return true;
     // An immediate receipt on a second recipe can avoid forecasting every
     // delay on the first recipe just to establish that this is a boundary.
