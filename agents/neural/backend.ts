@@ -41,6 +41,7 @@ export interface MacroRecipe {
   charId?: number;
   holdCadence?: number;
   basicHoldCadence?: number;
+  obsDelayFrames?: number;
   recurrentSemantics: RecurrentSemantics;
   /** 按布局中的类别顺序查嵌入表，未映射的编号使用第零行。 */
   embeddings: readonly { table: string; vocab?: Record<number, number> }[];
@@ -48,6 +49,7 @@ export interface MacroRecipe {
 /** 把网络权重与训练时的特征配方绑定，供加载器检查布局。 */
 export interface MacroModel {
   schemaVersion?: number;
+  obsDelayFrames?: number;
   arch: 'gru_macro';
   recipe: MacroRecipe;
   hiddenDim: number;
@@ -118,6 +120,7 @@ export class JsMacroBackend implements InferenceBackend {
       semantics: recipe.recurrentSemantics,
       macroMode: recipe.macroMode,
       charId: recipe.charId ?? 5,
+      obsDelayFrames: model.obsDelayFrames ?? recipe.obsDelayFrames ?? 0,
       holdCadence: recipe.holdCadence,
       basicHoldCadence: recipe.basicHoldCadence ?? BASIC_HOLD_CADENCE,
     };

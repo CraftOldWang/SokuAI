@@ -4,6 +4,7 @@
  */
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { obsDelayFrames } from '../../features/obs-delay.ts';
 import { parseArgs } from 'node:util';
 import { loadMatchData } from '../../battle/engine.ts';
 import { createGodAgent, trainingOpponents } from '../../agents/lua/index.ts';
@@ -90,6 +91,7 @@ async function main() {
       'macro-mode': { type: 'string', default: 'youmu' },
       blocks: { type: 'string' },
       rewards: { type: 'string' },
+      'obs-delay-frames': { type: 'string' },
       'basic-hold-cadence': { type: 'string' },
       'hold-cadence': { type: 'string' },
       'league-members': { type: 'string' },
@@ -203,6 +205,7 @@ async function main() {
   )
     throw Error('Invalid worker options');
   const layout = createLayout((values.blocks ?? '').split(','));
+  const delay = obsDelayFrames(Number(values['obs-delay-frames'] ?? 0));
   const basicHoldCadence = Number(values['basic-hold-cadence'] ?? 1);
   const holdCadence = Number(values['hold-cadence'] ?? 4);
   if (holdCadence !== 4 && (macroMode !== 'generic' || holdCadence !== 1))
@@ -283,6 +286,7 @@ async function main() {
       macroMode,
       opponentPlannerMode,
       youmuPlannerMode,
+      obsDelayFrames: delay,
       basicHoldCadence,
       holdCadence,
       layout,

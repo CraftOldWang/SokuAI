@@ -70,6 +70,7 @@ def main(argv: list[str] | None = None) -> None:
         data = BCDataset.load(
             root,
             block_ids=recipe.blockIds,
+            obs_delay_frames=recipe.obsDelayFrames,
             basic_hold_cadence=recipe.basicHoldCadence,
             hold_cadence=recipe.holdCadence,
             macro_mode=recipe.macroMode,

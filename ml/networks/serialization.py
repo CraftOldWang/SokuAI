@@ -38,6 +38,8 @@ def _metadata(model: Policy, contracts: dict[str, str]) -> dict[str, Any]:
     enc = model.encoder
     cadence = model.basic_hold_cadence
     options = {"basicHoldCadence": cadence} if cadence != 1 else {}
+    if model.obs_delay_frames:
+        options["obsDelayFrames"] = model.obs_delay_frames
     if enc.omit_projectile_owner_emb:
         options["omitProjectileOwnerEmb"] = True
     if model.macro_mode == "generic":
@@ -125,6 +127,9 @@ def restore_model(
     recipe = data["recipe"]
     if recipe.get("macroMode") == "generic" and type(recipe.get("charId")) is not int:
         raise ValueError("Generic model metadata requires charId")
+    delay = recipe.get("obsDelayFrames", 0)
+    if type(delay) is not int or not 0 <= delay <= 30:
+        raise ValueError("Invalid obsDelayFrames")
     cadence = recipe.get("basicHoldCadence", 1)
     hold = recipe.get("holdCadence", 4)
     if type(hold) is not int or hold not in (1, 4):
@@ -166,9 +171,12 @@ def restore_model(
         raise ValueError(
             f"Checkpoint critic mode mismatch: saved {critic_mode}, requested {model.critic_mode}"
         )
+    model.obs_delay_frames = delay
     model.basic_hold_cadence = cadence
     model.hold_cadence = hold
     expected = _metadata(model, expected_fingerprints)
+    if "obsDelayFrames" in recipe:
+        expected["recipe"]["obsDelayFrames"] = delay
     if "basicHoldCadence" in recipe:
         expected["recipe"]["basicHoldCadence"] = cadence
     if "modelFingerprint" not in data:
@@ -254,7 +262,13 @@ def export_weights(model: Policy, path: Path) -> None:
         weights[name] = tensor.detach().cpu().tolist()
     path.write_text(
         json.dumps(
-            {**metadata(model), **normalization(model), "weights": weights}, allow_nan=False
+            {
+                **metadata(model),
+                "obsDelayFrames": model.obs_delay_frames,
+                **normalization(model),
+                "weights": weights,
+            },
+            allow_nan=False,
         ),
         encoding="utf8",
     )

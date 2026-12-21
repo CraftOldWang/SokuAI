@@ -140,6 +140,7 @@ class Policy(nn.Module):
     ):
         """用编码器隐藏宽度构造默认输出头，也可单独替换各头并注册具名辅助任务。"""
         super().__init__()
+        self.obs_delay_frames = 0
         self.basic_hold_cadence = 1
         self.hold_cadence = _actions.defaultHoldCadence
         if (

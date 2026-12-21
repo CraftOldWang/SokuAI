@@ -9,6 +9,7 @@ import {
   type MacroMasks,
   type MacroState,
 } from '../../contracts/index.ts';
+import { observationBuffer } from '../../features/obs-delay.ts';
 import type { BattleState } from '../../battle/types.ts';
 import {
   FeatureWriter,
@@ -44,6 +45,7 @@ export interface MacroAction {
 }
 /** 让特征布局、记忆规则和执行节奏匹配训练时的配置。 */
 export interface MacroOptions {
+  obsDelayFrames?: number;
   layout?: FeatureLayout;
   semantics?: RecurrentSemantics;
   macroMode?: 'generic' | 'youmu';
@@ -82,6 +84,7 @@ export class MacroController {
   readonly #observer?: RecurrentObserver;
   readonly #context: AgentContext;
   readonly #clock = createCancelClock();
+  readonly #delay;
   readonly #writer: FeatureWriter;
   readonly #generic: boolean;
   readonly #settings;
@@ -94,6 +97,7 @@ export class MacroController {
   /** 绑定本方和特征布局，并通知观察器开始新的一局。 */
   constructor(context: AgentContext, options: MacroOptions = {}, observer?: RecurrentObserver) {
     this.#context = context;
+    this.#delay = observationBuffer(options.obsDelayFrames);
     if (options.charId !== undefined && options.charId !== context.charId)
       throw Error('Recipe character mismatch');
     this.layout = options.layout ?? createLayout();
@@ -125,9 +129,17 @@ export class MacroController {
       v5: true,
     } as const;
   }
+  #record({ state, hitHistory }: FrameView) {
+    const age = this.#clock(state, this.#context.side);
+    this.#delay?.push(state, hitHistory, age);
+    return age;
+  }
+
   /** 复制三组特征数组，保留结果时不会被下一帧写入覆盖。 */
-  observation({ state, hitHistory }: FrameView) {
+  observation(view: FrameView) {
+    const { state, hitHistory } = view;
     const { side, data } = this.#context;
+    const age = this.#record(view);
     const { dense, tokens, validityMask } = this.#writer.write({
       state,
       side,
@@ -135,7 +147,8 @@ export class MacroController {
       hitHistory,
       macroMode: this.#generic ? 'generic' : 'youmu',
       youmuPlannerMode: this.#settings.plannerMode,
-      cancelContactAge: this.#clock(state, side),
+      cancelContactAge: age,
+      ...this.#delay?.view(state, side),
     });
     return { dense: dense.slice(), tokens: tokens.slice(), validityMask: validityMask.slice() };
   }
@@ -165,7 +178,7 @@ export class MacroController {
         ? createGenericMacroExecutor(settings)
         : createYoumuMacroExecutor(settings);
     }
-    this.#clock(state, side);
+    this.#record(view);
     if (this.#executor.needsDecision(state)) {
       const masks = this.#generic
         ? settings.plannerMode === 'static'

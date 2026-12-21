@@ -30,6 +30,38 @@ def demo():
     )
 
 
+def test_observation_delay_contract(tmp_path):
+    from dataclasses import asdict
+    from ml.train.recipes import parse_recipe
+
+    recipe = replace(starter("bc"), hiddenDim=8, obsDelayFrames=12)
+    raw = json.loads(json.dumps(asdict(recipe)))
+    assert parse_recipe(raw).obsDelayFrames == 12
+    for invalid in (-1, 31, True, 1.5):
+        with pytest.raises(ValueError, match="obsDelayFrames"):
+            parse_recipe({**raw, "obsDelayFrames": invalid})
+    for saved, requested in [({}, 12), ({"obsDelayFrames": 12}, 0)]:
+        (tmp_path / "meta.json").write_text(json.dumps(saved))
+        with pytest.raises(ValueError, match="obsDelayFrames"):
+            BCDataset.load(tmp_path, obs_delay_frames=requested)
+    with pytest.raises(ValueError, match="obsDelayFrames"):
+        bc.train(recipe, tmp_path / "wrong", demo())
+    batch = replace(demo(), obs_delay_frames=12)
+    with pytest.raises(ValueError, match="compatible"):
+        mixed_batch([batch, demo()])
+    net = bc.train(recipe, tmp_path / "good", batch)
+    path = tmp_path / "actor.json"
+    export_weights(net, path)
+    assert json.loads(path.read_text())["obsDelayFrames"] == 12
+    subprocess.run(
+        ["node", "--input-type=module", "-e",
+         "import {loadModel} from './agents/neural/policy.ts';"
+         "if ((await loadModel(process.argv[1])).obsDelayFrames !== 12) process.exit(1)",
+         str(path)],
+        check=True,
+    )
+
+
 def test_mixed_source_weights_and_episode_isolation():
     torch.manual_seed(7)
     a, b = demo(), demo()

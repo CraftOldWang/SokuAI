@@ -6,11 +6,15 @@
 import type { BattleState, BattleData, PlayerState, Side, PlayerHand } from '../../battle/types.ts';
 import type { MacroExecutor, MacroMasks } from '../../contracts/index.ts';
 import { MATCH_PHASE } from '../../battle/constants/common.ts';
-import { advance } from '../../battle/forecast/index.ts';
+import { advance, cloneForecastFrame } from '../../battle/forecast/index.ts';
 import { advanceWithEvents, type BattleEvent } from '../../battle/events.ts';
 import { hitHistory } from '../../battle/queries/index.ts';
 import { toEgoWord } from '../../battle/queries/input.ts';
 import { DELAY_BUCKETS, isAttackMacro, isBasicHold, holdNeedsNextFrame } from '../vocabulary.ts';
+
+// Use the full forecast fork (including effects and weather), with normal engine inputs.
+const replayAdvance: typeof advance = (state, p1, p2, data, options) =>
+  advance(state, p1, p2, data, { ...options, cloneFrame: cloneForecastFrame });
 
 const fighting = MATCH_PHASE.FIGHTING;
 type InputStream = { inputWords: ArrayLike<number> };
@@ -196,7 +200,7 @@ export function tapeFor(
       if (end(prev)) return null;
       const i = prev.inputIndex;
       const { state: next, events } = advanceWithEvents(
-        advance,
+        replayAdvance,
         prev,
         input[0][i],
         input[1][i],
@@ -208,12 +212,13 @@ export function tapeFor(
     return records[index];
   }
   // get() 可以前瞻。只有游标走过的真实输入才能改变观测，包括宏内部的强制帧。
-  function consume(count: number) {
+  function consume(count: number, observe?: (state: BattleState, hits: typeof history) => void) {
     if (!Number.isSafeInteger(count) || count < 0 || !get(count))
       throw RangeError('Invalid replay span');
     for (let i = 1; i <= count; i++) {
       const { state, events } = records[i];
       history = hitHistory(state, history, events);
+      observe?.(state, history);
     }
     records.splice(0, count);
   }
@@ -298,8 +303,8 @@ function tryCommand(
       branch === truth && word === tape.input[side][index]
         ? tape.get(i + 1)!.state
         : side === 0
-          ? advance(branch, word, opponent, data, {})
-          : advance(branch, opponent, word, data, {});
+          ? replayAdvance(branch, word, opponent, data, {})
+          : replayAdvance(branch, opponent, word, data, {});
   }
   runner.needsDecision(branch);
   const verified = runner.status();
@@ -365,8 +370,8 @@ function tryHold(
     const opponent = tape.input[1 - side][index];
     branch =
       side === 0
-        ? advance(branch, word, opponent, data, {})
-        : advance(branch, opponent, word, data, {});
+        ? replayAdvance(branch, word, opponent, data, {})
+        : replayAdvance(branch, opponent, word, data, {});
     const self = branch.players[side],
       recorded = next.state.players[side];
     if (

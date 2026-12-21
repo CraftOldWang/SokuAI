@@ -161,6 +161,7 @@ class DemoSampler:
         device: torch.device,
         seed: int = 221,
         pool_weights: Mapping[str, float] | None = None,
+        obs_delay_frames: int = 0,
         basic_hold_cadence: int = 1,
         burn_in_steps: int = 10,
     ) -> None:
@@ -176,6 +177,9 @@ class DemoSampler:
 
         raw_meta = (path / "meta.json").read_bytes()
         meta = json.loads(raw_meta)
+        delay = meta.get("obsDelayFrames", 0)
+        if type(delay) is not int or delay != obs_delay_frames:
+            raise ValueError("Incompatible demo obsDelayFrames")
         cadence = meta.get("basicHoldCadence", 1)
         if type(cadence) is not int or cadence < 1 or cadence != basic_hold_cadence:
             raise ValueError("Incompatible demo basicHoldCadence")

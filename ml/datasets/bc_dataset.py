@@ -53,6 +53,7 @@ class BCDataset:
     basic_hold_cadence: int = 1
     char_id: int = 5
     hold_cadence: int = 4
+    obs_delay_frames: int = 0
 
     @property
     def supervised(self) -> Tensor:
@@ -125,6 +126,7 @@ class BCDataset:
             self.basic_hold_cadence,
             self.char_id,
             self.hold_cadence,
+            self.obs_delay_frames,
         )
 
     def sequence_bounds(self, reset_round: bool) -> tuple[BCDataset, Tensor, Tensor]:
@@ -252,6 +254,7 @@ class BCDataset:
         char_id: int | None = None,
         basic_hold_cadence: int = 1,
         hold_cadence: int = 4,
+        obs_delay_frames: int = 0,
         join_rounds: bool = False,
         repeat_weight: float = 1.0,
         demo_weight: float = 1.0,
@@ -261,6 +264,13 @@ class BCDataset:
     ) -> BCDataset:
         """按导出布局映射列，支持按块重排和按录像组划分训练集、验证集。"""
         meta = json.loads((path / "meta.json").read_text(encoding="utf8"))
+        delay_frames = meta.get("obsDelayFrames", 0)
+        if (
+            type(delay_frames) is not int
+            or not 0 <= delay_frames <= 30
+            or delay_frames != obs_delay_frames
+        ):
+            raise ValueError("Incompatible BC obsDelayFrames")
         if macro_mode not in ("generic", "youmu") or meta.get("macroMode") != macro_mode:
             raise ValueError(f"Expected {macro_mode} BC macroMode")
         if meta.get("actionsFingerprint") != fingerprints()["actionsFingerprint"]:
@@ -413,6 +423,7 @@ class BCDataset:
             cadence,
             identity,
             hold_cadence,
+            delay_frames,
         )
         return dataset.partition(meta["episodes"], split, seed)
 
@@ -434,16 +445,10 @@ class BCDataset:
 
 
 def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = None) -> BCDataset:
-    if (
-        not sources
-        or len(
-            {
-                (s.block_ids, s.macro_mode, s.char_id, s.hold_cadence, s.basic_hold_cadence)
-                for s in sources
-            }
-        )
-        != 1
-    ):
+    metadata = (
+        "block_ids", "macro_mode", "char_id", "basic_hold_cadence", "hold_cadence", "obs_delay_frames"
+    )
+    if len({tuple(getattr(s, key) for key in metadata) for s in sources}) != 1:
         raise ValueError("Expected compatible BC sources")
     scales = [1.0] * len(sources) if weights is None else weights
     if len(scales) != len(sources):
@@ -451,7 +456,7 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
     merged: dict[str, Tensor | None] = {}
     for field in fields(BCDataset):
         key = field.name
-        if key in ("block_ids", "macro_mode", "char_id", "basic_hold_cadence", "hold_cadence"):
+        if key in metadata:
             continue
         values = [getattr(s, key) for s in sources]
         if key == "episode_start":
@@ -509,4 +514,5 @@ def mixed_batch(sources: Sequence[BCDataset], weights: Sequence[float] | None = 
         sources[0].basic_hold_cadence,
         sources[0].char_id,
         sources[0].hold_cadence,
+        sources[0].obs_delay_frames,
     )

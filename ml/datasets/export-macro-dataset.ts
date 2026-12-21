@@ -2,7 +2,9 @@
 /** 重放训练录像并导出模型输入、经验证的宏标签、逐列健康统计。 */
 import { planYoumuStaticFromState } from '../../macro/planner/static/youmu.ts';
 import { genericStaticMask } from '../../macro/planner/static/generic.ts';
+import { observationBuffer, obsDelayFrames } from '../../features/obs-delay.ts';
 type ExportFormat = {
+  obsDelayFrames?: number;
   legacyV5: boolean;
   denseDtype: 'f32' | 'f16';
   planner: 'forecast' | 'static';
@@ -71,6 +73,7 @@ import { endianness } from 'node:os';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadMacroMatchData } from '../../macro/match-data.ts';
+import { cloneForecastFrame } from '../../battle/forecast/index.ts';
 import { advance, loadMatchData } from '../../battle/engine.ts';
 import { isPennyActive } from '../../battle/queries/index.ts';
 import { initializeReplay as initialize } from '../../battle/engine.ts';
@@ -504,11 +507,20 @@ async function worker(
         state.frame < replay.frameCount + 10000
       ) {
         if (state.matchState !== fighting) {
-          state = advance(state, p1[state.inputIndex], p2[state.inputIndex], data, {});
+          state = advance(state, p1[state.inputIndex], p2[state.inputIndex], data, {
+            cloneFrame: cloneForecastFrame,
+          });
           continue;
         }
         const clock = createCancelClock();
         const tape = tapeFor(state, replay, data, side, actionable, maskOptions);
+        const delay = observationBuffer(format.obsDelayFrames);
+        // Consume every real frame once. Lookahead and verification branches never enter history.
+        function observe(frame: BattleState, hits: typeof tape.hitHistory) {
+          const age = v3 ? clock(frame, side) : 0;
+          delay?.push(frame, hits, age);
+        }
+        observe(state, tape.hitHistory);
         // 抽取完整回放的所有视角，保留攻击之前的连续执行状态。
         const reachability = item.reachabilitySample
           ? createReplayReachability(maskOptions.executor({ ...maskOptions, side }))
@@ -540,13 +552,24 @@ async function worker(
           reachability?.inspect(tape, label, format.planner === 'static' ? masks.plans : undefined);
           const before = rawNonfiniteCount();
           const row: (number | Column)[] = [];
-          const oppAction = state.players[1 - side].actionId;
+          const delayed = delay?.view(state, side);
+          const observed = delayed?.state ?? state;
+          const oppAction = observed.players[1 - side].actionId;
           if (format.legacyV5) {
-            self.set(extractSelfFeaturesV2(state, side, data));
-            self.set(featuresFor(state, side, maskOptions), SELF_DIM_V2);
+            self.set(extractSelfFeaturesV2(observed, side, data));
+            self.set(
+              featuresFor(
+                observed,
+                side,
+                delayed
+                  ? { ...maskOptions, cancelContactAge: delayed.cancelContactAge }
+                  : maskOptions,
+              ),
+              SELF_DIM_V2,
+            );
             acts[0] = p.actionId;
             acts[1] = oppAction;
-            row.push(self, macroEnvFeatures(state, side, envDim, data), acts);
+            row.push(self, macroEnvFeatures(observed, side, envDim, data), acts);
           }
           episode.valid += Number(valid);
           episode.outOfRange += Number(oppAction < 0 || oppAction > 1023);
@@ -558,6 +581,7 @@ async function worker(
             cancelContactAge: maskOptions.cancelContactAge,
             youmuPlannerMode: format.planner,
             hitHistory: tape.hitHistory,
+            ...delayed,
           });
           dense.set(obs.dense);
           summary.rawNonfiniteBeforeSanitization += rawNonfiniteCount() - before;
@@ -574,7 +598,7 @@ async function worker(
             label.frameIndex,
           );
           if (format.legacyV5 && hasCardTokens) {
-            const { selfCards, oppCards } = extractHandCardTokens(state, side);
+            const { selfCards, oppCards } = extractHandCardTokens(observed, side);
             row.push(selfCards, oppCards);
           }
           out.add(row);
@@ -612,9 +636,8 @@ async function worker(
               summary.missedPairs[pair] = (summary.missedPairs[pair] ?? 0) + 1;
             }
           }
-          if (v3) for (let i = 1; i < label.dt; i++) clock(tape.get(i)!.state, side);
           state = tape.get(label.dt)!.state;
-          tape.consume(label.dt);
+          tape.consume(label.dt, observe);
         } while (!tape.end(state));
         if (reachability)
           for (const key of Object.keys(reachability.counts) as (keyof Stats['reachability'])[])
@@ -832,6 +855,8 @@ export async function main(argv: string[]) {
     if (value !== 'f32' && value !== 'f16') throw Error('Invalid --dense-dtype');
     format.denseDtype = value;
   }
+  const delayArg = argv.indexOf('--obs-delay-frames');
+  if (delayArg >= 0) format.obsDelayFrames = obsDelayFrames(Number(argv.splice(delayArg, 2)[1]));
   const planner = argv.indexOf('--planner');
   if (planner >= 0) {
     const value = argv.splice(planner, 2)[1];

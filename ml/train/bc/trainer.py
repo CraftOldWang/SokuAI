@@ -119,6 +119,8 @@ def _check_dataset(dataset: BCDataset, recipe: Recipe) -> None:
         raise ValueError("Dataset charId mismatch")
     if dataset.hold_cadence != recipe.holdCadence:
         raise ValueError("Dataset holdCadence mismatch")
+    if dataset.obs_delay_frames != recipe.obsDelayFrames:
+        raise ValueError("Dataset obsDelayFrames mismatch")
     if dataset.basic_hold_cadence != recipe.basicHoldCadence:
         raise ValueError("Dataset basicHoldCadence mismatch")
     if dataset.block_ids is not None and dataset.block_ids != recipe.blockIds:

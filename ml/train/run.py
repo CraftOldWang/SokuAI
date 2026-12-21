@@ -209,6 +209,9 @@ class TrainingRun:
                 self.model,
                 initialize_critic=algorithm == "ppo" and initial.get("algorithm") == "bc",
             )
+        if (resume or initial is not None) and self.model.obs_delay_frames != recipe.obsDelayFrames:
+            raise ValueError("Checkpoint obsDelayFrames mismatch")
+        self.model.obs_delay_frames = recipe.obsDelayFrames
         self.model.basic_hold_cadence = recipe.basicHoldCadence
         if (resume or initial is not None) and self.model.hold_cadence != recipe.holdCadence:
             raise ValueError("Checkpoint holdCadence mismatch")
@@ -281,6 +284,7 @@ class TrainingRun:
                 device=self.device,
                 seed=recipe.demoSeed,
                 pool_weights=recipe.demoPoolWeights,
+                obs_delay_frames=recipe.obsDelayFrames,
                 basic_hold_cadence=recipe.basicHoldCadence,
                 burn_in_steps=recipe.demoBurnInSteps,
             )

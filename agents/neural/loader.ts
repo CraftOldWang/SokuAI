@@ -12,6 +12,7 @@ import {
   type ModelFingerprints,
 } from '../../contracts/index.ts';
 import { createLayout, type FeatureLayout } from '../../features/index.ts';
+import { obsDelayFrames } from '../../features/obs-delay.ts';
 import { JsMacroBackend, type MacroModel } from './backend.ts';
 
 /** 磁盘模型携带动作指纹，早期导出文件也携带全局观测摘要。 */
@@ -98,6 +99,9 @@ export function decodeMacroModel(source: ModelSource) {
     (macroMode !== 'generic' || holdCadence !== 1)
   )
     throw Error('Invalid holdCadence');
+  const delay = obsDelayFrames(source.obsDelayFrames ?? source.recipe.obsDelayFrames);
+  if (source.recipe.obsDelayFrames !== undefined && source.recipe.obsDelayFrames !== delay)
+    throw Error('Conflicting obsDelayFrames');
   const layout = createLayout(blockIds, layoutFingerprint);
   const { actionsFingerprint, observationFingerprint } = source.fingerprints ?? {};
   if (typeof actionsFingerprint !== 'string') throw Error('Missing contract fingerprint');
@@ -117,6 +121,7 @@ export function decodeMacroModel(source: ModelSource) {
       computeContractFingerprint({
         arch: source.arch,
         hiddenDim: source.hiddenDim,
+        ...(delay ? { obsDelayFrames: delay } : {}),
         ...(omitProjectileOwnerEmb ? { omitProjectileOwnerEmb } : {}),
         macroMode,
         ...(charId !== undefined ? { charId } : {}),

@@ -3,6 +3,7 @@
  * 对局驱动加载模型后，按模型类型连接特征、采样和宏执行器。
  */
 
+import { obsDelayFrames, observationBuffer } from '../../features/obs-delay.ts';
 import type { BattleState } from '../../battle/types.ts';
 import type { MacroState } from '../../contracts/index.ts';
 import type { PlannerMode } from './macro-controller.ts';
@@ -68,6 +69,7 @@ export async function decodeModel(model: Record<string, any>) {
       actionRepeat: 1,
       featureVersion: 1,
       macroMode: source.recipe.macroMode,
+      obsDelayFrames: backend.options.obsDelayFrames,
       basicHoldCadence: backend.options.basicHoldCadence,
       macroRuntime: vocabulary,
       macroSchema: 'recipe-v1',
@@ -84,6 +86,7 @@ export async function decodeModel(model: Record<string, any>) {
       actionableDecisions:
         model.actionableDecisions ??
         (policy.v3 || policy.v4 || policy.v5 || policy.macroMode === 'generic'),
+      obsDelayFrames: obsDelayFrames(model.obsDelayFrames),
       holdCadence: model.holdCadence,
       skipForcedObservation: Boolean(model.skipForcedObservation),
     });
@@ -333,6 +336,7 @@ function createMacroAgent(
     onOutcome: reportOutcome,
   };
   let executor = createMacroExecutor(executorOptions);
+  const history = observationBuffer(policy.obsDelayFrames);
   const clock = v3 && createCancelClock();
   let hidden = new Float32Array(policy.hiddenDim);
   const self = new Float32Array(policy.selfDim ?? SELF_DIM_V2 + MACRO_EXTRA_DIM);
@@ -367,6 +371,7 @@ function createMacroAgent(
       const player = state.players[side];
       agent.selfAction = player.actionId;
       if (clock) options.cancelContactAge = clock(state, side);
+      history?.push(state, undefined, options.cancelContactAge);
       if (executor.needsDecision(state)) {
         let maskStart = profiler && performance.now();
         const knownForced =
@@ -400,10 +405,17 @@ function createMacroAgent(
         if (precheck && forced && temp > 0) for (let i = 0; i < MACRO_COUNT; i++) rng();
         if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
         if (!forced || observeForced) {
-          writeSelfFeaturesV2(state, side, selfBase, data);
-          extractMacroExtraFeatures(state, side, options, selfExtra);
-          const cards = policy.hasCardTokens ? extractHandCardTokens(state, side) : null;
-          const features = macroEnvFeatures(state, side, policy.envDim ?? ENV_DIM_V2, data);
+          const delayed = history?.view(state, side);
+          const observed = delayed?.state ?? state;
+          writeSelfFeaturesV2(observed, side, selfBase, data);
+          extractMacroExtraFeatures(
+            observed,
+            side,
+            delayed ? { ...options, cancelContactAge: delayed.cancelContactAge } : options,
+            selfExtra,
+          );
+          const cards = policy.hasCardTokens ? extractHandCardTokens(observed, side) : null;
+          const features = macroEnvFeatures(observed, side, policy.envDim ?? ENV_DIM_V2, data);
           // 旧模型按恒零腾空列训练，归一化前只改本次推理的私有缓冲区。
           if (policy.legacyAirborneZero) {
             self[3] = 0;
@@ -414,7 +426,7 @@ function createMacroAgent(
             self,
             features,
             player.actionId,
-            state.players[1 - side].actionId,
+            observed.players[1 - side].actionId,
             hidden,
             cards?.selfCards,
             cards?.oppCards,

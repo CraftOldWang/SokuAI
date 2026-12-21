@@ -140,6 +140,8 @@ def online_curriculum(
         recipe.opponentPlannerMode,
         "--youmu-planner-mode",
         recipe.youmuPlannerMode,
+        "--obs-delay-frames",
+        str(recipe.obsDelayFrames),
         "--basic-hold-cadence",
         str(recipe.basicHoldCadence),
         "--hold-cadence",

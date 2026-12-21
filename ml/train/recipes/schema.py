@@ -106,6 +106,7 @@ class Recipe:
     criticMaxGradNorm: float = 1.0
     demoMacroClassWeights: DemoMacroClassWeights | None = None
     demoBurnInSteps: int = 10
+    obsDelayFrames: int = 0
     basicHoldCadence: int = 1
     holdCadence: int = 4
     damageTakenWeight: float = 1.0
@@ -158,6 +159,8 @@ def parse_recipe(data: object) -> Recipe:
             raise ValueError("Invalid " + key)
     if data["algorithm"] not in ("bc", "ppo", "grpo"):
         raise ValueError("Unknown algorithm")
+    if type(data["obsDelayFrames"]) is not int or not 0 <= data["obsDelayFrames"] <= 30:
+        raise ValueError("Invalid obsDelayFrames")
     if type(data["charId"]) is not int or not 0 <= data["charId"] < 20:
         raise ValueError("Invalid charId")
     if data["macroMode"] not in ("youmu", "generic") or (
