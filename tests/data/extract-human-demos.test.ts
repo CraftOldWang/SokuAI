@@ -114,6 +114,7 @@ for (const [packed, compact] of [
     const read = (name: string) => readFileSync(join(options.outDir, name));
     assert.deepEqual(JSON.parse(read('meta.json').toString()), result);
     assert.equal(result.basicHoldCadence, basicHoldCadence);
+    assert.equal(result.obsDelayFrames, 0);
     assert.equal(result.actionFingerprint, meta.actionsFingerprint);
     assert.equal(result.layoutFingerprint, layout.fingerprint);
     assert.equal(result.validationReplaysExcluded, 1);
@@ -175,4 +176,10 @@ test('BC validation IDs, group mismatches, aliases and changed train bytes are r
   assert.throws(load, /fingerprint/);
   put('meta.json', JSON.stringify({ ...meta, actionsFingerprint: 'wrong' }));
   assert.throws(load, /fingerprint/);
+});
+
+test('demo delay rejects invalid frame counts before extraction', async (t) => {
+  const { options } = fixture(t);
+  for (const obsDelayFrames of [-1, 1.5, 31, NaN])
+    await assert.rejects(extractHumanDemos({ ...options, obsDelayFrames }), /obsDelayFrames/);
 });

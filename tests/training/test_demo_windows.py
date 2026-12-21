@@ -199,3 +199,25 @@ def test_demo_rejects_truncated_column_and_illegal_label(tmp_path: Path) -> None
     (tmp_path / "delay.u8").write_bytes(bytes([1, 2, 1, 1]))
     with pytest.raises(ValueError, match="Illegal supervised demo target"):
         make_sampler()
+
+
+def test_demo_observation_delay_matches_recipe(tmp_path: Path) -> None:
+    write_demo_dataset(tmp_path)
+    sampler = partial(
+        DemoSampler,
+        tmp_path,
+        block_ids=LAYOUT.block_ids,
+        batch_size=1,
+        chunk_length=4,
+        device=torch.device("cpu"),
+    )
+    path = tmp_path / "meta.json"
+    meta = json.loads(path.read_text(encoding="utf8"))
+    assert "obsDelayFrames" not in meta
+    sampler(obs_delay_frames=0)
+    with pytest.raises(ValueError, match="obsDelayFrames"):
+        sampler(obs_delay_frames=12)
+    path.write_text(json.dumps({**meta, "obsDelayFrames": 12}), encoding="utf8")
+    sampler(obs_delay_frames=12)
+    with pytest.raises(ValueError, match="obsDelayFrames"):
+        sampler(obs_delay_frames=0)

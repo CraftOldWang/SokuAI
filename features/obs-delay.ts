@@ -1,6 +1,7 @@
+import type { MacroState } from '../contracts/index.ts';
 import { cloneForecastFrame } from '../battle/forecast/index.ts';
 import { isFighting, type HitHistorySnapshot } from '../battle/queries/index.ts';
-import type { BattleState, Side } from '../battle/types.ts';
+import type { BattleState } from '../battle/types.ts';
 
 export function obsDelayFrames(value = 0) {
   if (!Number.isInteger(value) || value < 0 || value > 30)
@@ -8,45 +9,12 @@ export function obsDelayFrames(value = 0) {
   return value;
 }
 
-// Feature-only view shared by replay, rollout and live. Keep current self and stage,
-// but pair them with the old opponent and their objects. Outgoing contact and combo
-// counters live on the attacker, so delay those too. Never plan or step this view.
-export function composeDelayedObservationState(
-  current: BattleState,
-  delayed: BattleState,
-  side: Side,
-): BattleState {
-  const old = delayed.players[side];
-  const self = {
-    ...current.players[side],
-    collisionType: old.collisionType,
-    attackHasHit: old.attackHasHit,
-    comboCount: old.comboCount,
-    comboDamage: old.comboDamage,
-    comboLimit: old.comboLimit,
-    comboRate: old.comboRate,
-    bonusProration: old.bonusProration,
-  };
-  // The engine stores remaining attack collisions in the fighter byte image.
-  // Move timing reads it even when collisionType is clear.
-  const collisionLimit = 0x194;
-  if (self.mem[collisionLimit] !== old.mem[collisionLimit]) {
-    self.mem = self.mem.slice();
-    self.mem[collisionLimit] = old.mem[collisionLimit];
-  }
-  const view: BattleState = {
-    ...current,
-    players: [...delayed.players],
-    objectManagers: [...delayed.objectManagers],
-    wallPin: [...delayed.wallPin],
-  };
-  view.players[side] = self;
-  view.objectManagers[side] = current.objectManagers[side];
-  view.wallPin[side] = current.wallPin[side];
-  return view;
-}
-
-type Sample = { state: BattleState; hitHistory?: HitHistorySnapshot; cancelContactAge: number };
+type Sample = {
+  state: BattleState;
+  hitHistory?: HitHistorySnapshot;
+  cancelContactAge: number;
+  macroState?: MacroState;
+};
 
 export class ObsDelayBuffer {
   readonly #ring: Sample[];
@@ -63,7 +31,12 @@ export class ObsDelayBuffer {
   }
 
   // Record real ticks, including forced spans. Multiple reads of one tick are idempotent.
-  push(state: BattleState, hitHistory?: HitHistorySnapshot, cancelContactAge = 0) {
+  push(
+    state: BattleState,
+    hitHistory?: HitHistorySnapshot,
+    cancelContactAge = 0,
+    macroState?: MacroState,
+  ) {
     const last = this.#last;
     if (
       last &&
@@ -74,15 +47,23 @@ export class ObsDelayBuffer {
       if (state.frame !== last.frame + 1) this.reset();
     } else this.reset();
     this.#last = cloneForecastFrame(state);
-    this.#ring[this.#next] = { state: this.#last, hitHistory, cancelContactAge };
+    // Forecast forks share individual cards. A live source can update a slot in place.
+    for (const { hand } of this.#last.players)
+      for (let i = 0; i < hand.cards.length; i++) hand.cards[i] = { ...hand.cards[i] };
+    this.#ring[this.#next] = {
+      state: this.#last,
+      hitHistory: hitHistory && [{ ...hitHistory[0] }, { ...hitHistory[1] }],
+      cancelContactAge,
+      macroState: macroState && { ...macroState },
+    };
     this.#next = (this.#next + 1) % this.#ring.length;
     this.#size = Math.min(this.#size + 1, this.#ring.length);
   }
 
-  view(current: BattleState, side: Side): Sample {
+  // Until the ring fills, the first tick of this segment is the oldest available sample.
+  view(): Sample {
     if (!this.#size) throw Error('Missing observation frame');
-    const oldest = this.#ring[this.#size === this.#ring.length ? this.#next : 0];
-    return { ...oldest, state: composeDelayedObservationState(current, oldest.state, side) };
+    return this.#ring[this.#size === this.#ring.length ? this.#next : 0];
   }
 }
 

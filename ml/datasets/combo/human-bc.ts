@@ -28,6 +28,8 @@ interface Split {
   valSets: string[];
 }
 interface BCMeta {
+  obsDelayFrames?: number;
+  planner?: 'forecast' | 'static';
   denseDtype?: 'f16' | 'f32';
   denseFile?: string;
   basicHoldCadence?: number;
@@ -291,6 +293,9 @@ export function loadHumanBC(dataset: string, manifest: string, splitPath?: strin
   }
   return {
     contract,
+    layout,
+    planner: meta.planner ?? 'forecast',
+    obsDelayFrames: meta.obsDelayFrames ?? 0,
     basicHoldCadence:
       meta.basicHoldCadence === undefined ? actions.basicHoldCadence : meta.basicHoldCadence,
     episodes,

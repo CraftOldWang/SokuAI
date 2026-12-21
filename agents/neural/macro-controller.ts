@@ -131,7 +131,7 @@ export class MacroController {
   }
   #record({ state, hitHistory }: FrameView) {
     const age = this.#clock(state, this.#context.side);
-    this.#delay?.push(state, hitHistory, age);
+    this.#delay?.push(state, hitHistory, age, this.#executor?.status());
     return age;
   }
 
@@ -148,7 +148,7 @@ export class MacroController {
       macroMode: this.#generic ? 'generic' : 'youmu',
       youmuPlannerMode: this.#settings.plannerMode,
       cancelContactAge: age,
-      ...this.#delay?.view(state, side),
+      ...this.#delay?.view(),
     });
     return { dense: dense.slice(), tokens: tokens.slice(), validityMask: validityMask.slice() };
   }

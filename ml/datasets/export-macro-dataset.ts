@@ -552,7 +552,7 @@ async function worker(
           reachability?.inspect(tape, label, format.planner === 'static' ? masks.plans : undefined);
           const before = rawNonfiniteCount();
           const row: (number | Column)[] = [];
-          const delayed = delay?.view(state, side);
+          const delayed = delay?.view();
           const observed = delayed?.state ?? state;
           const oppAction = observed.players[1 - side].actionId;
           if (format.legacyV5) {
@@ -567,7 +567,7 @@ async function worker(
               ),
               SELF_DIM_V2,
             );
-            acts[0] = p.actionId;
+            acts[0] = observed.players[side].actionId;
             acts[1] = oppAction;
             row.push(self, macroEnvFeatures(observed, side, envDim, data), acts);
           }
@@ -1095,6 +1095,7 @@ export async function main(argv: string[]) {
           JSON.stringify([
             EXPORTER_SEMANTICS_VERSION,
             format,
+            ...(format.obsDelayFrames ? ['full-state'] : []),
             holdCadence,
             args.verifiedManifest,
             workerSchema,

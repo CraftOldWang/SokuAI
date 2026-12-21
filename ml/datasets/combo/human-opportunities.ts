@@ -134,6 +134,7 @@ let roster: Promise<BattleData> | undefined;
 export async function simulateHumanReplay(
   bytes: Buffer,
   sides: readonly Side[],
+  onFrame?: (state: BattleState, data: BattleData, hits: HitHistorySnapshot) => void,
 ): Promise<Map<number, HumanWindow[]>> {
   const replay = parseReplayBinary(bytes);
   const players = [replay.player1, replay.player2] as const;
@@ -269,6 +270,7 @@ export async function simulateHumanReplay(
       if (frame >= replay.frameCount + 10000) throw new Error('Demo replay stalled');
       round = state.currentRound;
       active = state.matchState === engine.fighting;
+      if (active && onFrame) onFrame(state, data, (history ??= hitHistory(state)));
       hitEvents.startFrame();
       events.length = 0;
       trades.fill(undefined);

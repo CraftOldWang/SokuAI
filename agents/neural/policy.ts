@@ -371,7 +371,7 @@ function createMacroAgent(
       const player = state.players[side];
       agent.selfAction = player.actionId;
       if (clock) options.cancelContactAge = clock(state, side);
-      history?.push(state, undefined, options.cancelContactAge);
+      history?.push(state, undefined, options.cancelContactAge, executor.status());
       if (executor.needsDecision(state)) {
         let maskStart = profiler && performance.now();
         const knownForced =
@@ -405,7 +405,7 @@ function createMacroAgent(
         if (precheck && forced && temp > 0) for (let i = 0; i < MACRO_COUNT; i++) rng();
         if (profiler) profiler.p2MaskMs += performance.now() - maskStart;
         if (!forced || observeForced) {
-          const delayed = history?.view(state, side);
+          const delayed = history?.view();
           const observed = delayed?.state ?? state;
           writeSelfFeaturesV2(observed, side, selfBase, data);
           extractMacroExtraFeatures(
@@ -425,7 +425,7 @@ function createMacroAgent(
           const result = policy.forward(
             self,
             features,
-            player.actionId,
+            observed.players[side].actionId,
             observed.players[1 - side].actionId,
             hidden,
             cards?.selfCards,
