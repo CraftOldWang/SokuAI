@@ -1,3 +1,4 @@
+import { WEATHER_ID } from '../../battle/constants/common.ts';
 import { sequenceRing } from '../../macro/mechanics/youmu.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -375,7 +376,13 @@ test('air shot exit and high jump sequence transitions match one-tick input rece
   const s = atPose(415, 2, 7, 3, 31, 28);
   Object.assign(s.players[0], { speedY: -14.65, gravityY: 0.6 });
   const masks = compare(s);
-  assert.equal(masks.legalMacroCount, 18);
+  assert.equal(masks.legalMacroCount, 20);
+  incoming(s);
+  for (const macro of [2, 4]) {
+    const trial = copy(s);
+    execute(trial, macro);
+    assert.equal(trial.players[0].actionId, 158);
+  }
   const jump = atPose(208, 2, 6, 3, 22, 358.75);
   Object.assign(jump.players[0], { speedY: -2.5, gravityY: 0.75 });
   assert.equal(compare(jump).macroMask[8], 0);
@@ -599,5 +606,260 @@ test('multi-tick WAIT has identical static and forecast receipts through freezes
       for (const e of pair) assert.equal(e.needsDecision(state), i === end, event);
       assert.deepEqual(pair[0].status(), pair[1].status());
     }
+  }
+});
+
+// Prime the opponent one update before the first active frame of 5A or j.A.
+function incoming(s: BattleState) {
+  const p = s.players[0];
+  const seed = startMatch(data),
+    q = seed.players[1];
+  q.positionY = p.positionY;
+  setForecastAction(seed, data, 1, p.positionY ? 306 : 300);
+  const tick = replayStepper(seed, data);
+  for (let i = 0; i < 5; i++) tick(0, 0);
+  q.positionX = p.positionX + 60;
+  q.positionY = p.positionY;
+  s.players[1] = q;
+}
+
+function execute(s: BattleState, macro: number, bucket = 0) {
+  const { plans } = compare(s);
+  const pair = (['forecast', 'static'] as const).map((plannerMode) =>
+    createYoumuMacroExecutor({ side: 0, data, v5: true, plannerMode }),
+  );
+  for (const e of pair) e.startMacro(s, macro, DELAY_BUCKETS[bucket], plans);
+  const tick = replayStepper(s, data);
+  for (let i = 0; i < 90; i++) {
+    const word = pair[0].nextWord(s);
+    assert.equal(pair[1].nextWord(s), word);
+    tick(word, 0);
+    const done = pair[0].needsDecision(s);
+    assert.equal(pair[1].needsDecision(s), done);
+    if (done) {
+      const outcome = pair[0].lastOutcome();
+      assert.deepEqual(pair[1].lastOutcome(), outcome);
+      assert.ok(outcome.committed, JSON.stringify(outcome));
+      return;
+    }
+  }
+  assert.fail('executor timed out');
+}
+
+test('attack expiry accepts holds on the release tick, including both DA and DAA', () => {
+  for (const [id, seq] of [
+    [300, 0],
+    [302, 0],
+    [302, 1],
+    [304, 0],
+    [304, 1],
+    [305, 0],
+    [305, 1],
+    [307, 0],
+    [307, 1],
+    [540, 0],
+    [541, 0],
+    [540, 1],
+    [540, 4],
+    [540, 8],
+  ]) {
+    const poses = sequenceRing(data, id)![seq].poses;
+    const air = id === 307 && seq === 0;
+    const s = atPose(id, seq, poses.length - 1, poses.at(-1)!.duration - 2, 30, air ? 300 : 0);
+    const p = s.players[0];
+    p.hitstop = 1;
+    const tick = replayStepper(s, data);
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual([...compare(s).macroMask.slice(1, 5)], [0, 0, 0, 0]);
+      tick(0, 0);
+    }
+    assert.deepEqual([...compare(s).macroMask.slice(1, 5)], air ? [0, 1, 0, 1] : [1, 1, 1, 1]);
+    if (!air)
+      for (const [macro, action] of [
+        [1, 4],
+        [3, 1],
+      ]) {
+        const move = copy(s);
+        execute(move, macro);
+        assert.equal(move.players[0].actionId, action);
+      }
+    incoming(s);
+    for (const macro of [2, 4]) {
+      const block = copy(s);
+      execute(block, macro);
+      assert.equal(block.players[0].actionId, air ? 158 : macro === 2 ? 150 : 154, id + '.' + seq);
+    }
+  }
+});
+
+test('both air dash masks track actual j.A guard through every pose and the loop', () => {
+  for (const [id, first] of [
+    [202, 32],
+    [203, 17],
+  ]) {
+    const s = startMatch(data),
+      p = s.players[0],
+      tick = replayStepper(s, data);
+    p.positionY = 400;
+    p.positionX = 400;
+    s.players[1].positionX = 1160;
+    setForecastAction(s, data, 0, id);
+    const seqs = new Set();
+    for (let i = 0; p.positionY > 0 && i < 80; i++) {
+      seqs.add(p.sequenceId);
+      const hit = copy(s);
+      incoming(hit);
+      const masks = compare(s);
+      for (const [m, w] of [
+        [2, 4],
+        [4, 6],
+      ]) {
+        const trial = copy(hit);
+        replayStepper(trial, data)(w, 0);
+        assert.equal(trial.players[0].actionId, i >= first ? 158 : 71, id + ' tick ' + i);
+        assert.equal(masks.macroMask[m], Number(trial.players[0].actionId === 158));
+      }
+      tick(0, 0);
+    }
+    assert.deepEqual([...seqs], [0, 1, 2, 3]);
+  }
+});
+
+for (const weather of [WEATHER_ID.NONE, WEATHER_ID.CLOUDY, WEATHER_ID.BLUE_SKY]) {
+  test('214B/C chains through contact and whiff in weather ' + weather, () => {
+    for (const opener of [47, 48]) {
+      const s = startMatch(data),
+        [p, q] = s.players;
+      p.positionX = 120;
+      q.positionX = 1160;
+      p.mem[1324] = s.weather.active = s.weather.displayed = weather;
+      s.weather.timer = 500;
+      execute(s, opener);
+      assert.equal(p.actionId, opener === 47 ? 540 : 541);
+      const tick = replayStepper(s, data);
+      for (let i = 0; i < 18 && p.poseId < 4; i++) tick(0, 0);
+      assert.equal(p.poseId, 4);
+      for (const follow of [47, 48])
+        for (const delay of [0, 4])
+          for (const whiff of [true, false]) {
+            const trial = copy(s),
+              [self, opp] = trial.players;
+            if (!whiff) opp.positionX = 310;
+            self.spirit = whiff ? 0 : 199;
+            for (const seq of [1, 2]) {
+              const before = self.spirit;
+              const facts = extractBattleFacts(trial, 0, data);
+              assert.equal(facts.weather, weather);
+              assert.equal(facts.usedSkills[2], 1);
+              execute(trial, follow, delay);
+              assert.deepEqual([self.actionId, self.sequenceId, self.spirit], [540, seq, before]);
+              if (seq === 1) assert.equal(opp.hp === 10000, whiff);
+            }
+            assert.deepEqual([...compare(trial).delayMask.slice(47, 49)], [0, 0]);
+          }
+    }
+  });
+}
+
+test('alternate 214 skills have no free rekka follow-up', () => {
+  for (const id of [545, 546, 550, 551]) {
+    const s = startMatch(data),
+      p = s.players[0];
+    const slot = id < 550 ? 6 : 10;
+    p.mem[1734] = 255;
+    p.mem[1700 + slot] = p.mem[1732 + slot] = 1;
+    execute(s, 47 + (id % 5));
+    assert.equal(p.actionId, id);
+    const tick = replayStepper(s, data);
+    for (let i = 0; i < 100 && p.actionId === id; i++) {
+      if (p.poseCancellable) assert.deepEqual([...compare(s).delayMask.slice(47, 49)], [0, 0]);
+      tick(0, 0);
+    }
+  }
+});
+
+test('rekka uses the dispatch pose, C at level two branches to 540.6, and no fourth hit exists', () => {
+  for (const [id, seq, pose] of [
+    [540, 0, 7],
+    [541, 0, 7],
+    [540, 1, 6],
+  ]) {
+    for (const level of [0, 1, 2, 3]) {
+      const s = atPose(id, seq, pose - 1, 0, 20, 0),
+        p = s.players[0];
+      p.mem[1734] = p.mem[1702] = level;
+      p.mem[2050] = 1;
+      p.spirit = 0;
+      for (const m of [47, 48]) {
+        const plan = compare(s).plans[m]?.[0];
+        assert.ok(plan && !plan.hold);
+        assert.equal(plan.elapsed, p.poseDuration);
+        const trial = copy(s);
+        execute(trial, m);
+        assert.equal(trial.players[0].sequenceId, m === 48 && level >= 2 ? 6 : seq + 1);
+      }
+    }
+  }
+  for (const seq of [2, 4, 6, 8]) {
+    const s = atPose(540, seq, sequenceRing(data, 540)![seq].poses.length - 1, 0, 20, 0);
+    s.players[0].collisionType = 1;
+    s.players[0].mem[2050] = 1;
+    assert.deepEqual([...compare(s).delayMask.slice(47, 49)], [0, 0]);
+  }
+});
+
+test('recovery holds exclude buffered dashes and internal recovery transitions', () => {
+  const s = atPose(305, 0, 10, 2, 32, 0);
+  const history = s.players[0].inputData.commandInputBuffer;
+  history[history.length - 6] = 1;
+  assert.deepEqual([...compare(s).macroMask.slice(1, 5)], [1, 0, 1, 1]);
+  replayStepper(s, data)(4, 0);
+  assert.equal(s.players[0].actionId, 201);
+  for (const [id, seq, next] of [
+    [520, 5, 2],
+    [540, 6, 7],
+  ]) {
+    const poses = sequenceRing(data, id)![seq].poses;
+    const air = atPose(id, seq, poses.length - 1, poses.at(-1)!.duration - 1, 25, 200);
+    assert.equal(compare(air).macroMask[2], 0);
+    replayStepper(air, data)(4, 0);
+    assert.deepEqual([air.players[0].actionId, air.players[0].sequenceId], [id, next]);
+  }
+});
+
+test('the final 214 input must arrive before recovery, including level-dependent pose skips', () => {
+  for (const level of [0, 1, 3]) {
+    const s = atPose(540, 1, 6, 12, 28, 0);
+    const p = s.players[0];
+    p.mem[1702] = p.mem[1734] = level;
+    p.mem[2050] = 1;
+    p.spirit = 0;
+    const mask = compare(s).delayMask[47];
+    const end = copy(s),
+      tick = replayStepper(end, data);
+    let remaining = 0;
+    while (end.players[0].actionId === 540 && remaining < 40) {
+      tick(0, 0);
+      remaining++;
+    }
+    for (const [bucket, delay] of DELAY_BUCKETS.entries()) {
+      const legal = 3 + delay < remaining;
+      assert.equal(!!(mask & (1 << bucket)), legal);
+      if (legal) execute(copy(s), 47, bucket);
+    }
+  }
+});
+
+test('Typhoon prevents a block on recovery or an otherwise guardable air dash', () => {
+  for (const s of [atPose(305, 0, 10, 2, 32, 0), atPose(203, 2, 1, 0, 18, 220)]) {
+    const p = s.players[0];
+    p.mem[1324] = s.weather.active = s.weather.displayed = WEATHER_ID.TYPHOON;
+    s.weather.timer = 500;
+    const masks = compare(s);
+    assert.equal(masks.macroMask[2] | masks.macroMask[4], 0);
+    incoming(s);
+    const hp = p.hp;
+    replayStepper(s, data)(4, 0);
+    assert.ok(p.hp < hp);
   }
 });

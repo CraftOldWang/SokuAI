@@ -25,14 +25,13 @@ import {
   holdNeedsNextFrame,
 } from '../vocabulary.ts';
 import { extractBattleFacts } from '../planner/static/facts.ts';
+import { basicHoldWord, rekkaInput } from '../planner/static/youmu-rules.ts';
 import { prepareStatic, staticAirAttackOpen } from '../planner/static/youmu.ts';
 import type { Command } from '../planner/generic.ts';
 import {
   type YoumuOptions,
   defaultData,
   didCycleHand,
-  DOWN,
-  BACK,
   FORWARD,
   D,
   FLY,
@@ -46,7 +45,6 @@ import {
   isFlight,
   isJumpStartup,
   world,
-  away,
   fallback,
   createScratch,
   prepare,
@@ -229,10 +227,11 @@ export function createYoumuMacroExecutor({
       p.prevWord === word &&
       ((wasFrozen && holdNeedsNextFrame(plan.macro) && p.actionId === old.actionId) ||
         (plan.macro === 0 && HIT(old.actionId) && HIT(p.actionId)) ||
-        ((plan.macro === 2 || plan.macro === 4) && GUARD(p.actionId)) ||
         p.actionId === 10 ||
         p.actionId === 215)
     )
+      plan.committed = true;
+    if (hold && (plan.macro === 2 || plan.macro === 4) && GUARD(p.actionId) && p.prevWord === word)
       plan.committed = true;
     if (p.hitstop > old.hitstop && GUARD(p.actionId)) return finish('guardstun');
     if (p.actionId !== old.actionId) {
@@ -325,7 +324,8 @@ export function createYoumuMacroExecutor({
         p.actionId === plan.source &&
         old.collisionType === 0 &&
         p.collisionType === 1;
-      if (!release) return finish('contact-change');
+      // A rekka stays legal across hit, block and whiff. Its clock pauses in hitstop.
+      if (!release && !rekkaInput(plan.source, plan.macro)) return finish('contact-change');
     }
     if (opp.hp <= 0) finish('round-change');
   }
@@ -469,16 +469,9 @@ export function createYoumuMacroExecutor({
     if (!plan) return word;
     const macro = plan.macro;
     if (plan.hold) {
-      if (macro === 2 || macro === 4) word = away(p, opp) | (macro === 4 ? DOWN : 0);
-      else if (macro === 1)
-        word =
-          opp.positionX === p.positionX
-            ? world(FORWARD, p.direction)
-            : opp.positionX > p.positionX
-              ? FORWARD
-              : BACK;
+      if (macro >= 1 && macro <= 4)
+        word = basicHoldWord(macro, Math.sign(opp.positionX - p.positionX) || p.direction);
       else if (macro === 11) word = world(FORWARD, p.direction);
-      else if (macro === 3) word = DOWN;
       else if (macro === 53) word = actionable ? meaningfulCharge(p) : chargeButton(p);
       else if (plan.steering) word = world(D | FLY[macro - 13], p.direction);
       return word;

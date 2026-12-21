@@ -11,6 +11,7 @@ import {
   type Rules,
   ruleScratch,
   prepareRules,
+  freeDispatch,
   compileForecast,
   instantCandidate,
   holdAllowed,
@@ -82,6 +83,7 @@ export function prepareStatic(f: PlannerFacts, data: BattleData, options: Option
       first = f.skills[4 + i];
     ctx.variants[i] = second >= 1 && second < 128 ? 2 : first >= 1 && first < 128 ? 1 : 0;
   }
+  ctx.rekkaLevel = f.skills[2];
   prepareRules(ctx, f.relativeX, f.cost, y.sequenceLength, f.flightTimer);
   return ctx;
 }
@@ -178,6 +180,7 @@ function shotWindow(ctx: Rules, f: PlannerFacts) {
 // Resolve the pose seen by input dispatch on an action exit. A PAT
 // sequence change alone does not clear the action lock.
 function boundary(ctx: Rules, f: PlannerFacts) {
+  if (ctx.attackDispatch) return ctx.attackDispatch;
   const id = ctx.id;
   const ring = sequenceRing(ctx.data, id);
   const s = ring?.[f.sequenceId];
@@ -186,34 +189,17 @@ function boundary(ctx: Rules, f: PlannerFacts) {
     id === 214 &&
     f.sequenceId < 5 &&
     ((f.sequenceId > 0 && f.flightTimer >= 10) || f.spirit <= (f.weather === 0 ? 6 : 12));
-  // Zzn/Qzn and tKn/oKn/rKn skip the grounded recovery sequence on natural expiry.
-  const airExit =
-    end &&
-    !f.grounded &&
-    (((id === 404 || id === 406) && f.sequenceId === 0) ||
-      ((id === 414 || id === 416) && f.sequenceId === 3) ||
-      (id === 415 && f.sequenceId === 2));
   const land =
     f.grounded &&
     f.speedY < 0 &&
-    (id === 306 ||
-      id === 309 ||
-      (id === 308 && !f.sequenceId) ||
-      id === 9 ||
+    (id === 9 ||
       id === 70 ||
       id === 158 ||
       id === 214 ||
       (id >= 6 && id <= 8) ||
       (id >= 208 && id <= 212));
   const exit =
-    end &&
-    id !== 97 &&
-    id !== 98 &&
-    !s?.isLoop &&
-    ((id === 520 && f.sequenceId === 3) ||
-      (id === 603 && !f.sequenceId) ||
-      f.sequenceId + 1 === (ring?.length ?? 0) ||
-      [302, 304, 305, 307, 540, 541].includes(id));
+    id < 300 && end && id !== 97 && id !== 98 && !s?.isLoop && f.sequenceId + 1 === ring?.length;
   // The floor is tested before integration. A descending actor that
   // will reach the floor after dispatch can still start an air normal.
   if (enteringShotRecovery(f)) {
@@ -224,25 +210,13 @@ function boundary(ctx: Rules, f: PlannerFacts) {
     return landed;
   }
   const airRecovery = id === 70 && !f.grounded && !!(ctx.flags[0] & 1);
-  if (!flight && !exit && !land && !airExit && !airRecovery) {
+  if (!flight && !exit && !land && !airRecovery) {
     if (!f.grounded && f.speedY < 0 && f.positionY + f.speedY - f.gravityY <= 0)
       return { ...ctx, p: { ...f, speedY: 0, gravityY: 0 } };
     return ctx;
   }
-  const ground = f.grounded;
-  const next = {
-    ...ctx,
-    ...ruleScratch(),
-    id: ground ? 0 : 9,
-    guard: false,
-    free: true,
-    contact: false,
-    facing: ground || flight ? ctx.front : f.facing,
-  };
+  const next = freeDispatch(ctx, flight);
   if (land && !exit && (id === 9 || id === 214)) next.free = false;
-  if (!ground && f.speedY < 0) next.p = { ...f, speedY: 0, gravityY: 0 };
-  next.flags[0] = 1;
-  next.spirit[0] = flight ? Math.max(0, f.spirit - (f.weather === 0 ? 6 : 12)) : f.spirit;
   return next;
 }
 

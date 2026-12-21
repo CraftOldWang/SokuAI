@@ -288,6 +288,7 @@ export function prepare(
   ctx.skillLock = short(p, SKILL_LOCK);
   ctx.cardLocked = !!byte(p, CARD_LOCK);
   ctx.pennyActive = !!byte(p, PENNY_LATCH);
+  ctx.rekkaLevel = byte(p, 1702);
   ctx.usedSkills = p.mem.subarray(USED_SKILL, USED_SKILL + 4);
   ctx.history = p.inputData.commandInputBuffer;
   ctx.movement = p.inputData.movementCombination;

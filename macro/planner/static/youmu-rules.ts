@@ -43,6 +43,9 @@ export type Rules = ReturnType<typeof ruleScratch> & {
   usedSkills: ArrayLike<number>;
   techChoice: number;
   checkRecovery: boolean;
+  attackDispatch?: Rules;
+  rekkaLevel: number;
+  dashGuard: boolean;
   id: number;
   ground: boolean;
   contact: boolean;
@@ -80,6 +83,7 @@ const DOWN = 2,
   D = 128,
   AB = 256,
   BC = 512;
+const BASIC_HOLD = [0, FORWARD, BACK, DOWN, DOWN | BACK];
 const PAD = [0, 6, 2, 10, 4, 0, 8, 5, 1, 9];
 const FLY = [6, 2, 10, 4, 8, 5, 1, 9];
 const JUMP = [1, 9, 5];
@@ -216,6 +220,18 @@ export function ruleScratch() {
   };
 }
 
+export function basicHoldWord(macro: number, front: number) {
+  return world(BASIC_HOLD[macro], front);
+}
+
+function isRekka(id: number) {
+  return id === 540 || id === 541;
+}
+
+export function rekkaInput(id: number, macro: number) {
+  return isRekka(id) && (macro === 47 || macro === 48);
+}
+
 // Predict the poses seen by input dispatch, which runs after animation update.
 // Stop at an action ring exit. Live execution revalidates branch/landing changes.
 // 最多前瞻 24 个动画更新，按输入判定时能见到的姿势记录取消标志、动作锁与剩余灵力。
@@ -223,6 +239,7 @@ function fillTimeline(ctx: Rules) {
   const { p, data, flags, locks, poses, sequences, spirit } = ctx;
   const ring = sequenceRing(data, p.actionId);
   flags.fill(0);
+  ctx.dashGuard = false;
   if (!ring?.length) return 0;
   let sequence = p.sequenceId % ring.length;
   let pose = p.poseId;
@@ -255,10 +272,15 @@ function fillTimeline(ctx: Rules) {
             p.actionId === 307 ||
             p.actionId === 308 ||
             p.actionId === 411 ||
-            p.actionId === 540 ||
-            p.actionId === 541)
+            isRekka(p.actionId))
         )
           return index;
+      }
+      // Higher skill levels skip recovery poses before input dispatch.
+      if (isRekka(p.actionId) && sequence < 2) {
+        const skip = 9 - sequence;
+        if (pose === skip - 1 && ctx.rekkaLevel >= 3) pose += 2;
+        else if (pose === skip && ctx.rekkaLevel >= 1) pose++;
       }
       if (
         (sequence === 0 && pose === releasePose) ||
@@ -272,6 +294,8 @@ function fillTimeline(ctx: Rules) {
       index === 0 && p.framePoseId != null && frame !== 0
         ? (ring[sequence].poses[p.framePoseId] ?? current)
         : current;
+    if (index === 0 && (p.actionId === 202 || p.actionId === 203))
+      ctx.dashGuard = (ctx.freeze ? oldPose : engineFlags).flags.guardAvailable;
     flags[index] =
       Number(engineFlags.cancellable) |
       (Number(engineFlags.highJumpCancellable) << 1) |
@@ -293,6 +317,54 @@ export function atRecovery(p: Pose, ground: boolean, length: number, flightTimer
     (ground && id >= 300 && AIR_NORMAL.includes(id)) ||
     (!ground && canLandWithin(p, 1) && p.speedY < 0)
   );
+}
+
+// Attacks that return to idle/fall before this tick's input is polled.
+function attackExit(ctx: Rules, length: number) {
+  const { id, ground, p } = ctx;
+  const seq = p.sequenceId;
+  if (ground && p.speedY < 0) {
+    if (id === 306 || id === 309 || (id === 308 && seq === 0)) return true;
+    if ((id === 307 && seq === 0) || (id === 308 && seq === 1)) return false;
+  }
+  if (p.poseId + 1 < length || p.poseFrame + 1 < p.poseDuration) return false;
+  if (id === 520) return seq === 3;
+  if (isRekka(id)) return seq === 0 || seq === 1 || seq === 4 || seq >= 8;
+  if ((id === 530 || id === 531) && !seq && p.collisionType === 3) return false;
+  if (
+    !ground &&
+    (([404, 406, 507, 508].includes(id) && seq === 0) ||
+      ([414, 416, 572, 573].includes(id) && seq === 3) ||
+      (id === 415 && seq === 2))
+  )
+    return true;
+  const ring = sequenceRing(ctx.data, id);
+  return (
+    !ring?.[seq]?.isLoop &&
+    (seq + 1 === ring?.length ||
+      (id === 603 && seq === 0) ||
+      ((id === 550 || id === 551) && seq === 6) ||
+      ((id === 552 || id === 553) && seq === 5) ||
+      [302, 304, 305, 307, 525, 526, 530, 531, 545, 546].includes(id))
+  );
+}
+
+export function freeDispatch(ctx: Rules, flight = false): Rules {
+  const { p, ground } = ctx;
+  const next = {
+    ...ctx,
+    ...ruleScratch(),
+    variants: ctx.variants,
+    id: ground ? 0 : 9,
+    guard: false,
+    free: true,
+    contact: false,
+    facing: ground || flight ? ctx.front : ctx.facing,
+  };
+  if (!ground && p.speedY < 0) next.p = { ...p, speedY: 0, gravityY: 0 };
+  next.flags[0] = 1;
+  next.spirit[0] = flight ? Math.max(0, p.spirit - (ctx.weather === 0 ? 6 : 12)) : p.spirit;
+  return next;
 }
 
 export function prepareRules(
@@ -322,6 +394,9 @@ export function prepareRules(
     ctx.fighting &&
     !ctx.freeze &&
     atRecovery(p, ctx.ground, sequenceLength, flightTimer);
+  ctx.attackDispatch = undefined;
+  if (ctx.checkRecovery && ctx.id >= 300 && attackExit(ctx, sequenceLength))
+    ctx.attackDispatch = freeDispatch(ctx);
 }
 
 function canLandWithin(p: Pose, ticks: number) {
@@ -354,6 +429,12 @@ function specialTarget(ctx: Rules, macro: number, tick: number) {
   const slot = (macro - 43) >> 1;
   const c = (macro - 43) & 1;
   const variant = ctx.variants[slot];
+  // BZn consumes either 214 command before the normal skill checks.
+  if (ground && variant === 0 && rekkaInput(id, macro)) {
+    const seq = ctx.sequences[tick];
+    // At level 2+ C branches to sequence 6, still under action 540.
+    return seq < 2 && ctx.poses[tick] >= 7 - seq ? 540 : 0;
+  }
   if (ctx.spirit[tick] < 200 || (id >= 300 && !ctx.contact)) return 0;
   if (!ground && (slot !== 3 || variant !== 2)) return 0;
   if (slot === 0 && c && variant === 0) return 0;
@@ -694,8 +775,9 @@ export function makeRecipe(ctx: Rules, macro: number, target: number, wall: numb
 export function compileForecast(ctx: Rules, macro: number) {
   ctx.accepted.fill(-1);
   const { p, id, cancel, freeze: frozen } = ctx;
-  // 未接触的攻击无法转入普通技、必杀或用卡。边界帧由调用方另行检查。
-  if (macro >= 28 && macro !== 52 && id >= 300 && !ctx.contact) return false;
+  // 生死流转斩可在打空后续段。其余攻击的收招边界由调用方检查。
+  if (macro >= 28 && macro !== 52 && id >= 300 && !ctx.contact && !rekkaInput(id, macro))
+    return false;
   if ((macro < 21 || macro > 27) && macro !== 52 && (HIT(id) || (ctx.guard && macro !== 51)))
     return false;
   if (isFlight(macro) && ctx.ground) return false;
@@ -760,9 +842,20 @@ export function holdAllowed(ctx: Rules, macro: number) {
   if (macro === 0) return true;
   if (!ctx.fighting) return false;
   const { id, ground, free, p } = ctx;
+  const guard = macro === 2 || macro === 4;
+  const airDash = id === 202 || id === 203;
+  // Typhoon disables blocking even on poses with guardAvailable.
+  if (guard && (airDash || ctx.attackDispatch) && ctx.weather === 13) return false;
+  if (guard && airDash) return (ground && p.speedY < 0) || ctx.dashGuard;
+  if (ctx.attackDispatch && macro >= 1 && macro <= 4) {
+    // A horizontal hold can complete a buffered dash on the release tick.
+    if (!guard && !ground) return false;
+    const dispatch = ctx.attackDispatch;
+    dispatch.words[0] = basicHoldWord(macro, ctx.front * dispatch.facing);
+    return !movementCommand(dispatch, 1, 0, 0);
+  }
   if (macro === 1 || macro === 3) return free && ground;
-  if (macro === 2 || macro === 4)
-    return ctx.guard || free || (id >= 6 && id <= 9) || (id >= 180 && id < 300);
+  if (guard) return ctx.guard || free || (id >= 6 && id <= 9) || (id >= 180 && id < 300);
   if (macro === 11) return id === 200;
   if (macro === 53) return !!ctx.charge;
   return isFlight(macro) && id === 214 && !ground && p.sequenceId < 5 && p.spirit > 0;
