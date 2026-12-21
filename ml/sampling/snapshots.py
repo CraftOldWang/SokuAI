@@ -15,7 +15,7 @@ class SnapshotGroup(NamedTuple):
 
 
 def _eligible(
-    rows: Sequence[Mapping[str, str]], source: str, category: str
+    rows: Sequence[Mapping[str, str]], source: str, category: str, target_char: int = 5
 ) -> list[tuple[SnapshotGroup, str]]:
     selected = [
         (
@@ -27,7 +27,7 @@ def _eligible(
         for row in rows
         if row["sourceType"] == source
         and (not category or row.get("category") == category)
-        and int(row.get("targetChar", "5")) == 5
+        and int(row.get("targetChar", "5")) == target_char
     ]
     if rows and not selected:
         raise ValueError("No matching sourceType, category or target character")
@@ -62,14 +62,20 @@ class SnapshotCoverage:
 
 
 class SnapshotSampler(SnapshotCoverage):
-    """训练方固定妖梦，按对手绑定的角色抽样。无匹配时明确计入缺失率。"""
+    """先筛选训练角色，再按对手绑定的角色抽样。无匹配时明确计入缺失率。"""
 
     def __init__(
-        self, rows: Sequence[Mapping[str, str]], source: str, category: str, fresh_ratio: float
+        self,
+        rows: Sequence[Mapping[str, str]],
+        source: str,
+        category: str,
+        fresh_ratio: float,
+        *,
+        target_char: int = 5,
     ) -> None:
         super().__init__(fresh_ratio)
         self.groups: dict[int, list[str]] = {}
-        for group, anchor in _eligible(rows, source, category):
+        for group, anchor in _eligible(rows, source, category, target_char):
             self.groups.setdefault(group.character, []).append(anchor)
 
     def sample(self, rng: Random, character: int | None) -> str | None:
@@ -167,11 +173,12 @@ class QuotaSnapshotSampler(SnapshotCoverage):
         *,
         seed: int,
         pool_sha: str,
+        target_char: int = 5,
         category_quotas: Mapping[str, float] | None = None,
         character_quotas: Mapping[str, float] | None = None,
     ) -> None:
         super().__init__(fresh_ratio)
-        selected = _eligible(rows, source, category)
+        selected = _eligible(rows, source, category, target_char)
         self.by_id = {anchor: group for group, anchor in selected}
         if len(self.by_id) != len(selected):
             raise ValueError("Duplicate snapshot ID")

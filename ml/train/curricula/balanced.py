@@ -77,6 +77,7 @@ class BalancedCurriculum:
                 recipe.freshStartRatio,
                 seed=recipe.seed,
                 pool_sha=pool_sha,
+                target_char=recipe.charId,
                 category_quotas=recipe.snapshotCategoryQuotas,
                 character_quotas=recipe.snapshotCharacterQuotas,
             )
@@ -89,7 +90,11 @@ class BalancedCurriculum:
                     raise ValueError(f"No compatible opponent for snapshot character {character}")
         else:
             self.snapshots = SnapshotSampler(
-                snapshots, recipe.sourceType, recipe.snapshotCategory, recipe.freshStartRatio
+                snapshots,
+                recipe.sourceType,
+                recipe.snapshotCategory,
+                recipe.freshStartRatio,
+                target_char=recipe.charId,
             )
 
     def _opponent_choices(self, has_snapshots: bool) -> tuple[_OpponentChoice, ...]:

@@ -33,6 +33,28 @@ def test_repeatable_sampling_difficulty_and_provenance():
         BalancedCurriculum(recipe, sources[1:])
 
 
+@pytest.mark.parametrize("mode", ["with_replacement", "quota_bag"])
+@pytest.mark.parametrize("char_id", [0, 1, 6, 7])
+def test_snapshot_learner_character(mode, char_id):
+    recipe = replace(
+        starter("ppo"),
+        charId=char_id,
+        macroMode="generic",
+        opponentMix={"lua": 1},
+        snapshotSamplingMode=mode,
+        freshStartRatio=0,
+    )
+    legacy = {"sourceType": recipe.sourceType, "id": "0", "opponent": "5"}
+    mismatch = dict(legacy, id="1", targetChar="5")
+    match = dict(legacy, id="2", targetChar=str(char_id))
+    curriculum = BalancedCurriculum(recipe, [legacy, mismatch, match])
+    assert curriculum.schedule(1).take(1)[0].anchor == "2"
+    with pytest.raises(ValueError, match="target character"):
+        BalancedCurriculum(recipe, [legacy, mismatch])
+    default = BalancedCurriculum(replace(recipe, charId=5), [legacy])
+    assert default.schedule(1).take(1)[0].anchor == "0"
+
+
 def test_optimizer_defaults_and_validation():
     data = json.loads(json.dumps(asdict(starter("bc"))))
     assert data.pop("optimizer") == "adamw"
