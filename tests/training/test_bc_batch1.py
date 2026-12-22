@@ -9,6 +9,7 @@ import pytest
 import torch
 from torch import Tensor
 
+from contracts import load_action_contract
 from ml.datasets import BCDataset
 from ml.networks import create_layout, fingerprints
 from ml.networks.policy import MACROS
@@ -213,6 +214,13 @@ def test_match_tail_preserves_supervision_and_resume() -> None:
     torch.testing.assert_close(last.frame_index, batches[-1].frame_index)
 
 
+def test_dash_forward_repeat_weight(tmp_path: Path) -> None:
+    dash = load_action_contract().macroNames.index("DASH_FORWARD")
+    _write_holds(tmp_path, [dash, dash, dash, dash, 0, dash], [1] * 6, boundary=3)
+    data = BCDataset.load(tmp_path, repeat_weight=0.4, demo_weight=2.0)
+    assert data.weights.tolist() == pytest.approx([2.0, 0.8, 0.8, 2.0, 2.0, 2.0])
+
+
 def test_hold_repeat_and_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = json.loads(json.dumps(asdict(starter("bc"))))
     del raw["bcStatefulWindows"], raw["bcRepeatWeight"]
@@ -227,31 +235,13 @@ def test_hold_repeat_and_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         with pytest.raises(ValueError, match=key):
             parse_recipe({**raw, key: value})
     recipe = parse_recipe({**raw, "bcRepeatWeight": 0.5, "bcStatefulWindows": True})
-    layout = create_layout(("self",))
     # Exercise both occurrences of every action, then a boundary and a forced hold.
     macros = [i for i in range(MACROS) for _ in range(2)] + [0] * 4
     n = len(macros)
-    meta = {
-        "blockIds": layout.block_ids,
-        "macroMode": "youmu",
-        "actionsFingerprint": fingerprints()["actionsFingerprint"],
-        "layoutFingerprint": layout.fingerprint,
-        "totalMacroSteps": n,
-        "macroCount": MACROS,
-        "delayBuckets": list(range(16)),
-        "forcedFlag": 8,
-        "episodes": [{"start": 0, "group": 1}, {"start": n - 3, "group": 1}],
-    }
-    (tmp_path / "meta.json").write_text(json.dumps(meta))
-    (tmp_path / "dense.f32").write_bytes(bytes(n * layout.dense_dim * 4))
-    (tmp_path / "tokens.i32").write_bytes(b"")
-    (tmp_path / "targets.u16").write_bytes(b"".join(i.to_bytes(2, "little") for i in macros))
-    (tmp_path / "flags.u8").write_bytes(bytes([1] * (n - 2) + [9, 1]))
-    (tmp_path / "macro_masks.u8").write_bytes(bytes([1]) * MACROS * n)
-    (tmp_path / "delay_masks.u16").write_bytes(bytes([1, 0]) * MACROS * n)
+    _write_holds(tmp_path, macros, [1] * (n - 2) + [9, 1], boundary=n - 3)
     data = BCDataset.load(tmp_path, repeat_weight=recipe.bcRepeatWeight)
     expected = [1.0] * n
-    for hold in (*range(5), *range(13, 21), 53):
+    for hold in (*range(5), 11, *range(13, 21), 53):
         expected[2 * hold + 1] = 0.5
     assert data.weights.tolist() == expected
     config = tmp_path / "recipe.json"
@@ -273,3 +263,26 @@ def test_hold_repeat_and_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         ]
     )
     torch.testing.assert_close(captured[0].weights, data.weights)
+
+
+def _write_holds(tmp_path: Path, macros: list[int], flags: list[int], boundary: int) -> None:
+    layout = create_layout(("self",))
+    n = len(macros)
+    meta = {
+        "blockIds": layout.block_ids,
+        "macroMode": "youmu",
+        "actionsFingerprint": fingerprints()["actionsFingerprint"],
+        "layoutFingerprint": layout.fingerprint,
+        "totalMacroSteps": n,
+        "macroCount": MACROS,
+        "delayBuckets": list(range(16)),
+        "forcedFlag": 8,
+        "episodes": [{"start": 0, "group": 1}, {"start": boundary, "group": 1}],
+    }
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    (tmp_path / "dense.f32").write_bytes(bytes(n * layout.dense_dim * 4))
+    (tmp_path / "tokens.i32").write_bytes(b"")
+    (tmp_path / "targets.u16").write_bytes(b"".join(i.to_bytes(2, "little") for i in macros))
+    (tmp_path / "flags.u8").write_bytes(bytes(flags))
+    (tmp_path / "macro_masks.u8").write_bytes(bytes([1]) * MACROS * n)
+    (tmp_path / "delay_masks.u16").write_bytes(bytes([1, 0]) * MACROS * n)
