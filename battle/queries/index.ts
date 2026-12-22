@@ -33,6 +33,7 @@ import {
 } from '../core/game-rules.mjs';
 import { ACTION_ID, ACTION_RANGE } from '../constants/common.ts';
 import { recoveryLeft } from './recovery.ts';
+import { hasMemImage } from './combat-fields.ts';
 
 export { fromEgoWord, toEgoWord } from './input.ts';
 export { recoveryLeft } from './recovery.ts';
@@ -112,12 +113,12 @@ export function isFighting(state: Pick<BattleState, 'matchState'>): boolean {
 
 /** 按偏移读取有符号 16 位字段，缺少内存时按零处理。 */
 export function readActorInt16(actor: MemoryOwner, offset: number): number {
-  return actor.mem ? readI16(actor as Pick<Actor, 'mem'>, offset) : 0;
+  return hasMemImage(actor.mem) ? readI16(actor as Pick<Actor, 'mem'>, offset) : 0;
 }
 
 /** 按偏移读取有符号 32 位字段，缺少内存时按零处理。 */
 export function readActorInt32(actor: MemoryOwner, offset: number): number {
-  return actor.mem ? readI32(actor as Pick<Actor, 'mem'>, offset) : 0;
+  return hasMemImage(actor.mem) ? readI32(actor as Pick<Actor, 'mem'>, offset) : 0;
 }
 
 /** 读取角色或物件的时停计时，供判断动作能否继续推进。 */
@@ -147,7 +148,7 @@ export function getGrazeFrames(actor: MemoryOwner): number {
 
 /** 读取角色实际适用的天气，缺少内存时返回 undefined。 */
 export function getPlayerWeather(actor: MemoryOwner): number | undefined {
-  return actor.mem ? readActorInt32(actor, playerWeatherOffset) : undefined;
+  return hasMemImage(actor.mem) ? readActorInt32(actor, playerWeatherOffset) : undefined;
 }
 
 /** 冻结策略的结界判断在训练时只读了天气低 16 位。 */

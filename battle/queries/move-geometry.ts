@@ -5,6 +5,7 @@ import {
   qa as cosineDegrees,
   r as multiplyCollisionCoordinate,
 } from '../core/game-rules.mjs';
+import { hasMemImage } from './combat-fields.ts';
 
 const ROTATION_Z = 300;
 const PIVOT_X = 264;
@@ -48,9 +49,9 @@ export function projectMoveBoxes(
   rotates: boolean,
   attack: boolean,
   bounds: Int32Array,
-  angle = rotates && player.mem ? signed16(readFloat32(player, ROTATION_Z)) : 0,
-  pivotX = rotates && player.mem ? signed16(readFloat32(player, PIVOT_X)) : 0,
-  pivotY = rotates && player.mem ? signed16(-Math.trunc(readFloat32(player, PIVOT_Y))) : 0,
+  angle = rotates && hasMemImage(player.mem) ? signed16(readFloat32(player, ROTATION_Z)) : 0,
+  pivotX = rotates && hasMemImage(player.mem) ? signed16(readFloat32(player, PIVOT_X)) : 0,
+  pivotY = rotates && hasMemImage(player.mem) ? signed16(-Math.trunc(readFloat32(player, PIVOT_Y))) : 0,
 ): number {
   const count = Math.min(boxes.length, MAX_BOXES);
   const facingRight = (player.direction & 255) === 1;
