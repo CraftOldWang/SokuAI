@@ -108,7 +108,7 @@ export class LiveRunner {
   readonly #word: (view: FrameView) => number;
   #action?: MacroAction;
 
-  constructor(policy: LivePolicy, data: BattleData, side: Side) {
+  constructor(policy: LivePolicy, data: BattleData, side: Side, temperature = 0) {
     this.#retainRounds = policy.source?.recipe.recurrentSemantics.resetOnRound === false;
     if (
       policy.arch !== 'gru_macro' ||
@@ -127,7 +127,7 @@ export class LiveRunner {
       if (policy.source.recipe.blockIds.includes('move-timing')) prepareMoveTiming(data);
       const agent = new NeuralFrameAgent(backend, {
         youmuPlannerMode: 'static',
-        temperature: 0,
+        temperature,
         onDecision: (_, action) => {
           this.#action = action;
         },
@@ -140,7 +140,7 @@ export class LiveRunner {
         agent = createAgent(policy, {
           data,
           side,
-          temp: 0,
+          temp: temperature,
           rng: Math.random,
           youmuPlannerMode: 'static',
           onMacro: (_side, _state, macroId, delay) => {

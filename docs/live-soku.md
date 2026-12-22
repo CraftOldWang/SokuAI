@@ -1,6 +1,6 @@
 # 妖梦实时推理 · soku_bridge Wire v4
 
-在仓库根目录用 Node 24 运行。先做本地 TCP 自检，默认加载 Anchor v5.3。
+在仓库根目录用 Node 24 运行。先做本地 TCP 自检，默认加载 Anchor v5.3。若本地模型使用旧版 6 档延迟，先用 `python tools/migrate-actor-delay16.py models/youmu_ppo_macro_v5_3_final.json --out output/youmu16.json` 在已有的 `output/` 目录生成新文件，再用 `--model output/youmu16.json` 指定模型。
 
 ```powershell
 $env:OMP_NUM_THREADS = $env:MKL_NUM_THREADS = $env:OPENBLAS_NUM_THREADS = '2'
@@ -30,11 +30,13 @@ node tools/play-live-soku.ts --model models/youmu_ppo_macro_v5_3_final.json
 node tools/play-live-soku.ts --model models/youmu_ppo_macro_v4_3_final.json
 ```
 
-任选一条。支持妖梦 GRU 配方模型（Route 2 / Track 2）和旧版妖梦 v4、v5 JSON。U400 路径指向本地训练产物。客户端预加载 20 名角色的 PAT 和卡表，按桥接端帧率运行，使用静态规划和贪心选择。
+任选一条。支持带 16 档延迟的妖梦 GRU 配方模型（Route 2 / Track 2）和妖梦 v4、v5 JSON。U400 路径指向本地训练产物。客户端预加载 20 名角色的 PAT 和卡表，按桥接端帧率运行，使用静态规划。
 
+- `--temp T` 设置宏动作和取消延迟的采样温度。默认 `0`，选择得分最高的合法项。传入有限正数（如 `0.7`）时按概率采样。
+- `--delay-frames N` 将按键输出推迟 N 帧，取值为 0 到 30 的整数，默认 `0`。前 N 帧发送空输入。模型的观测延迟由 `obsDelayFrames` 单独设置。
 - 默认连接 `127.0.0.1:17023`，断线每 500 ms 重试。用 `--once` 只连一次，Ctrl+C 退出。Hello 的模式和席位决定回包，只读模式仅推理。
 - 专用子进程用 `--lockstep` 发送 `RL3!`，或用 `--replay` 发送 `REP2`。双人锁步要求双方都选妖梦，使用同一模型和独立记忆。子进程模式结束后退出。
-- 每 300 帧及退出时输出 JSON。p50、p95、p99 单位为毫秒，计入分包解码、适配、推理、输入编码及提交到 socket 的时间，排除等待网络和游戏执行的时间。`overBudget` 统计达到 16.6 ms 的帧数。断线、序号不连续或换回合会重置历史、GRU 和宏执行器。
+- 每 300 帧及退出时输出 JSON。p50、p95、p99 单位为毫秒，计入分包解码、适配、推理、输入编码及提交到 socket 的时间，排除等待网络和游戏执行的时间。`overBudget` 统计达到 16.6 ms 的帧数。断线或序号不连续会重置历史、GRU 和宏执行器。同场换回合时，配方可设 `resetOnRound=false` 保留 GRU 记忆。
 
 ## 验证与限制
 
