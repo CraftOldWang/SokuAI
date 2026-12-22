@@ -465,6 +465,7 @@ async function worker(
     v4,
     v5,
     exactHold: v3 || basicHoldCadence > 1,
+    interruptOnOpponentAction: obsDelayFrames(format.obsDelayFrames) === 0,
     basicHoldCadence,
     holdCadence,
     myonDeliveryGate,

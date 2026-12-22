@@ -118,6 +118,7 @@ export function createYoumuMacroExecutor({
   side,
   holdCadence = DEFAULT_HOLD_CADENCE,
   basicHoldCadence = BASIC_HOLD_CADENCE,
+  interruptOnOpponentAction = true,
   legacyActiveHold = false,
   data = defaultData,
   v5 = false,
@@ -135,6 +136,7 @@ export function createYoumuMacroExecutor({
   side: Side;
   holdCadence?: number;
   basicHoldCadence?: number;
+  interruptOnOpponentAction?: boolean;
   legacyActiveHold?: boolean;
   exactHold?: boolean;
   plannerMode?: 'static' | 'forecast';
@@ -294,6 +296,7 @@ export function createYoumuMacroExecutor({
       if (
         actionable &&
         !wasFrozen &&
+        interruptOnOpponentAction &&
         opp.actionId !== oldOpponentAction &&
         (opp.actionId >= 300 || oldOpponentAction >= 300)
       )

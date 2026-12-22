@@ -9,7 +9,7 @@ import {
   type MacroMasks,
   type MacroState,
 } from '../../contracts/index.ts';
-import { observationBuffer } from '../../features/obs-delay.ts';
+import { observationBuffer, obsDelayFrames } from '../../features/obs-delay.ts';
 import type { BattleState } from '../../battle/types.ts';
 import {
   FeatureWriter,
@@ -122,6 +122,7 @@ export class MacroController {
         this.#generic || plannerMode === 'static' ? undefined : createYoumuDecisionPlans(),
       holdCadence: options.holdCadence,
       basicHoldCadence: options.basicHoldCadence,
+      interruptOnOpponentAction: obsDelayFrames(options.obsDelayFrames) === 0,
       actionable: true,
       exactHold: true,
       v3: true,

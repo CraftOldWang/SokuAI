@@ -331,6 +331,7 @@ function createMacroAgent(
     exactHold: v3,
     holdCadence: policy.holdCadence,
     basicHoldCadence: policy.basicHoldCadence,
+    interruptOnOpponentAction: obsDelayFrames(policy.obsDelayFrames) === 0,
     legacyActiveHold: policy.legacyActiveHold,
     plannerMode: staticGeneric || staticYoumu ? 'static' : 'forecast',
     onOutcome: reportOutcome,
