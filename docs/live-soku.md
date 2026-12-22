@@ -11,7 +11,7 @@ node tools/play-live-soku.ts --dry-run
 
 ## 连接游戏
 
-在启动游戏前配置已安装的桥接 DLL。在其 INI 的 `[bridge]` 节设置以下选项。对应的 `SOKU_BRIDGE_*` 环境变量优先。
+先按[桥接 DLL 指南](../cpp/soku_bridge/README.md)编译并安装模块。仅限本地离线使用，保持 `allow_netplay=0`。在其 INI 的 `[bridge]` 节设置以下选项。对应的 `SOKU_BRIDGE_*` 环境变量优先。
 
 ```ini
 [bridge]
@@ -20,6 +20,7 @@ ext2=1
 mode=agent_control
 side=0
 port=17023
+allow_netplay=0
 ```
 
 选择妖梦作为受控角色，`side=0` 为 P1，`side=1` 为 P2。可在开战前启动客户端。
@@ -37,6 +38,8 @@ node tools/play-live-soku.ts --model models/youmu_ppo_macro_v4_3_final.json
 - 默认连接 `127.0.0.1:17023`，断线每 500 ms 重试。用 `--once` 只连一次，Ctrl+C 退出。Hello 的模式和席位决定回包，只读模式仅推理。
 - 专用子进程用 `--lockstep` 发送 `RL3!`，或用 `--replay` 发送 `REP2`。双人锁步要求双方都选妖梦，使用同一模型和独立记忆。子进程模式结束后退出。
 - 每 300 帧及退出时输出 JSON。p50、p95、p99 单位为毫秒，计入分包解码、适配、推理、输入编码及提交到 socket 的时间，排除等待网络和游戏执行的时间。`overBudget` 统计达到 16.6 ms 的帧数。断线或序号不连续会重置历史、GRU 和宏执行器。同场换回合时，配方可设 `resetOnRound=false` 保留 GRU 记忆。
+
+相关文档见[工程笔记](engineering-notes/README.md)和[路线图](ROADMAP.md)。
 
 ## 验证与限制
 

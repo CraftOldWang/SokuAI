@@ -38,6 +38,16 @@ types/**
 !/tests/
 !/battle/
 !/tools/
+!/cpp/
+/cpp/*
+!/cpp/soku_bridge/
+/cpp/soku_bridge/**
+!/cpp/soku_bridge/*.cpp
+!/cpp/soku_bridge/*.hpp
+!/cpp/soku_bridge/CMakeLists.txt
+!/cpp/soku_bridge/null_base.py
+!/cpp/soku_bridge/soku_bridge.ini
+!/cpp/soku_bridge/*.md
 !/docs/
 
 ml/**
@@ -78,6 +88,12 @@ tools/**
 !tools/replay-video/convert.mjs
 !tools/replay-video/README.md
 docs/*
+!/docs/engineering-notes/
+/docs/engineering-notes/*
+!docs/engineering-notes/*.md
+!docs/ROADMAP.md
+!docs/macro-v3.md
+!docs/macro-v4-3-stage1b.md
 !docs/TRAINING.md
 !docs/OBSERVATIONS.md
 !docs/live-soku.md
